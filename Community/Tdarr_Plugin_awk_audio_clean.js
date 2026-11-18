@@ -15,7 +15,7 @@ const details = () => ({
                   closed captions); stream_ordering last.\n\n
                   Because it can delete and re-encode audio, set the options deliberately - this can be destructive, especially with incorrectly
                   tagged audio tracks`,
-    Version: '4.999.103',
+    Version: '4.999.104',
     Tags: 'pre-processing,ffmpeg,audio_only,configurable',
     Inputs: [
         {
@@ -256,13 +256,13 @@ const details = () => ({
                 that one key and two untagged tracks of genuinely different languages would otherwise look alike. An und track can neither be removed nor
                 be the survivor that removes another.
                 \\nA surround track the stereo tier (language_stereo, language_unlisted=stereo) folds to stereo in the same run is judged as the
-                codec_stereo stereo it becomes, before it is transcoded: at the bitrate its encode writes when codec_stereo is ac3 or eac3, when the file is
-                an mp4, m4v, m4a or mov, or when codec_stereo is aac and the file is an avi, divx, wmv or asf, otherwise with no measured bitrate, so there a
-                stereo of its language whose bitrate is known outranks it. A fold
-                replaces a stereo already in the file only when it is better: beside one that scores as well, the fold is removed instead and nothing is
-                encoded. Two folds that tie are ranked by the tracks they are made from, a fold never displaces a track guard_original keeps (the fold is
-                removed instead), and a surround of the stereo tier that cannot be folded is removed beside a fold of its language that survives. An -error
-                mode aborts before any encode.
+                codec_stereo stereo it becomes, before it is transcoded: at the bitrate its encode writes when codec_stereo is ac3 or eac3, or when
+                codec_stereo is aac and the file is an avi, divx, wmv or asf, otherwise with no measured bitrate, so there a stereo of its language whose
+                bitrate is known outranks it. A fold replaces a stereo already in the file only when it is better: beside one that scores as well, the fold
+                is removed instead and nothing is encoded. Under multi-stereo, where a mono shares the "stereo" role, a fold and every other 2.0 of its
+                language outrank a lossy mono of that language, which is removed; a lossless mono keeps its usual rank. Two folds that tie are ranked by the
+                tracks they are made from, a fold never displaces a track guard_original keeps (the fold is removed instead), and a surround of the stereo
+                tier that cannot be folded is removed beside a fold of its language that survives. An -error mode aborts before any encode.
                 \\nA stream newly created by downmix_to_six or downmix_to_stereo is always kept. While downmix_to_six is enabled the 5.1/5.0 band (5-6
                 channels) forms its own role rather than folding into "surround", so a downmix-created 6 channel track is never dropped in favour of a
                 7.1; while downmix_to_stereo is enabled, exactly-2-channel tracks likewise form their own role rather than folding into "stereo", so a
@@ -3767,29 +3767,33 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
             // so a lossless master whose bitrate neither probe reports is never sorted below a lossy duplicate and picked for removal (a silent-master-loss bug
             // when guard_lossless is disabled). hasKnownRate still gates the rate DISPLAY below (a lossless track with no bitrate simply shows no "@ N kb/s").
             const trustedRate = (s) => hasKnownRate(s) || s.awkLossless;
-            // The containers beside the mp4 family whose header stores a native aac fold's nominal rate, which the next pass reads back exactly: a 256k fold
-            // read back at 256000 (a 320k one at 320000) from avi, divx, wmv and asf on every source measured on jellyfin-ffmpeg 7.1.4. MPEG-TS and 3gp/3g2
-            // store none: ffprobe reads a probe-window parser average from MPEG-TS and a whole-file average from 3gp, which for a 256k encode of real program
-            // content read 69349-254178 from MPEG-TS (six sources) and 133916-230725 from 3gp (three; 256909 and 256006 on pink noise only), so priced at 256k
-            // there a fold replaced a dedicated 320k stereo MPEG-TS read at 233342, and itself read back at 227971; they stay unpriced. flv holds one
-            // audio track (its muxer refuses a second, exit 234), so a fold never meets a stereo there. aac_vbr stays unpriced on these too, since what reads
-            // back is not the rate it is predicted at (aac_at reads a nominal 128k from avi and asf; libfdk_aac is unmeasured); none of them holds opus.
+            // The containers whose header stores a native aac fold's nominal rate, which the next pass reads back exactly: a 256k fold read back at 256000 (a
+            // 320k one at 320000) from avi, divx, wmv and asf on every source measured on jellyfin-ffmpeg 7.1.4. The rest store none, and what ffprobe reads
+            // back instead follows the content, for a 256k encode of real program content often well below it: a probe-window parser average from MPEG-TS
+            // (69349-254178, six sources), a whole-file average from 3gp (133916-230725, three; 256909 and 256006 on pink noise only) and the track's sample
+            // sizes over its duration from the mp4 family (124937-267552, nineteen encodes of real program content, read alike from mp4, m4v, m4a and mov;
+            // 257k on pink noise, 219k on a sine 5.1). Priced at 256k there, a fold replaced a dedicated 320k stereo read at 233342 from MPEG-TS and at
+            // 231681 from mp4, and itself read back lower still, at 227971 and 217771. flv holds one audio track (its muxer refuses a second, exit 234), so a
+            // fold never meets a stereo there.
             const AAC_FOLD_RATED = ['avi', 'divx', 'wmv', 'asf'];
             // A surround the stereo tier folds this pass (stereoTierFolds) is grouped and ranked as the stereo the next pass reads back: codec_stereo's family
-            // at 2 channels, with none of the source's lossless, object-audio or Dolby Surround EX flags. It carries the rate its encode asks for wherever the
-            // next pass reads that back: on an mp4-family output, whose muxer stores it (native aac at 256k read back at 124937-256504 on six real program
-            // sources, 257k on pink noise and 219k on a sine 5.1, measured on jellyfin-ffmpeg 7.1.4; aac_vbr is predicted as guardBlocks predicts it), for an
-            // ac3 or eac3 fold on every container, whose frame headers carry it (a 224k fold read back at 224k by ffprobe from each container that holds it -
-            // mkv, mka, ts, avi, mpg, asf, wtv and mp4 - and by mediainfo.js 0.2.0 from all but wtv, measured on 7.1.4), and for a native aac fold on
-            // AAC_FOLD_RATED. Every other fold is judged with none: Matroska and Ogg read an aac or opus fold back with none, and AAC_FOLD_RATED says why
-            // MPEG-TS, 3gp and flv stay unpriced, and aac_vbr with them. So a fold that duplicates a stereo of its language is removed instead of encoded, or
-            // is kept and that stereo removed when the fold is strictly better (the survivor rule in the loop below), and an -error mode stops the file before
-            // any encode. It is scored as a bare stream no probe joins to, so the source's own MediaInfo cannot refine the fold's codec (an eac3 fold of an
-            // Atmos track is plain eac3); foldOf keeps the source for the log, foldsBy the setting that folds it.
+            // at 2 channels, with none of the source's lossless, object-audio or Dolby Surround EX flags. It is priced at the rate its encode asks for only
+            // where the next pass has been measured to read that rate back: an ac3 or eac3 fold on every container, whose frame headers carry it (a 224k fold
+            // read back at 224000 by ffprobe from each container that holds it - mkv, mka, ts, avi, mpg, asf, wtv and the mp4 family - and by mediainfo.js
+            // 0.2.0 from all but wtv, within 0.04% from the mp4 family, measured on 7.1.4), and a native aac fold on AAC_FOLD_RATED. One measured exception:
+            // eac3 from a 44.1 kHz source is written at 223715, which ffprobe reads back from mkv, ts and the mp4 family and mediainfo.js from mov (224044
+            // from mp4, m4v and m4a), so that fold is priced 0.13% above its read-back. Every other fold is judged with no rate: Matroska and Ogg read an aac
+            // or opus fold back with none, AAC_FOLD_RATED says why a native aac fold is unpriced elsewhere, an opus fold is a VBR encode whose average follows
+            // the content (libopus at 192k read back at 169165-187833 from the mp4 family on seven real sources), and aac_vbr's encoder is picked per node at
+            // encode time: libfdk_aac's VBR is unmeasured, aac_at's VBR, predicted at 192k, read back at 174315-340702 from the mp4 family and at a nominal
+            // 128k from avi and asf, and the native aac 256k CBR a node with neither falls back to reads back exactly only on AAC_FOLD_RATED; aac_vbr stays
+            // unpriced there as well, since on either VBR encoder no rate is known before the encode. So a fold that duplicates a stereo of its language is
+            // removed instead of encoded, or is kept and that stereo removed when the fold is strictly better (the survivor rule in the loop below), and an
+            // -error mode stops the file before any encode. It is scored as a bare stream no probe joins to, so the source's own MediaInfo cannot refine the
+            // fold's codec (an eac3 fold of an Atmos track is plain eac3); foldOf keeps the source for the log, foldsBy the setting that folds it.
             const foldCodec = aacFamily(codecStereo);
-            const foldBps = isMp4Family(dstContainer) || foldCodec === 'ac3' || foldCodec === 'eac3'
-                || (codecStereo === 'aac' && AAC_FOLD_RATED.includes(dstContainer))
-                ? (codecStereo === 'aac_vbr' ? aacVbrPredictedBps(0) : resolveBitrate(codecStereo, 2)) : 0;
+            const foldBps = foldCodec === 'ac3' || foldCodec === 'eac3' || (codecStereo === 'aac' && AAC_FOLD_RATED.includes(dstContainer))
+                ? resolveBitrate(codecStereo, 2) : 0;
             const asDeduped = (s) => (stereoTierFolds(s) ? { ...s, codec_name: foldCodec, channels: 2, awkChannels: 2, bit_rate: foldBps, awkLossless: false,
                 awkObjectAudio: false, awkMatrixSurround: false, awkQuality: audioQuality({ codec_name: foldCodec, channels: 2, bit_rate: foldBps }), foldOf: s,
                 foldsBy: tierTagOf(s) } : s);
@@ -3825,7 +3829,17 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
                 [...folds].sort((a, b) => rankOrder(a.foldOf, b.foldOf) || a.index - b.index).forEach((v, k) => foldSlot.set(v.index, slots[k]));
             }
             const slotOf = (v) => (foldSlot.has(v.index) ? foldSlot.get(v.index) : v.index);
-            const byQuality = views.sort((a, b) => rankOrder(a, b) || slotOf(a) - slotOf(b));
+            // Under multi-stereo a mono shares the stereo band with the 2.0s, and a stereo-tier fold - a 2.0 this pass makes because the user asked for the
+            // language in stereo - always outranks a lossy mono of its language held at the stereo tier: the fold is encoded and the mono removed in one pass,
+            // on every container, however the mono's measured rate would rank against a fold judged at no rate or at its encode's. It is a property of the
+            // mono, not of the pair, so the order stays total: a fold-over-mono comparator beside rankOrder would cycle (the mono over a 2.0 on quality, the
+            // 2.0 over a rate-less fold on its rate, the fold over the mono). So such a mono sorts behind every track of its language, a 2.0 already in the
+            // file included, and never holds a fold's group (the survivor rule below). Two monos keep their usual rank: a lossless one, which outranks a fold
+            // with no rate (a lossless score is trusted, rate or not) and a priced one on its score, so it is kept and the fold removed; and one
+            // guard_original holds at the surround tier, which the guard protects from the fold. Under channel, or with downmix_to_stereo on, a mono has a
+            // group of its own and nothing changes.
+            const monoBesideFold = (v) => v.awkChannels === 1 && v.awkTier === 'stereo' && !v.awkLossless && foldsByLang.has(v.awkRegionKey);
+            const byQuality = views.sort((a, b) => (monoBesideFold(a) ? 1 : 0) - (monoBesideFold(b) ? 1 : 0) || rankOrder(a, b) || slotOf(a) - slotOf(b));
             // The sort key that decided a pair, walking the same order rankOrder does ('' when everything ties). Quality is only the SECOND key, so a removed
             // track can outscore its survivor (see dedupeGuardBlock's note) - and a removal decided on channels or a tiebreak explains nothing at all unless
             // the survivor's channel count is rendered beside its bitrate.
@@ -3935,9 +3949,9 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
                     // rate-less aac 2.0) would trade a dedicated stereo mix for a fresh downmix. So when a fold heads its group, the group's best-ranked stereo
                     // keeps it instead if it scores at least as well, and the fold is removed before anything is encoded; the next pass then sees that stereo
                     // alone. Only the best-ranked one: a rate-less stereo ranked below a measured one holds nothing, or its estimated score would remove the
-                    // measured stereo beside it. The order itself stays total (a fold-versus-stereo comparator that is quality-only next to rankOrder would
-                    // cycle); a guard_original track keeps its own line.
-                    const top = s.foldOf ? byQuality.find((x) => !x.foldOf && dedupKeyOf(x) === key) : undefined;
+                    // measured stereo beside it. Never a mono, which a fold always outranks (monoBesideFold). The order itself stays total (a fold-versus-
+                    // stereo comparator that is quality-only next to rankOrder would cycle); a guard_original track keeps its own line.
+                    const top = s.foldOf ? byQuality.find((x) => !x.foldOf && !monoBesideFold(x) && dedupKeyOf(x) === key) : undefined;
                     const held = top && top.awkQuality >= s.awkQuality ? top : undefined;
                     if (held) {
                         const guard = dedupeGuardBlock(held, s);
