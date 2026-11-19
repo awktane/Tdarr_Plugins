@@ -27,7 +27,7 @@ const details = () => ({
         duration, so it is flagged with a warning for manual review rather than failed. The same goes for a broadcast .ts or .mpg capture remuxed to mkv or mp4
         in the same job with its video copied, not re-encoded: a capture whose timestamps jump or reset states a longer length than it holds. A later job on
         that file is checked in full again. This check has no setting.\n`,
-    Version: '4.999.71',
+    Version: '4.999.72',
     Tags: 'pre-processing,ffmpeg,stream-order',
     Inputs: [
         {
@@ -1109,16 +1109,16 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     // ffmpeg refuses any map of it, -map 0 included ("Cannot map stream ... unsupported type", exit 234 on jellyfin 7.1.4; -map 0 -map -0:N exits 0), so a
     // remux keeping it fails on every requeue, in any container. clean_and_remux removes it; a run without that meets it here.
     const isUnidentifiedStream = (s) => !['video', 'audio', 'subtitle', 'attachment', 'data'].includes(codecTypeOf(s));
-    // The streams a -c copy cannot carry as they are, which each remux here leaves out of its map: in every container a stream ffmpeg cannot identify, and
-    // two data streams of the mp4 family. One is a stream ffprobe names no codec for - in practice a camera's tmcd timecode track - in mp4/m4v/m4a: the mp4
-    // muxer refuses it outright ("Could not find tag for codec none", exit 234 on jellyfin 7.1.4) and takes the whole command down, so a -map 0 copy of such a
-    // file fails on every requeue. Its timecode survives where the muxer rebuilds it (isMp4RebuiltTimecode). mov copies the track as-is and is left alone.
-    // The other is the chapter track, in mov too, which the muxer always rebuilds from the chapters (see isMp4ChapterTrack). clean_and_remux removes every
-    // such stream the muxer would not put back, so in the designed stack only a run without it meets a lost one. The log line names each stream left out and
-    // says what carries over.
+    // The streams a -c copy cannot carry as they are, which each remux here leaves out of its map: in every container a stream ffmpeg cannot identify,
+    // and two data streams of the mp4 family. One is a stream ffprobe names no codec for (UNNAMED_CODECS, defined further down but set before any call
+    // reaches this) - in practice a camera's tmcd timecode track - in mp4/m4v/m4a: the mp4 muxer refuses it outright ("Could not find tag for codec
+    // none", exit 234 on jellyfin 7.1.4) and takes the whole command down, so a -map 0 copy of such a file fails on every requeue. Its timecode
+    // survives where the muxer rebuilds it (isMp4RebuiltTimecode). mov copies the track as-is and is left alone. The other is the chapter track, in mov
+    // too, which the muxer always rebuilds from the chapters (see isMp4ChapterTrack). clean_and_remux removes every such stream the muxer would not put
+    // back, so in the designed stack only a run without it meets a lost one. The log line names each stream left out and says what carries over.
     const mp4UncopyableStreams = (container, streams) => {
         const c = String(container || '').toLowerCase();
-        const noCodec = (s) => ['mp4', 'm4v', 'm4a'].includes(c) && codecTypeOf(s) === 'data' && ['', 'unknown', 'none'].includes(codecNameOf(s));
+        const noCodec = (s) => ['mp4', 'm4v', 'm4a'].includes(c) && codecTypeOf(s) === 'data' && UNNAMED_CODECS.includes(codecNameOf(s));
         return (streams || []).filter((s) => isUnidentifiedStream(s) || noCodec(s) || (isMp4Family(c) && isMp4ChapterTrack(s)));
     };
     // The dropped streams whose data really leaves the output - all of them but a track the muxer rebuilds - so an Expected results line never promises one.

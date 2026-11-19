@@ -14,7 +14,7 @@ const details = () => ({
                      -Stack order: clean_and_remux first; video_clean / audio_clean / sub_worker in any order (sub_worker before video_clean when the video
                      carries closed captions); stream_ordering last. Embedded closed captions are why sub_worker goes first: re-encoding is the one thing that
                      can destroy them (see guard_captions).\n\n`,
-    Version: '3.999.99',
+    Version: '3.999.100',
     Tags: 'pre-processing,ffmpeg,video only,hevc,h265,h264,av1,configurable',
     Inputs: [
         {
@@ -1004,16 +1004,16 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     // ffmpeg refuses any map of it, -map 0 included ("Cannot map stream ... unsupported type", exit 234 on jellyfin 7.1.4; -map 0 -map -0:N exits 0), so a
     // remux keeping it fails on every requeue, in any container. clean_and_remux removes it; a run without that meets it here.
     const isUnidentifiedStream = (s) => !['video', 'audio', 'subtitle', 'attachment', 'data'].includes(codecTypeOf(s));
-    // The streams a -c copy cannot carry as they are, which each remux here leaves out of its map: in every container a stream ffmpeg cannot identify, and
-    // two data streams of the mp4 family. One is a stream ffprobe names no codec for - in practice a camera's tmcd timecode track - in mp4/m4v/m4a: the mp4
-    // muxer refuses it outright ("Could not find tag for codec none", exit 234 on jellyfin 7.1.4) and takes the whole command down, so a -map 0 copy of such a
-    // file fails on every requeue. Its timecode survives where the muxer rebuilds it (isMp4RebuiltTimecode). mov copies the track as-is and is left alone.
-    // The other is the chapter track, in mov too, which the muxer always rebuilds from the chapters (see isMp4ChapterTrack). clean_and_remux removes every
-    // such stream the muxer would not put back, so in the designed stack only a run without it meets a lost one. The log line names each stream left out and
-    // says what carries over.
+    // The streams a -c copy cannot carry as they are, which each remux here leaves out of its map: in every container a stream ffmpeg cannot identify,
+    // and two data streams of the mp4 family. One is a stream ffprobe names no codec for (UNNAMED_CODECS, defined further down but set before any call
+    // reaches this) - in practice a camera's tmcd timecode track - in mp4/m4v/m4a: the mp4 muxer refuses it outright ("Could not find tag for codec
+    // none", exit 234 on jellyfin 7.1.4) and takes the whole command down, so a -map 0 copy of such a file fails on every requeue. Its timecode
+    // survives where the muxer rebuilds it (isMp4RebuiltTimecode). mov copies the track as-is and is left alone. The other is the chapter track, in mov
+    // too, which the muxer always rebuilds from the chapters (see isMp4ChapterTrack). clean_and_remux removes every such stream the muxer would not put
+    // back, so in the designed stack only a run without it meets a lost one. The log line names each stream left out and says what carries over.
     const mp4UncopyableStreams = (container, streams) => {
         const c = String(container || '').toLowerCase();
-        const noCodec = (s) => ['mp4', 'm4v', 'm4a'].includes(c) && codecTypeOf(s) === 'data' && ['', 'unknown', 'none'].includes(codecNameOf(s));
+        const noCodec = (s) => ['mp4', 'm4v', 'm4a'].includes(c) && codecTypeOf(s) === 'data' && UNNAMED_CODECS.includes(codecNameOf(s));
         return (streams || []).filter((s) => isUnidentifiedStream(s) || noCodec(s) || (isMp4Family(c) && isMp4ChapterTrack(s)));
     };
     // The dropped streams whose data really leaves the output - all of them but a track the muxer rebuilds - so an Expected results line never promises one.
@@ -4270,6 +4270,13 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
             return `☑Expected results: ${mappedFor(written).map((s) => (isPrimary(s) ? primaryToken
                 : summariseStream(movLangReadBack(dstContainer, dvCopyReadBack(dstContainer, enrichStream(carried(s))))))).join('')}\n`;
         };
+        // Every exit copies the subtitles, and a copy of one ffmpeg cannot name fails the write (the unnamed subtitle codec section), so a file this run
+        // would write stops instead, before any preset is set rather than in ffmpeg on every requeue: in sealPreset, which every exit passes, and first
+        // wherever the write is certain ahead of costly work (the caption read and the test encodes, in the transcode branch).
+        const stopOnUnnamedSubs = () => {
+            const unnamed = keptFor(primary).filter(unnamedSub);
+            if (unnamed.length) failFile(unnamedSubStop(unnamed));
+        };
         // The ending every exit's preset shares: the mp4 tag plan, timecode and name-carry args, muxer, and the log lines for these and the drops. writes holds
         // the global tags the exit sets (the transcode's globalWrites, a verdict's VQ_TAG; none on the strip); written is the primary as keptFor takes it.
         // dropsDv says the exit itself takes the primary's Dolby Vision away (a strip, an encode that carries no RPU), so no .mov box of its is lost; act is
@@ -4278,10 +4285,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         // under its own fourcc, so a stand-in keeps its output ordinal, and the restore says its copied original's own loss beside its Expected results.
         // On an encode the copied streams' loss line names the encode's copy.
         const sealPreset = (inputSide, out, writes, written = primary, { dropsDv = false, act = 'remux', copied = false } = {}) => {
-            // Every exit copies the subtitles, and a copy of one ffmpeg cannot name fails the write (the unnamed subtitle codec section), so the file
-            // stops here, before any preset is set, rather than in ffmpeg on every requeue.
-            const unnamed = keptFor(written).filter(unnamedSub);
-            if (unnamed.length) failFile(unnamedSubStop(unnamed));
+            stopOnUnnamedSubs();
             const tagPlan = mp4TagPlan(dstContainer, file.ffProbeData.format?.tags, writes);
             const kept = keptFor(written);
             const copies = copied ? kept : kept.map((s) => (s === written ? { codec_type: 'video' } : s));
@@ -5887,6 +5891,9 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
                 }
             }
             if (reasonTags.length === 0) reasonTags.push('shrink');   // a same-codec shrink with no other visible transform
+            // No skip follows: from here the run writes - the caption-withdraw remux or the encode - or fails the file, so one that cannot be written stops
+            // now, ahead of the caption read and the test encodes.
+            stopOnUnnamedSubs();
             const ccStale = ccStripStaleWhy();
             if (ccStale) return emitCcClear(ccStale);
             response.infoLog += staleLine;

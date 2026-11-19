@@ -15,7 +15,7 @@ const details = () => ({
                   closed captions); stream_ordering last.\n\n
                   Because it can delete and re-encode audio, set the options deliberately - this can be destructive, especially with incorrectly
                   tagged audio tracks`,
-    Version: '4.999.104',
+    Version: '4.999.105',
     Tags: 'pre-processing,ffmpeg,audio_only,configurable',
     Inputs: [
         {
@@ -1345,16 +1345,16 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     // ffmpeg refuses any map of it, -map 0 included ("Cannot map stream ... unsupported type", exit 234 on jellyfin 7.1.4; -map 0 -map -0:N exits 0), so a
     // remux keeping it fails on every requeue, in any container. clean_and_remux removes it; a run without that meets it here.
     const isUnidentifiedStream = (s) => !['video', 'audio', 'subtitle', 'attachment', 'data'].includes(codecTypeOf(s));
-    // The streams a -c copy cannot carry as they are, which each remux here leaves out of its map: in every container a stream ffmpeg cannot identify, and
-    // two data streams of the mp4 family. One is a stream ffprobe names no codec for - in practice a camera's tmcd timecode track - in mp4/m4v/m4a: the mp4
-    // muxer refuses it outright ("Could not find tag for codec none", exit 234 on jellyfin 7.1.4) and takes the whole command down, so a -map 0 copy of such a
-    // file fails on every requeue. Its timecode survives where the muxer rebuilds it (isMp4RebuiltTimecode). mov copies the track as-is and is left alone.
-    // The other is the chapter track, in mov too, which the muxer always rebuilds from the chapters (see isMp4ChapterTrack). clean_and_remux removes every
-    // such stream the muxer would not put back, so in the designed stack only a run without it meets a lost one. The log line names each stream left out and
-    // says what carries over.
+    // The streams a -c copy cannot carry as they are, which each remux here leaves out of its map: in every container a stream ffmpeg cannot identify,
+    // and two data streams of the mp4 family. One is a stream ffprobe names no codec for (UNNAMED_CODECS, defined further down but set before any call
+    // reaches this) - in practice a camera's tmcd timecode track - in mp4/m4v/m4a: the mp4 muxer refuses it outright ("Could not find tag for codec
+    // none", exit 234 on jellyfin 7.1.4) and takes the whole command down, so a -map 0 copy of such a file fails on every requeue. Its timecode
+    // survives where the muxer rebuilds it (isMp4RebuiltTimecode). mov copies the track as-is and is left alone. The other is the chapter track, in mov
+    // too, which the muxer always rebuilds from the chapters (see isMp4ChapterTrack). clean_and_remux removes every such stream the muxer would not put
+    // back, so in the designed stack only a run without it meets a lost one. The log line names each stream left out and says what carries over.
     const mp4UncopyableStreams = (container, streams) => {
         const c = String(container || '').toLowerCase();
-        const noCodec = (s) => ['mp4', 'm4v', 'm4a'].includes(c) && codecTypeOf(s) === 'data' && ['', 'unknown', 'none'].includes(codecNameOf(s));
+        const noCodec = (s) => ['mp4', 'm4v', 'm4a'].includes(c) && codecTypeOf(s) === 'data' && UNNAMED_CODECS.includes(codecNameOf(s));
         return (streams || []).filter((s) => isUnidentifiedStream(s) || noCodec(s) || (isMp4Family(c) && isMp4ChapterTrack(s)));
     };
     // The dropped streams whose data really leaves the output - all of them but a track the muxer rebuilds - so an Expected results line never promises one.
@@ -3383,6 +3383,13 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         response.infoLog += workDone + skipDone; workDone = ''; skipDone = '';
     };
     const failWithBuffers = (msg) => { flushBuffers(); failFile(msg); };
+    // A write copies every subtitle, and a copy of one ffmpeg cannot name fails it (the unnamed subtitle codec section), so a run that will write stops
+    // instead, its decisions flushed and nothing written: before a loudness analysis wherever the write is already certain (buildLoudnormFilter, the
+    // leftovers loop), else at the preset build. A run with nothing to write skips as before.
+    const stopOnUnnamedSubs = () => {
+        const unnamed = file.ffProbeData.streams.filter(unnamedSub);
+        if (unnamed.length) failWithBuffers(unnamedSubStop(unnamed));
+    };
 
     // The one condition three separate features have to give up on - resolveChannels found nothing usable in ffprobe, mediaInfo OR the channel layout. One
     // builder so the diagnosis reads the same whichever setting hit it first; only the [input=value] tag and the consequence clause differ per caller.
@@ -4418,8 +4425,11 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         // A sample rate read off either probe, as a plain integer in a real audio range - it is spliced into the filter string, so nothing else passes.
         const sampleRateOf = (v) => { const n = Number(v); return Number.isInteger(n) && n >= 8000 && n <= 768000 ? n : 0; };
         // `recordDecline`: the caller stamps a declined verdict (on Matroska: a leftover's copy stamp, a ride-along encode's stamp, the remix exit's fold
-        // stamp), so the decline line says so.
-        const buildLoudnormFilter = (streamIndex, srcAudioIdx, preFilter, preset, recordDecline = false) => {
+        // stamp), so the decline line says so. `decides`: the analysis decides whether the run writes at all (the leftovers loop's two sites, which stop on
+        // their own once another change has set convert). Every other caller rides on an operation already decided, and on a container that keeps the stamp
+        // (loudnormTagPersists) a leftover's analysis writes in every outcome but one - a declined correction whose trim check could not run - so there the
+        // write is taken as certain too, that one case included, and a run that cannot be written stops before the analysis (stopOnUnnamedSubs).
+        const buildLoudnormFilter = (streamIndex, srcAudioIdx, preFilter, preset, recordDecline = false, decides = false) => {
             if (loudnormMeasureCount >= LOUDNORM_MAX_TRACKS) {
                 if (!loudnormCapWarned) {
                     response.infoLog += `☒[method_loudnorm=${methodLoudnorm}] More than ${LOUDNORM_MAX_TRACKS} audio tracks to normalize - measuring `
@@ -4432,6 +4442,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
             const failedPass = (pass, error) => failWithBuffers(`${streamTag(streamIndex)}[method_loudnorm=${methodLoudnorm}] loudnorm ${pass} pass failed `
                 + `(${error}) - if this file has known corruption, try clean_and_remux's recover_bad_timestamps/recover_bad_data first; if the codec itself is `
                 + `unsupported, that won't help`);
+            if (!decides || loudnormTagPersists) stopOnUnnamedSubs();
             const analysis = measureLoudness(srcAudioIdx, preFilter, preset);
             if (analysis.error) failedPass('analysis', analysis.error);
             const { stats } = analysis;
@@ -4963,12 +4974,13 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         // -ac AFTER an explicit -filter:a, so neither the limiter nor loudnorm would see the folded signal. Returns { arg, measured, changed, declined,
         // recorded }: `measured` and `recorded` gate the awk_loudnorm stamp (loudnormRideStamp), `changed` the ride-along log tag, `declined` marks a
         // correction its trial refused (buildLoudnormFilter), which `recorded` says the stamp keeps. Callers that don't run loudnorm read them all false.
-        const stereoArg = (idx, srcStream) => {
+        // `decides` is buildLoudnormFilter's: set only by the leftovers loop's remix, which measures the fold to decide whether to make it.
+        const stereoArg = (idx, srcStream, decides = false) => {
             const fold = foldFilter(srcStream, 'stereo', (methodStereoDownmix === 'dialogue') ? downmixMatrix(srcStream) : null);
             if (methodLoudnorm === 'disabled') return { arg: ` -filter:a:${idx} "${fold}"`, measured: false, changed: false };
             const srcAudioIdx = inputAudioIdxMap.get(srcStream.index);
             const { filter, changed, measured, declined, recorded } = buildLoudnormFilter(srcStream.index, srcAudioIdx, fold, LOUDNORM_PRESETS[methodLoudnorm],
-                loudnormTagPersists);
+                loudnormTagPersists, decides);
             return { arg: ` -filter:a:${idx} "${filter}"`, measured, changed, declined, recorded };
         };
 
@@ -5396,6 +5408,8 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
                 && remixFoldsTrack(s, channels);
             const loudnormStampSkips = (s, stamp, targetCodec, channels) => (stamp.kind === 'f'
                 ? remixRoute(s, targetCodec, channels) && loudnormStampHolds(s, stamp) : targetCodec === null || loudnormStampHolds(s, stamp));
+            // A change above has already made the write certain: a run that cannot be written stops before the stamp reads and the analyses below.
+            if (convert === true) stopOnUnnamedSubs();
             // COLLECT, then MEASURE, then emit: every leftover whose correction is a bare analysis of its own track goes to prefetchLoudness in one pass
             // before the loop below emits anything, and the loop reads the results back through measureLoudness. The test mirrors the loop's path to its
             // pre-filter-free buildLoudnormFilter call, so a divergence costs a wasted or a missed prefetch, never a wrong measurement; a track the opus
@@ -5414,8 +5428,12 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
                     && !opusLayoutFor(ffstream, channels).ok && !opusInPlace(ffstream, targetCodec))) continue;
                 leftoverIdxs.push(srcAudioIdx);
             }
+            // On a container that keeps the stamp a leftover's analysis is a write (buildLoudnormFilter's `decides`), so a run that cannot be written stops
+            // before measuring any of these, batched or alone - after the stamp reads above, so a file every stamp still covers skips.
+            if (loudnormTagPersists && leftoverIdxs.length) stopOnUnnamedSubs();
             prefetchLoudness(leftoverIdxs.slice(0, Math.max(0, LOUDNORM_MAX_TRACKS - loudnormMeasureCount)), preset);
             for (const ffstream of audioStreams) {
+                if (convert === true) stopOnUnnamedSubs();   // an earlier leftover's write: before this track's stamp read and analysis
                 if (removedIndices.has(ffstream.index)) continue;
                 const outputAudioIdx = outputAudioIdxMap.get(ffstream.index);
                 const srcAudioIdx = inputAudioIdxMap.get(ffstream.index);
@@ -5483,7 +5501,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
                             // unmeasured, must not be flattened from surround to stereo for nothing. The codec_force remix fires unconditionally because there
                             // the codec change IS the requested operation and loudnorm merely rides along.
                             const guarded = guardBlocks(ffstream, codecStereo, 2, channels);
-                            const two = stereoArg(guarded ? newStreamOutputIdx : outputAudioIdx, ffstream);
+                            const two = stereoArg(guarded ? newStreamOutputIdx : outputAudioIdx, ffstream, true);
                             // The fold's verdict is cached in the route-scoped 'f' stamp, never the 'c' one: stereoArg measured the stereo FOLD, which this
                             // track never becomes here. A fold reads 0.95-3.0 LU quieter than the track natively (0.12 LU only on pure dialogue; measured on
                             // this build), past LOUDNORM_TOLERANCE_LU, so a 'c' stamp would claim the surround content is at target and, once the settings
@@ -5530,7 +5548,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
 
                 const srcBitrate = Number(ffstream.bit_rate || 0);
                 const preFilter = loudnormRelabel || ac3RematrixFilter(targetCodec, ffstream);
-                const { filter, changed, measured, recorded } = buildLoudnormFilter(ffstream.index, srcAudioIdx, preFilter, preset, loudnormTagPersists);
+                const { filter, changed, measured, recorded } = buildLoudnormFilter(ffstream.index, srcAudioIdx, preFilter, preset, loudnormTagPersists, true);
                 if (!changed) {
                     // Already within tolerance. On a tag-persisting container, stamp it (a metadata-only remux) so a FUTURE run can skip re-measuring while
                     // the preset stays the same. On a container that would drop the tag, do NOTHING (a true no-op) - stamping there would just remux every
@@ -5650,10 +5668,8 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
                 .map((t) => summariseStream(movLangReadBack(dstContainer, dvCopyReadBack(dstContainer, t.stream)), t.out)).join('');
         };
 
-        // Every preset here copies the subtitles, and a copy of one ffmpeg cannot name fails the write (the unnamed subtitle codec section): a run that
-        // would write stops here instead, its decisions flushed, while one with nothing to write skips as before.
-        const unnamedKept = convert === true ? file.ffProbeData.streams.filter(unnamedSub) : [];
-        if (unnamedKept.length) failWithBuffers(unnamedSubStop(unnamedKept));
+        // The last point for the unnamed-subtitle stop (stopOnUnnamedSubs): a write no loudness analysis preceded, or one a leftover's analysis decided.
+        if (convert === true) stopOnUnnamedSubs();
         response.infoLog += workDone + skipDone;
         if (convert === true) {
             // Dispositions (default flag) are intentionally untouched: ffmpeg copies the source disposition onto mapped/transcoded outputs, so a downmix from a
