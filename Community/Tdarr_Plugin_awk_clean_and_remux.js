@@ -32,7 +32,7 @@ const details = () => ({
                      -Includes option to attempt to recover damaged or corrupted files by removing corrupt frames and fixing timestamps\n\n
                      -Embedded fonts are kept while a styled subtitle that uses them (ASS/SSA) survives, and removed once orphaned. Unidentifiable
                          attachments are left untouched on mkv, and dropped for an mp4 target (which cannot carry any attachment).\n\n`,
-    Version: '4.999.98',
+    Version: '4.999.99',
     Tags: 'pre-processing,ffmpeg,configurable',
     Inputs: [
         {
@@ -301,9 +301,12 @@ const details = () => ({
                 video in a pixel format mkv does not store (most RGB, 4:4:4 and 10-bit formats) - so for those no container choice is a way out. Blu-ray,
                 DVD, signed 8-bit, unsigned and planar PCM, which neither stores as they are, are instead repacked as plain PCM without losing a sample, as
                 are big-endian float and 64-bit PCM bound for mkv.
-                \\nA subtitle ffmpeg cannot name (a WebVTT track mkvmerge wrote, or a USF or Kate one) is governed the same way, but stops the file only when
-                this run would remux it anyway - a file with nothing else to change is left as it is. drop deletes the subtitle; mkv_fallback stops as error
-                does. Converting it outside Tdarr keeps it: extract it with mkvextract, convert it (to srt, say) and mux the result back with mkvmerge.`,
+                \\nA subtitle ffmpeg cannot name - in Matroska a WebVTT track mkvmerge wrote, or a USF, Kate or BMP one; in AVI a txts stream it cannot
+                identify; in NUT one whose tag it does not know, or that has none (the other awk plugins write a NUT file back with a tagged one kept, but mkv
+                and mp4 refuse every one) - is governed the same way, but stops the file only when this run would remux it anyway - a file with nothing else
+                to change is left as it is. drop deletes the subtitle; mkv_fallback stops as error does. Converting it outside Tdarr keeps only a Matroska
+                WebVTT track: extract it with mkvextract, convert it to srt with ffmpeg and mux the result back with mkvmerge - or, from a .webm, which
+                holds no srt, mux the .vtt back with ffmpeg.`,
         },
         {
             name: 'guard_audio_language',
@@ -1015,9 +1018,11 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     // ===== END SHARED: mp4-family container =====
     // ===== SHARED [audio_clean, clean_and_remux, stream_ordering, sub_worker, video_clean]: matroska-family container =====
     // -=-=-= isMatroskaFamily [all five] =-=-=-
-    // The Matroska family: mkv, its audio (mka) and subtitle (mks) spellings, and WebM, the Matroska subset. All of them store arbitrary tags and flags
-    // natively, so each "does this survive a remux" test starts here - and each consumer keeps its own measurement of the property it relies on.
-    const isMatroskaFamily = (container) => ['mkv', 'mka', 'mks', 'webm'].includes(String(container || '').toLowerCase());
+    // The Matroska family: mkv, its audio (mka), subtitle (mks) and stereoscopic 3D (mk3d) spellings, and WebM, the Matroska subset. All of them store
+    // arbitrary tags and flags natively, so each "does this survive a remux" test starts here - and each consumer keeps its own measurement of the property
+    // it relies on. A .mk3d reads exactly as the same bytes named .mkv (every ffprobe and mediaInfo field, measured on jellyfin 7.1.4 and mediainfo.js
+    // 0.2.0); no plugin writes one, since ffmpeg picks no muxer by that extension, so only the tests that read a source meet it.
+    const isMatroskaFamily = (container) => ['mkv', 'mka', 'mks', 'mk3d', 'webm'].includes(String(container || '').toLowerCase());
     // ===== END SHARED: matroska-family container =====
     // ===== SHARED [clean_and_remux, stream_ordering]: mpeg ts/ps container =====
     // -=-=-= isMpegTsPsFamily  [clean_and_remux, stream_ordering] =-=-=-
@@ -1339,22 +1344,34 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     // -=-=-= unnamedSubStop  [all five] =-=-=-
     // The line a pass that would copy the unnamed subtitles `subs` out of a `container` file stops on, after its ☒: one is named in the [s N] field,
     // several in the text, each with the CodecID mediaInfo reads for it. setting is clean_and_remux's [input=value] tag, and remove words a plugin's own way
-    // to delete the track. In Matroska, keeping one means extracting, converting and muxing it back, since mkvmerge converts no subtitle (measured on
-    // jellyfin-ffmpeg 7.1.4: an S_TEXT/WEBVTT track taken out with mkvextract, made an srt by ffmpeg and muxed back with mkvmerge reads as subrip, and the
-    // copy that failed runs). Nothing keeps one anywhere else - mkvextract opens no AVI or NUT, mkvmerge opens no NUT and reads an AVI without its txts
-    // stream, and no muxer but nut keeps one - so there the line offers the removal alone, by default an ffmpeg copy that leaves it out (measured on an AVI
-    // and a NUT: the rest copies whole, and the file then writes).
+    // to delete the track. Only a Matroska WebVTT track (CodecID S_TEXT/WEBVTT) has a way to keep it, so only that CodecID is offered one (measured on
+    // jellyfin-ffmpeg 7.1.4 and mkvtoolnix 103): mkvextract takes it out as a .vtt, ffmpeg makes that an srt and mkvmerge muxes the srt back, where it
+    // reads as subrip and the copy that failed runs. A .webm holds no srt, and mkvmerge writes no subtitle into WebM at all - it refuses WebVTT and srt
+    // alike, so it cannot even remove one from a .webm that holds another subtitle - so a .webm's routes are ffmpeg's: the .vtt muxed back in the track's
+    // place reads as webvtt, and the removal copies the rest whole. Nothing keeps any other kind (ffmpeg reads no USF or Kate subtitle, and mkvextract
+    // extracts no S_IMAGE/BMP), one whose CodecID went unread, or a subtitle outside Matroska (mkvextract opens no AVI or NUT, mkvmerge opens no NUT and
+    // reads an AVI without its txts stream, and no muxer but nut keeps one), so those are offered the removal alone, by default an ffmpeg copy that leaves
+    // them out (measured on an AVI, a NUT and a .webm: the rest copies whole, and the file then writes).
     const unnamedSubStop = (subs, container, setting = '', remove = null) => {
         const one = subs.length === 1;
         const it = one ? 'it' : 'them';
         const lead = `${one ? streamTag(subs[0].index) : ''}${setting}`;
-        const matroska = isMatroskaFamily(container);
-        const removal = remove ? remove(it) : matroska ? `remove ${it} with mkvmerge`
-            : `remove ${it} with ffmpeg (-map 0${subs.map((s) => ` -map -0:${s.index}`).join('')} -c copy)`;
+        const webm = container === 'webm';
+        const dropMaps = `-map 0${subs.map((s) => ` -map -0:${s.index}`).join('')}`;
+        const removal = remove ? remove(it)
+            : isMatroskaFamily(container) && !webm ? `remove ${it} with mkvmerge` : `remove ${it} with ffmpeg (${dropMaps} -c copy)`;
+        const vtt = isMatroskaFamily(container) ? subs.filter((s) => mediaInfoFor(s)?.CodecID === 'S_TEXT/WEBVTT') : [];
+        const left = subs.filter((s) => !vtt.includes(s)).map((s) => `s${s.index}`);
+        const v = vtt.length === 1 ? 'it' : 'them';
+        const vttMaps = vtt.map((s, n) => ` -map ${n + 1}`).join('');
+        const route = webm ? ` and mux the .vtt${vtt.length > 1 ? ' files' : ''} back with ffmpeg (${dropMaps}${vttMaps} -c copy, `
+            + `${vtt.length > 1 ? 'each .vtt an input after the file' : 'the .vtt the second input'})`
+            : `, convert ${v} to srt with ffmpeg and mux the result back with mkvmerge`;
+        const keep = !vtt.length ? '' : `to keep ${left.length ? vtt.map((s) => `s${s.index}`).join(', ') : it}, extract ${v} with mkvextract${route}`
+            + `${left.length ? `, leaving out ${left.join(', ')}` : ''}; or `;
         return `${lead}${lead ? ' ' : ''}ffmpeg names no codec for ${one ? `this subtitle${codecIdNote(subs[0])}`
             : `subtitles ${subs.map((s) => `s${s.index}${codecIdNote(s)}`).join(', ')}`} and cannot copy ${it}, so this file cannot be written back - `
-            + `${matroska ? `to keep ${it}, extract ${it} with mkvextract, convert ${it} (to srt, say) and mux the result back with mkvmerge; or ` : ''}`
-            + `${removal}; then requeue`;
+            + `${keep}${removal}; then requeue`;
     };
     // ===== END SHARED: unnamed subtitle codec =====
 
@@ -4607,7 +4624,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         // A subtitle ffmpeg cannot name (unnamedSubsRefused: mkv and mp4 refuse every one) that is still mapped fails this run's remux inside ffmpeg on every
         // requeue, so the run stops here with it named and the file untouched - under error, and under mkv_fallback, which has nowhere to fall back to. A run
         // with nothing to remux leaves the file as it is. method_unmuxable=drop removed it in the loop, and language_sub or remove_sub_sdh may have. The
-        // remedy reads the source's container: only a Matroska one has a route that keeps the subtitle.
+        // remedy reads the source's container: only a Matroska WebVTT track has a route that keeps it (unnamedSubStop).
         const unnamedKept = unnamedSubsRefused(dstContainer, streams.filter((s) => !removedIndices.has(s.index)));
         if (convert && unnamedKept.length) {
             failWithBuffers(unnamedSubStop(unnamedKept, srcContainer, `[method_unmuxable=${methodUnmuxable}]`,
