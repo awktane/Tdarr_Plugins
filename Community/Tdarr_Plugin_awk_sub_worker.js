@@ -45,7 +45,7 @@ const details = () => ({
                 Embedded closed captions are why this plugin goes before video_clean: re-encoding the video is the one thing that can destroy them. Extract
                 with remove_source stops the file in a library that writes its output to another folder (folder-to-folder), since the sidecars would land
                 beside the source, where the output never sees them.`,
-    Version: '3.999.123',
+    Version: '3.999.124',
     Tags: 'pre-processing,post-processing,ffmpeg,subtitle only,configurable',
     Inputs: [
         {
@@ -172,7 +172,10 @@ const details = () => ({
                 whose name the import does not apply (under method_import_metadata=embedded, or beside the sidecar the track takes its name from) and that gives
                 a language, a role or - outside mp4, m4v and mov - a title no track holding its text has: it is the only record of it, until you rename or
                 delete it. So is a hidden closed-caption sidecar (embedded_cc) whose text is already in the file, until the captions are removed from the
-                video: it is the record that stops them being read out of the video again.
+                video: it is the record that stops them being read out of the video again. A sidecar that keeps a name the import does not apply from
+                speaking stays beside that name too - the one the track takes its name from, and where the name's own track was removed every other sidecar
+                of its text - since alone the name could retag a track under method_import_metadata=sidecar; where an earlier run listed one of them for
+                deletion, one lossless copy of the video takes it off the list.
                 \\nfalse - keep both copies: no extracted subtitle leaves the video, and no sidecar is deleted on import. deduplicate=enabled_checkmedia still
                 removes a duplicate or empty subtitle track from the video whatever this says.
                 \\nWhen import deletes: add this plugin to the stack ONCE. It declares no Stage, so Tdarr runs that same entry again after you accept the
@@ -4246,12 +4249,63 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
             u.title || u.lang ? 'metadata' : 'roles'}, so ${what} its name gives ${lives} only there -${
             advise ? ` set method_import_metadata=sidecar to put ${them} on the track, or` : ''} rename or delete the sidecar to drop ${them}\n`;
     };
+    const SDH_REMOVED_WORDS = ", and clean_and_remux's remove_sub_sdh=all would then remove it";
+    const plural = (n, one, many) => (n > 1 ? many : one);
+    const roleWords = (roles) => `the ${roles.join(' and ')} role${plural(roles.length, '', 's')}`;
+    // The role words for a set of disposition flags: a role's token where DISPOSITIONS has one (hearing_impaired and captions are both sdh), else the flag.
+    const flagRoles = (flags) => [...new Set([...flags].filter((fl) => fl !== 'default')
+        .map((fl) => (DISPOSITIONS.find((d) => d.flags.includes(fl)) || { token: fl }).token))];
+    // What deleting the sidecars a track takes its name from (`by`) does to it, from `land` (landingOf, in the import): the names that speak once they are
+    // gone (next) and what their retune writes - a title, roles gained, roles lost. Offered as a plain choice, it led straight to the loss (measured: the
+    // plain twin of a removed SDH track flagged SDH, then removed by remove_sub_sdh=all; a .forced name's retune took an SDH track's flag off).
+    const landWords = (by, land) => {
+        const gives = [land.title && `the title '${logSafe(land.title)}'`, land.gained.length && roleWords(land.gained)].filter(Boolean);
+        if (!gives.length) return `deleting ${by} instead takes ${roleWords(land.lost)} off this track`;
+        return `deleting ${by} instead gives this track ${gives.join(' and ')}${land.lost.length ? `, in place of its ${land.lost.join(' and ')}`
+            + ` role${plural(land.lost.length, '', 's')}` : ''}${land.gained.includes('sdh') ? SDH_REMOVED_WORDS : ''}`;
+    };
+    const roleChange = (land) => !!land && (land.gained.length > 0 || land.lost.length > 0);
     // Under method_import_metadata=sidecar, a sidecar of the track whose name does not speak for it (`speakers` do): an earlier name beside the current one,
-    // one whose own track has left the file, or an apart group's other member. What its name gives lives only there, and it stays.
-    const unspokenLine = (at, rel, u, speakers) => {
+    // one whose own track has left the file, or an apart group's other member. What its name gives lives only there, and it stays. `land` (landWords): what
+    // deleting the speakers does instead, said where that changes a role, and where rel would not then speak, whose names would.
+    const unspokenLine = (at, rel, u, speakers, land) => {
         const { what, lives, them } = unappliedWords(u); const by = speakers.map((x) => logSafe(x)).join(', ');
+        const nextBy = land ? land.next.map((x) => logSafe(x)).join(', ') : '';
+        const drop = `delete ${logSafe(rel)} to drop ${them}`;
+        const remedy = land && !land.next.includes(rel) && nextBy ? `${drop}; deleting ${by} instead lets ${nextBy} retag the track`
+            : roleChange(land) ? `${drop}; ${landWords(by, land)}` : `delete ${by} to apply ${them}, or ${logSafe(rel)} to drop ${them}`;
         return `☑${streamTag(at)}[method_import_metadata=sidecar] Not retagging the track from ${logSafe(rel)}: it takes its name from ${by}, so ${what} that`
-            + ` name gives ${lives} only there - delete ${by} to apply ${them}, or ${logSafe(rel)} to drop ${them}\n`;
+            + ` name gives ${lives} only there - ${remedy}\n`;
+    };
+    // Under remove_source=true, the sidecars the track takes its name from (`speakers`), kept while the names they silence (`quiet`) stay on disk. Under
+    // method_import_metadata=embedded the track keeps its own metadata whichever name is there, so deleting the speakers retags nothing.
+    const silencingLine = (at, speakers, quiet, land) => {
+        const by = speakers.map((x) => logSafe(x)).join(', '); const hush = quiet.map((x) => logSafe(x)).join(', '); const many = speakers.length > 1;
+        const them = plural(speakers.length, 'it', 'them');
+        const why = metadataMode === 'embedded' ? `the track answers to ${plural(speakers.length, 'its name', 'their names')}, not to ${hush}`
+            : `the track takes its name from ${them}, not from ${hush}`;
+        const nextBy = land ? land.next.map((x) => logSafe(x)).join(', ') : '';
+        const plain = nextBy ? `, or ${by} to let ${nextBy} retag the track` : '';
+        const rest = metadataMode === 'embedded' ? '' : roleChange(land) ? `, but ${landWords(by, land)}` : plain;
+        return `☑${streamTag(at)}[remove_source=true] Keeping ${by} although ${many ? 'their' : 'its'} text is in the file - ${why}; delete ${hush} to let ${
+            them} go${rest}\n`;
+    };
+    // Under remove_source=true, a sidecar of the text kept while names of it that say nothing for any track (`quiet`, giving `roles`) stay on disk: a moved
+    // twin's (`moved`), whose index shows the move, or any other, kept so a later shift of the tracks cannot leave them speaking. `twins`: the tracks now
+    // at the quiet names' own indices.
+    const showsLine = (at, rel, quiet, roles, moved, twins) => {
+        const hush = quiet.map((x) => logSafe(x.rel)).join(', '); const many = quiet.length > 1;
+        const removed = [...new Set(quiet.map((x) => x.index))].length;
+        const them = plural(quiet.length, 'it', 'them');
+        const why = !moved ? `while ${hush} ${plural(quiet.length, 'stays', 'stay')}, which no track holding the text answers to, every sidecar of the`
+            + ` text stays with ${them}, so a later shift of the tracks cannot leave ${them} speaking for a twin`
+            : `its index shows the move: the track${plural(removed, '', 's')} ${hush} came from ${plural(removed, 'was', 'were')} removed and the twins after`
+            + ` ${plural(removed, 'it', 'them')} moved up, so ${many ? 'those names do' : 'that name does'} not speak for the`
+            + ` twin${plural(twins.length, '', 's')} now at ${twins.length ? twins.map((i) => `s${i}`).join(', ') : 'that index'}`;
+        const first = !moved ? '' : ` - deleted first, it lets ${many ? 'them' : 'that name'} retag ${plural(twins.length, 'that twin', 'those twins')}${
+            metadataMode === 'embedded' ? ' under method_import_metadata=sidecar' : ''}${roles.length ? ` with ${roleWords(roles)}${roles.includes('sdh')
+            ? SDH_REMOVED_WORDS : ''}` : ''}`;
+        return `☑${streamTag(at)}[remove_source=true] Keeping ${logSafe(rel)} although its text is in the file - ${why}; delete ${hush} to let it go${first}\n`;
     };
     // The line a deletion adds when the sidecar's name held an original role no track holding its text has (deletionLoss).
     const originalLostLine = (f, holders) => ((f.extraTokens || []).includes('original') && holders.length
@@ -6932,20 +6986,55 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         // once, one name's own index won among the tracks any of them agreed with (a title-less name agrees with every title), and the twin was retitled.
         // A member whose own index holds none of the text and whose language and flags no holder has - its track removed since - says nothing for a track
         // another member names, as an earlier name says nothing (unheard): speaking, an SDH name whose track clean_and_remux's remove_sub_sdh=all took
-        // flagged the plain twin SDH, the same filter took that one too, and the file kept no subtitle of the text. Alone it speaks, as an earlier name
-        // alone does - also once remove_source=true has deleted the sidecar that named the track, so there its role reaches the twin a pass later.
-        const unheard = new Set();
+        // flagged the plain twin SDH, the same filter took that one too, and the file kept no subtitle of the text. A name with no index (a server's
+        // Movie.eng.srt) has no index holding the text either. A removal moves every later twin up an index, so a member whose own index holds a track
+        // that has a flag its name does not give, and that a moved member does name, has moved too (an SDH track ahead of its twins, as releases often have
+        // it and stream_ordering's subtitle_first=sdh_tagged writes it; a twin whose title gives its role counts by the flags, not the title): read by its
+        // index alone, the SDH name spoke for the twin moved into it. A moved member is left only while no holder has its language and flags, so the twins
+        // that moved keep their voice, each on the track that has its flags. A left member alone on a track is moved onto a moved twin's (folded): the SDH
+        // twin between two plain ones, or a stream ahead removed too, left it alone there, speaking. A reorder that leaves each member's index holding its
+        // text moves no member; one that puts a track of other text at a member's index reads as a removal would, since the index alone cannot tell the two
+        // apart, so there a twin renamed to a role no track has waits behind the Not retagging line. Alone a left name speaks, as an earlier name alone
+        // does. While one stays silent, every other sidecar of its text stays too (heldBack and `shows`, below): each index is the evidence of the move, and
+        // deleting one let the SDH name read as a twin's own again (measured: the plain twin flagged SDH, then removed).
+        const unheard = new Set(); const shows = new Map();
         const splitByTrack = (f) => {
             const at = new Map(f.members.map((m) => [m, embeddedAt(f, [m])]));
             for (const m of f.members) {
                 const current = f.members.find((x) => x.index !== null && x.index === m.index && x.name === currentName(x.index));
                 if (current) at.set(m, at.get(current));
             }
+            const holding = holdingOf(f) || [];
+            const agrees = (s, m) => retuneFor(s, [m], m.title).role;
+            // Agrees and has no role flag the name does not give, so a role the track's title gives does not hide a different twin.
+            const strictly = (s, m) => !!s && agrees(s, m) && DISPOSITIONS.every((d) => !d.flags.some((fl) => s.disposition?.[fl] === 1)
+                || nameRoles(m).includes(d.token));
+            const own = (m) => holding.find((s) => s.index === m.index);
+            const gone = (m) => !own(m);
+            const moved = new Set(f.members.filter(gone));
+            for (let grew = true; grew;) {
+                grew = false;
+                for (const m of f.members) {
+                    if (moved.has(m) || !own(m) || strictly(own(m), m) || ![...moved].some((x) => agrees(own(m), x))) continue;
+                    moved.add(m); grew = true;
+                }
+            }
+            const left = (m) => moved.has(m) && !holding.some((s) => agrees(s, m));
+            for (const m of moved) {
+                const home = !!own(m) && !strictly(own(m), m) && holding.find((s) => s.index !== m.index && strictly(s, m));
+                if (home) at.set(m, home.index);
+            }
             const byTrack = new Map();
             for (const m of f.members) byTrack.set(at.get(m), [...(byTrack.get(at.get(m)) || []), m]);
-            const holding = holdingOf(f) || [];
-            const left = (m) => m.index !== null && !holding.some((s) => s.index === m.index || retuneFor(s, [m], m.title).role);
+            const voiced = f.members.filter((m) => !left(m));
+            const fold = voiced.length ? at.get(voiced.find((m) => moved.has(m)) || voiced[0]) : null;
+            for (const [idx, members] of [...byTrack]) {
+                if (fold === null || idx === null || idx === fold || members.some((m) => !left(m))) continue;
+                byTrack.delete(idx); byTrack.set(fold, [...(byTrack.get(fold) || []), ...members]);
+            }
             for (const [idx, members] of byTrack) if (idx !== null && members.some((m) => !left(m))) members.filter(left).forEach((m) => unheard.add(m));
+            const silenced = f.members.filter((m) => unheard.has(m));
+            if (silenced.length) for (const m of f.members) if (!unheard.has(m)) shows.set(m, { silenced, moved: moved.has(m) });
             if (byTrack.size < 2) {
                 const [only] = byTrack.keys();
                 if (only !== null) f.embeddedAt = only;
@@ -6995,20 +7084,17 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
             };
         };
         const isUnapplied = (u) => u.roles.length > 0 || !!u.title || !!u.lang;
-        const alreadyInFile = []; const toMux = []; let retuneMeta = ''; const retunes = [];
+        const alreadyInFile = []; const toMux = []; let retuneMeta = ''; const retunes = []; const quietU = new Map();
         for (const f of merged.flatMap((g) => splitByTrack(g))) {
             let at = f.embeddedAt ?? embeddedAt(f);
             // A sidecar found with its timing moved (shiftedAt) is that track here too, so its name's metadata is weighed below like any other.
             const moved = at === null ? shiftedAt(f) : null;
             if (moved) {
                 at = moved.index;
-                response.infoLog += `☑${streamTag(at)}[deduplicate=${dedupeMode}] ${f.rel} is already in the file with every cue ${
-                    Math.abs(moved.shift)} ms ${moved.shift < 0 ? 'earlier' : 'later'} - not importing a second copy; the sidecar stays on disk\n`;
             } else {
                 if (at === null) { toMux.push(f); continue; }
                 f.embeddedAt = at;
                 alreadyInFile.push(f);
-                response.infoLog += `☑${streamTag(at)}[deduplicate=${dedupeMode}] ${f.rel} is already in the file - not importing a second copy\n`;
             }
             const cur = keptSubs.find((s) => s.index === at);
             // The members that speak for the track (said); one unheard (splitByTrack) never does. Where one is at the track's current name, as extract spells
@@ -7021,15 +7107,27 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
             const voice = heard.some((m) => m.name === current) ? heard.filter((m) => m.index !== at || m.name === current) : heard;
             const said = !f.apart ? voice : [voice.find((m) => carries(cur, m)) || voice.find((m) => nameTextOf(m.title)) || voice[0]];
             const { wantTitle, nameDisp, wantDisp, nameLang, wantLang, same } = retuneFor(cur, said, f.title);
-            // What the deletion and the marker below weigh each member by (unapplied).
-            Object.assign(f, { said, wantTitle });
-            if (metadataMode === 'sidecar') {
-                const holders = f.embeddedAt === undefined ? [cur].filter(Boolean) : holdersOf(f);
-                for (const m of f.members.filter((x) => !said.includes(x))) {
-                    const u = unapplied(f, m, holders);
-                    if (isUnapplied(u)) response.infoLog += unspokenLine(at, m.rel, u, said.map((x) => x.rel));
-                }
-            }
+            // Named by the sidecars that speak for the track: the group's chosen file can be an earlier name that says nothing, or name another index.
+            const inFile = `${said.map((m) => logSafe(m.rel)).join(', ')} ${said.length > 1 ? 'are' : 'is'} already in the file`;
+            response.infoLog += moved ? `☑${streamTag(at)}[deduplicate=${dedupeMode}] ${inFile} with every cue ${Math.abs(moved.shift)} ms ${
+                moved.shift < 0 ? 'earlier' : 'later'} - not importing a second copy; the sidecar${said.length > 1 ? 's stay' : ' stays'} on disk\n`
+                : `☑${streamTag(at)}[deduplicate=${dedupeMode}] ${inFile} - not importing a second copy\n`;
+            // Who speaks for the track once the sidecars in `said` are deleted - the other heard members, picked as `said` picks, else the silenced ones,
+            // which alone speak - and what their retune writes (`land`, for landWords): the lines' remedies say that, not the union of every silent name.
+            const restHeard = heard.filter((m) => !said.includes(m));
+            const after = restHeard.length ? restHeard : f.members.filter((m) => unheard.has(m));
+            const next = !f.apart || !after.length ? after : [after.find((m) => carries(cur, m)) || after.find((m) => nameTextOf(m.title)) || after[0]];
+            const r = next.length && cur ? retuneFor(cur, next, f.title) : null; const had = new Set(activeDispositions(cur));
+            const land = r && { next: next.map((m) => m.rel), title: r.wantTitle !== null && !titleAgrees(cur, r.wantTitle) ? r.wantTitle : null,
+                gained: flagRoles([...r.wantDisp].filter((fl) => !had.has(fl))), lost: flagRoles([...had].filter((fl) => !r.wantDisp.has(fl))) };
+            // What the deletion and the marker below weigh each member by (unapplied); `quiet`, the members the track does not take its name from whose own
+            // names give what it lacks (unspokenLine), in either mode.
+            Object.assign(f, { said, wantTitle, land });
+            const holders = f.embeddedAt === undefined ? [cur].filter(Boolean) : holdersOf(f);
+            const quiet = f.members.filter((m) => !said.includes(m)).map((m) => [m, unapplied(f, m, holders)]).filter(([, u]) => isUnapplied(u));
+            f.quiet = quiet.map(([m]) => m);
+            for (const [m, u] of quiet) quietU.set(m, u);
+            if (metadataMode === 'sidecar') for (const [m, u] of quiet) response.infoLog += unspokenLine(at, m.rel, u, said.map((x) => x.rel), land);
             if (same) continue;
             const named = [logSafe(nameLang), wantTitle === null ? '' : logSafe(wantTitle), ...nameDisp].filter(Boolean).join(' ');
             if (metadataMode !== 'sidecar') {
@@ -7104,12 +7202,25 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         // The marker is written whole, so a removal the guard upholds survives only while its entry does: every marker rebuilt below carries goneRels, or
         // the first pass with other work to do (a new sidecar, a retune, a dedup drop) would erase it and the next pass would import the subtitle again.
         const goneRels = [];
+        // Identical-text sidecars went in as ONE track carrying every member's flags (the merge, above), so a plain sidecar's text left with an SDH twin's
+        // flag: remove_sub_sdh=all took the merged track and no subtitle of the text was left (measured). The line names them all and the two ways back.
+        const goneMergedLine = (f) => {
+            const names = f.members.map((m) => logSafe(m.rel)); const extra = f.dispTokens.filter((t) => !f.members.every((m) => m.dispTokens.includes(t)));
+            const carrying = f.members.filter((m) => extra.some((t) => m.dispTokens.includes(t))).map((m) => logSafe(m.rel));
+            const flags = f.disp.length ? ` (${f.disp.join('+')})` : '';
+            return `☒${names.join(', ')} were imported by an earlier pass as one track carrying all their flags${flags},`
+                + " which has since been removed from the file (by another plugin's subtitle filter, or by hand) - not importing them again, which would undo"
+                + ` that every cycle; the sidecars stay on disk - ${extra.length ? `drop the ${extra.join(' and ')} token${plural(extra.length, '', 's')} from`
+                    + ` ${carrying.join(', ')} to bring them back as one track without ${plural(extra.length, 'it', 'them')}, or set deduplicate=disabled to`
+                    + ' import each as its own track' : 'rename them to import them again'}\n`;
+        };
         withdraw(goneSinceImport, (f) => {
             goneRels.push(...f.members.map((m) => m.rel));
             response.infoLog += isCcSidecar(f.rel)
                 ? `☒[embedded_cc=enabled] The closed captions imported from ${logSafe(f.rel)} have since been removed from the file (by another plugin's `
                     + 'subtitle filter, or by hand) - not importing them again; that hidden sidecar now holds the only copy\n'
-                : `☒${logSafe(f.rel)} was imported by an earlier pass and has since been removed from the file (by another plugin's subtitle filter, or by `
+                : f.members.length > 1 && !f.apart ? goneMergedLine(f)
+                    : `☒${logSafe(f.rel)} was imported by an earlier pass and has since been removed from the file (by another plugin's subtitle filter, or by `
                     + 'hand) - not importing it again, which would undo that every cycle; the sidecar stays on disk - rename it to import it again\n';
         });
         // A sidecar ffmpeg cannot read whole (sidecarContent's unreadable) is never muxed. Not UTF-8: the track would hold only the cues ffmpeg could
@@ -7167,9 +7278,33 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
                 f.members.map((m) => logSafe(m.rel)).join(', ')}) - no one of their titles (${named}) keeps every role their names give, and one track`
                 + ' would lose a role\n';
         }
-        // Is there anything to write to the FILE at all: a sidecar to mux, a metadata retune, or a dedup drop. Named once because the two cleanup
-        // shortcuts below must be its EXACT negation and the mux branch its plain form - hand-spelled copies are chances for them to stop agreeing.
-        const nothingToMux = !toMux.length && !retuneMeta && !removedIndices.size;
+        // A sidecar the track takes its name from stays while a name it silences (quiet) stays on disk, as does every other sidecar of a text one of whose
+        // names says nothing for any track (shows), and all stay out of the marker in every mode, so no post-processing pass deletes them either: deleted,
+        // they left that name to speak alone on the next pass (measured: an SDH name whose track remove_sub_sdh=all took flagged the plain twin SDH, and the
+        // same filter took that too), or after a later shift of the tracks (a dub audio_clean removed). They go once the quiet name is deleted or agrees.
+        const quietAll = new Set(alreadyInFile.flatMap((f) => f.quiet));
+        const showing = (m) => (shows.get(m)?.silenced || []).filter((x) => quietAll.has(x));
+        const speaksOver = (f, m) => f.quiet.length > 0 && f.said.includes(m);
+        const heldBack = new Set(alreadyInFile.flatMap((f) => f.members.filter((m) => speaksOver(f, m) || showing(m).length).map((m) => m.rel)));
+        const holdBackLine = (f) => {
+            if (!removeSource) return '';
+            const over = f.quiet.length ? silencingLine(f.embeddedAt, f.said.map((m) => m.rel), f.quiet.map((m) => m.rel), f.land) : '';
+            const holders = holdersOf(f);
+            return over + f.members.filter((m) => !speaksOver(f, m) && showing(m).length).map((m) => {
+                const quiet = showing(m); const twins = [...new Set(quiet.map((x) => x.index))].filter((i) => holders.some((s) => s.index === i));
+                return showsLine(f.embeddedAt, m.rel, quiet, [...new Set(quiet.flatMap((x) => quietU.get(x).roles))], shows.get(m).moved && m.index !== null,
+                    twins);
+            }).join('');
+        };
+        // Such a sidecar a marker already lists - written by an earlier pass, before the quiet name was there or by an earlier version - is deleted by the
+        // next accepted job's post-processing however this pass keeps it (measured: the keep line said, then the sidecar deleted, and the quiet name retagged
+        // the track the job after). So under remove_source=true the marker is rewritten without it, one lossless remux if nothing else is written.
+        const unlist = removeSource ? [...heldBack].filter((rel) => importedSet.has(rel)) : [];
+        // Is there anything to write to the FILE at all: a sidecar to mux, a metadata retune, a dedup drop, or a marker to rewrite. One closure, because the
+        // two cleanup shortcuts below must be its EXACT negation, the mux branch its plain form, and the caption hold asks it again once it has taken its
+        // sidecars out - hand-spelled copies are chances for them to stop agreeing (one that missed the marker rewrite kept a held-back sidecar listed).
+        const muxDue = () => toMux.length > 0 || !!retuneMeta || removedIndices.size > 0 || unlist.length > 0;
+        const nothingToMux = !muxDue();
         for (const f of cutGroups) {
             response.infoLog += `☒${logSafe(f.rel)}'s text was imported into this file ${earlierCutWords(sidecarContent(f).emptyVttCues)} - not importing it`
                 + ` again, and the sidecar stays; ${nothingToMux ? cutRepairWords(f.rel) : 'this pass remuxes the file for its other work, which makes that'
@@ -7192,7 +7327,9 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         };
         const deletable = (nothingToMux && removeSource) ? alreadyInFile.map((f) => {
             f.holders = holdersOf(f);
+            response.infoLog += holdBackLine(f);
             const members = f.members.filter((m) => {
+                if (heldBack.has(m.rel)) return false;
                 // A hidden caption staging sidecar is the memo that stops ccPlan decoding the whole video for the captions again until awk_cc records
                 // their import or their removal, and this branch writes neither: deleted here, the next pass read them out again (measured: every second
                 // requeue). It stays only while the video may still hold captions (the A53 probe; one that cannot answer counts as may). A visible one,
@@ -7300,7 +7437,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
                     for (const list of [toMux, alreadyInFile]) {
                         for (let k = list.length - 1; k >= 0; k -= 1) if (list[k].members.some((m) => isCcSidecar(m.rel))) list.splice(k, 1);
                     }
-                    if (!toMux.length && !retuneMeta && !removedIndices.size) return endImport('☑No other subtitle sidecars to import on this pass\n');
+                    if (!muxDue()) return endImport('☑No other subtitle sidecars to import on this pass\n');
                 }
             }
             // Mux one track per group. Extra -i inputs go on the OUTPUT side of the preset, so the video being transcoded stays input 0.
@@ -7360,9 +7497,10 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
             // Consumed = every sidecar this pass accounted for, INCLUDING the ones already in the file. They are not muxed, but their content is provably
             // embedded, so listing them is what lets remove_source clear them alongside the rest once the transcode is accepted.
             // A name the import does not apply (unapplied) is left out, so the marker lists only names the import wrote or found agreeing and post-processing
-            // leaves it on disk too, said as the pass with nothing to mux says it.
+            // leaves it on disk too, said as the pass with nothing to mux says it; the marker leaves out a sidecar that silences one too (heldBack).
             const consumed = toMux.flatMap((f) => f.members.map((m) => m.rel)).concat(alreadyInFile.flatMap((f) => {
                 const holders = holdersOf(f);
+                response.infoLog += holdBackLine(f);
                 return f.members.filter((m) => !isUnapplied(keptName(f, m, holders))).map((m) => m.rel);
             }));
             // Carry prior-pass marks forward for every sidecar STILL ON DISK and still confirmed embedded, so it stays in the skip set across incremental
@@ -7370,7 +7508,12 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
             // the post-processing pass later deletes simply stops being found, and a marker entry naming a file that no longer exists - or one the file no
             // longer carries - is harmless either way, since the entry only counts while the confirmation agrees with it.
             const priorStillPresent = found.filter(alreadyEmbedded).map((f) => f.rel);
-            const markList = [...new Set([...consumed, ...priorStillPresent, ...goneRels])];
+            const markList = [...new Set([...consumed, ...priorStillPresent, ...goneRels])].filter((rel) => !heldBack.has(rel));
+            if (unlist.length) {
+                response.infoLog += `☐[remove_source=true] Taking ${unlist.map((rel) => logSafe(rel)).join(', ')} off the marker an earlier pass wrote, so`
+                    + ` post-processing does not delete ${unlist.length > 1 ? 'them' : 'it'}${!toMux.length && !retuneMeta && !removedIndices.size
+                        ? ' - one lossless remux' : ''}\n`;
+            }
             // The caption staging sidecar going in is what ends the caption round trip, and recording that is REQUIRED for the run to converge, not
             // a nicety: remove_source deletes the staging file once it is embedded, so without this token the next pass would find captions in the
             // bitstream and no sidecar, decode them out again, and repeat forever. Keyed on the name because by now the plan has nothing to say -
