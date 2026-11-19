@@ -27,7 +27,7 @@ const details = () => ({
         duration, so it is flagged with a warning for manual review rather than failed. The same goes for a broadcast .ts or .mpg capture remuxed to mkv or mp4
         in the same job with its video copied, not re-encoded: a capture whose timestamps jump or reset states a longer length than it holds. A later job on
         that file is checked in full again. This check has no setting.\n`,
-    Version: '4.999.72',
+    Version: '4.999.73',
     Tags: 'pre-processing,ffmpeg,stream-order',
     Inputs: [
         {
@@ -1635,29 +1635,44 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     // ===== END SHARED: stream / language / preset helpers =====
     // ===== SHARED [audio_clean, clean_and_remux, stream_ordering, sub_worker, video_clean]: unnamed subtitle codec =====
     // -=-=-= UNNAMED_CODECS / unnamedSub  [all five] =-=-=-
-    // A subtitle stream ffmpeg cannot name: a Matroska CodecID this build maps to no codec - mkvmerge's WebVTT (S_TEXT/WEBVTT, common in web-sourced files,
-    // which neither jellyfin-ffmpeg 7.1.4 nor mainline 9.0.2 reads) above all, and S_TEXT/USF, S_KATE and S_IMAGE/BMP measured - which ffprobe's JSON gives
-    // no codec_name ('' here; other writers print 'unknown' or 'none'). Both muxers refuse a copy of one - matroska "Subtitle codec 0 is not supported"
-    // (exit 178), mp4 "Could not find tag for codec none" (exit 234) - and the refusal takes the whole run down, sidecar outputs included, so every write of
-    // the file fails in ffmpeg on every requeue. Each plugin therefore stops a pass that would copy one, naming it, and leaves a file it has nothing to write
-    // alone. mp4 and mov give an unknown subtitle sample entry no subtitle type at all (it probes as data).
+    // A subtitle stream ffmpeg cannot name, which ffprobe's JSON gives no codec_name ('' here; other writers print 'unknown' or 'none'): a Matroska CodecID
+    // this build maps to no codec - mkvmerge's WebVTT (S_TEXT/WEBVTT, common in web-sourced files, which neither jellyfin-ffmpeg 7.1.4 nor mainline 9.0.2
+    // reads) above all, and S_TEXT/USF, S_KATE and S_IMAGE/BMP measured - an AVI txts stream ffmpeg cannot identify, or a NUT subtitle whose tag it does not
+    // know. mp4 and mov give an unknown subtitle sample entry no subtitle type at all (it probes as data).
     const UNNAMED_CODECS = ['', 'unknown', 'none'];
     const unnamedSub = (s) => codecTypeOf(s) === 'subtitle' && UNNAMED_CODECS.includes(codecNameOf(s));
+    // -=-=-= unnamedSubsRefused  [all five] =-=-=-
+    // The unnamed subtitles in `streams` a copy into `container` fails on (measured on jellyfin-ffmpeg 7.1.4, all six kinds above into every muxer the
+    // plugins write). Only the nut muxer keeps one: it writes the stream's own tag back, so a NUT subtitle with a tag ffmpeg does not know copies NUT -> NUT
+    // and reads back the same, while one with no tag - every Matroska and AVI one - is refused ("No codec tag defined", exit 234). matroska refuses every
+    // one ("Subtitle codec 0 is not supported", exit 178), as do mp4 ("Could not find tag for codec none", 234), avi ("Subtitle streams other than DivX
+    // XSUB", 176) and webm (234); mov and asf take a tagged one and a .ts or MPEG-PS file any, but each reads it back as data, a video or a DVD subtitle, so
+    // no such file holds one to write back. A refusal takes the whole run down, sidecar outputs included, so every write of the file fails in ffmpeg on every
+    // requeue: each plugin stops a pass that would copy one its output refuses, naming it, and leaves a file it has nothing to write alone. clean_and_remux
+    // writes only matroska and mp4, so its mux gate counts every unnamed subtitle refused.
+    const unnamedSubsRefused = (container, streams) => streams.filter((s) => unnamedSub(s) && !(container === 'nut' && Number(s.codec_tag) > 0));
     // -=-=-= codecIdNote  [all five] =-=-=-
     // mediaInfo still reads the CodecID ffmpeg cannot map, which tells the user which format such a subtitle is: ' (S_TEXT/USF)', or '' unread.
     const codecIdNote = (s) => { const id = mediaInfoFor(s)?.CodecID; return id ? ` (${logSafe(id)})` : ''; };
     // -=-=-= unnamedSubStop  [all five] =-=-=-
-    // The line a pass that would copy the unnamed subtitles `subs` stops on, after its ☒: one is named in the [s N] field, several in the text, each with
-    // the CodecID mediaInfo reads for it. mkvmerge cannot convert a subtitle, so keeping one means extracting, converting and muxing it back (measured on
+    // The line a pass that would copy the unnamed subtitles `subs` out of a `container` file stops on, after its ☒: one is named in the [s N] field,
+    // several in the text, each with the CodecID mediaInfo reads for it. setting is clean_and_remux's [input=value] tag, and remove words a plugin's own way
+    // to delete the track. In Matroska, keeping one means extracting, converting and muxing it back, since mkvmerge converts no subtitle (measured on
     // jellyfin-ffmpeg 7.1.4: an S_TEXT/WEBVTT track taken out with mkvextract, made an srt by ffmpeg and muxed back with mkvmerge reads as subrip, and the
-    // copy that failed runs). setting is clean_and_remux's [input=value] tag, and remove words a plugin's own way to delete the track.
-    const unnamedSubStop = (subs, setting = '', remove = (it) => `remove ${it} with mkvmerge`) => {
+    // copy that failed runs). Nothing keeps one anywhere else - mkvextract opens no AVI or NUT, mkvmerge opens no NUT and reads an AVI without its txts
+    // stream, and no muxer but nut keeps one - so there the line offers the removal alone, by default an ffmpeg copy that leaves it out (measured on an AVI
+    // and a NUT: the rest copies whole, and the file then writes).
+    const unnamedSubStop = (subs, container, setting = '', remove = null) => {
         const one = subs.length === 1;
         const it = one ? 'it' : 'them';
         const lead = `${one ? streamTag(subs[0].index) : ''}${setting}`;
+        const matroska = isMatroskaFamily(container);
+        const removal = remove ? remove(it) : matroska ? `remove ${it} with mkvmerge`
+            : `remove ${it} with ffmpeg (-map 0${subs.map((s) => ` -map -0:${s.index}`).join('')} -c copy)`;
         return `${lead}${lead ? ' ' : ''}ffmpeg names no codec for ${one ? `this subtitle${codecIdNote(subs[0])}`
-            : `subtitles ${subs.map((s) => `s${s.index}${codecIdNote(s)}`).join(', ')}`} and cannot copy ${it}, so this file cannot be written back - to keep `
-            + `${it}, extract ${it} with mkvextract, convert ${it} (to srt, say) and mux the result back with mkvmerge; or ${remove(it)}; then requeue`;
+            : `subtitles ${subs.map((s) => `s${s.index}${codecIdNote(s)}`).join(', ')}`} and cannot copy ${it}, so this file cannot be written back - `
+            + `${matroska ? `to keep ${it}, extract ${it} with mkvextract, convert ${it} (to srt, say) and mux the result back with mkvmerge; or ` : ''}`
+            + `${removal}; then requeue`;
     };
     // ===== END SHARED: unnamed subtitle codec =====
 
@@ -3253,10 +3268,10 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
                 + `${junkArgs !== '' ? `[remove_junk_tags=${removeJunkTags}]` : ''} Left as it is - a remux to ${why} would drop ${lost.join(', and ')}\n`);
         }
 
-        // A subtitle ffmpeg cannot name (unnamedSub) cannot be copied, so the remux is stopped, naming it.
-        const noCodecSubs = mappedRows.filter((r) => unnamedSub(r.stream));
+        // A subtitle ffmpeg cannot name that this container refuses (unnamedSubsRefused) cannot be copied, so the remux is stopped, naming it.
+        const noCodecSubs = unnamedSubsRefused(dstContainer, mappedRows.map((r) => r.stream));
         if (noCodecSubs.length) {
-            failFile(unnamedSubStop(noCodecSubs.map((r) => r.stream)));
+            failFile(unnamedSubStop(noCodecSubs, dstContainer));
         }
         response.processFile = true;
         // Describe the reorder itself - this plugin's headline change, and the only one that would otherwise leave no trace in the log: without these lines a
