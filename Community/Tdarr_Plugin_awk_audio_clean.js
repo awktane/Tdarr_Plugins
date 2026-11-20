@@ -15,7 +15,7 @@ const details = () => ({
                   closed captions); stream_ordering last.\n\n
                   Because it can delete and re-encode audio, set the options deliberately - this can be destructive, especially with incorrectly
                   tagged audio tracks`,
-    Version: '4.999.108',
+    Version: '4.999.109',
     Tags: 'pre-processing,ffmpeg,audio_only,configurable',
     Inputs: [
         {
@@ -357,11 +357,14 @@ const details = () => ({
                 \\n=====
                 \\nActions
                 \\n=====
-                \\ndefault (default) - ffmpeg's built-in downmix matrix, the one -ac 2 uses. The standard, least-surprising fold.
-                \\ndialogue - a Lo/Ro downmix matrix, keeping the centre at -3 dB and dropping the LFE, so dialogue stays clear. The cost is a more
-                opinionated fold that shifts the spatial image.
-                \\nFalls back to default automatically for unusual layouts such as 2.1 and 3.0. Either fold ends in a peak limiter at -2 dBFS, so a hot
-                surround mix cannot clip on the way down; it acts only on the peaks, costing under 1 LU of loudness on the hottest mixes.`,
+                \\ndefault (default) - ffmpeg's standard fold: the centre and the surrounds at -3 dB and the LFE dropped, whatever downmix levels an AC-3
+                or E-AC-3 track carries. A height speaker it has no place for goes in through the speaker beneath it.
+                \\ndialogue - the same fold as an explicit Lo/Ro matrix, identical to default on 5.1, 7.1 and every layout without a front
+                left/right-of-centre pair or top back, top side or top centre speakers. Where a layout has them, dialogue brings that pair in at -3 dB
+                where default keeps it at full level, and those top speakers 3 dB louder than default, which sends them through the speaker beneath.
+                \\nA track whose speakers dialogue cannot name - no stored layout, an aac layout only MediaInfo reads, or a downmix (DL/DR) pair - takes
+                the default fold. Either fold ends in a peak limiter at -2 dBFS, so a hot surround mix cannot clip on the way down; it acts only on the
+                peaks, costing under 1 LU of loudness on the hottest mixes.`,
         },
         {
             name: 'guard_lossless',
@@ -3392,11 +3395,12 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     };
     const containerRefusesAudio = (codec) => Object.prototype.hasOwnProperty.call(AUDIO_CONTAINER_REFUSES, dstContainer)
         && AUDIO_CONTAINER_REFUSES[dstContainer].includes(aacFamily(codec));
-    // The words every wall line shares: what this container refuses, and the ways out - a codec it holds, where one is left (.mxf holds none of them).
+    // The words every wall line shares: what this container refuses, and the ways out - a codec it holds, where one is left (.mxf holds none of them). An
+    // `adds` operation on a .flv has the remux alone: in any codec the track it adds meets the second-track wall (secondTrackWalled).
     const wallText = (codec) => `a .${dstContainer} file cannot hold ${aacFamily(codec)} audio`;
     const REMUX_WAY = 'remux it to mkv or mp4 first (clean_and_remux does that)';
-    const wallRemedy = (setting) => {
-        const held = ['aac', 'ac3', 'eac3', 'opus'].filter((c) => !containerRefusesAudio(c));
+    const wallRemedy = (setting, adds = false) => {
+        const held = adds && dstContainer === 'flv' ? [] : ['aac', 'ac3', 'eac3', 'opus'].filter((c) => !containerRefusesAudio(c));
         return `${held.length ? `set ${setting} to ${held.join(' or ')}, or ` : ''}${REMUX_WAY}`;
     };
     let walledOps = 0;   // tracks a wall stood an operation down for, so a run left with nothing to write says why rather than claiming all was well
@@ -3606,8 +3610,9 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
 
         // The standard layouts of up to 8 channels native aac refuses (exit 234, 'Unsupported channel layout'), measured on every one on jellyfin-ffmpeg 8.1.2:
         // the height layouts, whose top speakers have no lossless rename (5.1.2 is the side-surround mask, 5.1.2(back) the back one), binaural, and downmix,
-        // which pceRelabel renames to stereo first. Wider layouts never reach aac (codecMaxCh). binaural is the one aac_vbr's stereo-only encode can meet,
-        // and aac_at refuses it too.
+        // which pceRelabel renames to stereo first. Wider layouts never reach aac (codecMaxCh). binaural is the one aac_vbr's stereo-only encode can meet.
+        // ac3, eac3, libopus and aac_at refuse binaural as well (exit 234), and layoutRefusal names only aac's refusal: no stored track reads back as
+        // binaural - measured on 8.1.2, PCM in wav, mkv, mov, caf, nut and w64 reads as no layout, and FLAC (flac, mkv, mp4) and WavPack as stereo.
         const AAC_REFUSED_LAYOUTS = new Set(['3.1.2', '5.1.2', '5.1.2(back)', 'binaural', 'cube']);
         // A channel order outside every standard layout, which ffprobe spells by its speakers ('4 channels (FL+FR+TFL+TFR)'), on a non-aac track: a FLAC or
         // WAV custom channel mask, a .mov chan atom. An aac one is an unlabelled PCE, which pceRelabel names or layoutUnplaceable leaves as it is.
@@ -3654,7 +3659,8 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         // ffprobe names no layout: the key absent (its JSON) or 'unknown' (its flat output).
         const noLayout = (s) => !s.channel_layout || s.channel_layout === 'unknown';
         // An unlabelled PCE decode: an aac track above two channels with no ffprobe layout, or one ffprobe spells as a custom channel order ('6 channels
-        // (FL+FR+BL+BR+FLC+FRC)', how jellyfin-ffprobe 7.1.4 reads a front-wide PCE a mainline ffmpeg wrote), which native aac refuses outright (exit 234).
+        // (FL+FR+BL+BR+FLC+FRC)', how jellyfin-ffprobe 7.1.4 and 8.1.2 read the 6.0(front) PCE a mainline ffmpeg 9.0 writes), which native aac refuses outright
+        // (exit 234).
         const unlabelledPce = (s) => codecFamilyOf(s) === 'aac' && s.awkChannels > 2 && (noLayout(s) || /^\d+ channels \(/.test(s.channel_layout));
         // The layout AAC_PCE_LAYOUTS names for an unlabelled PCE; '' for every other track, and for a PCE MediaInfo does not identify (layoutUnplaceable).
         const pceLayoutOf = (s) => {
@@ -4334,9 +4340,9 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         // The smallest level trim worth chaining after an accepted trial (dB); below it the correction already sits on target.
         const LOUDNORM_TRIM_MIN_DB = 0.05;
         // How far under the preset's TP an upward trim may lift the peak, and where its limiter holds it (dB). A limiter at TP itself packs the peaks at the
-        // ceiling, and the encoders then overshoot it further than they overshoot the untrimmed correction: measured on jellyfin-ffmpeg 7.1.4 on a 45 s clip
-        // whose trial landed at -16.95 LUFS / -1.46 dBTP, at TP ac3 224k wrote +0.02 dBTP (untrimmed -0.66) and native aac 256k -0.49 (-0.96); 0.5 dB
-        // under, every encoder wrote a lower peak than untrimmed (ac3 224k -0.72, 320k -1.18, aac -1.25, aac_at -1.69).
+        // ceiling, and the encoders then overshoot it further than they overshoot the untrimmed correction: measured on jellyfin-ffmpeg 7.1.4 on a 160 s
+        // pink-noise clip whose trial landed at -16.95 LUFS / -1.46 dBTP, at TP ac3 224k wrote +0.02 dBTP (untrimmed -0.53) and native aac 256k -0.49 (-0.90);
+        // 0.5 dB under, every encoder wrote a lower peak than untrimmed (ac3 224k -0.72, 320k -1.18, aac -1.25, aac_at -1.69).
         const LOUDNORM_TRIM_PEAK_MARGIN_DB = 0.5;
         // Shape of a measured value: minus/digits/dot only, the %.2f form the real binary emits ('-21.75', '0.00', '-70.00'). Tested on String(val).
         const LOUDNORM_MEASURED_SHAPE = /^-?\d+(?:\.\d+)?$/;
@@ -4527,10 +4533,10 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
             const linear = mTp !== 99 && mThresh !== -70 && mLra !== 0 && mI !== 0 && mTp + (preset.I - mI) <= preset.TP && mLra <= preset.LRA;
             if (linear) return { filter: chain(), changed: true, measured: true };
             // The trial: a dynamic-mode correction measured as the encoder will receive it, before anything is encoded or stamped. Dynamic mode compresses
-            // most wide film as intended but widens a long level step or a quiet opening and can miss the target - measured on jellyfin-ffmpeg 7.1.4 under
-            // tv, a 180 s 5.1 film track went 14.0 -> 9.4 LU at -16.02 LUFS, while a 45 s clip with a quiet opening went 14.0 -> 17.5 LU and a 300 s
-            // stepped track 14.0 -> 19.5 LU at 1.3 LU off target. Cost: one more full-duration pass (LOUDNORM_TRIAL_TIMEOUT_FACTOR; +35 s on that film
-            // track, whose first pass took 15 s).
+            // most wide film as intended but widens a long level step or a quiet opening and can miss the target - measured under tv, a 180 s 5.1 film
+            // track went 14.0 -> 9.3 LU at -16.03 LUFS on jellyfin-ffmpeg 8.1.2, while on 7.1.4 a 45 s clip with a quiet opening went 14.0 -> 17.5 LU and a
+            // 300 s stepped track 14.0 -> 19.5 LU at 1.3 LU off target. Cost: one more full-duration pass (LOUDNORM_TRIAL_TIMEOUT_FACTOR; +35 s on that
+            // film track on 7.1.4, whose first pass took 15 s).
             const passTimeoutMs = Math.round(loudnormAnalysisTimeoutMs * LOUDNORM_TRIAL_TIMEOUT_FACTOR);
             const srcLra = Number(stats.input_lra);
             // A measured chain against the target and the source's range. The range is compared in hundredths, as loudnorm prints it: 1.10 - 0.60 is
@@ -4547,12 +4553,12 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
             // The trim: a gain of target - trial after the correction. An accepted trial can still sit up to 1 LU off, and the encoder's own drift then
             // pushes it out of tolerance on the next pass (measured: a trial at -16.95 written -17.03 by native aac and aac_at at 256k, corrected a second
             // time on mp4/mov or stamped 1.03 LU off on mkv); and a trial further off than that is not lost, just short (a 128k re-encode of that clip's
-            // trial landed at -17.17). Without a limiter the gain is linear: it moves the level exactly and leaves the range alone, so its result is known
+            // trial landed at -17.33). Without a limiter the gain is linear: it moves the level exactly and leaves the range alone, so its result is known
             // without measuring it. An upward gain that would lift the peak past LOUDNORM_TRIM_PEAK_MARGIN_DB under TP is followed by a limiter there, since
             // dynamic mode leaves the peak at TP (the -16.95 trial read -1.46 dBTP) and a gain capped at the peak's headroom could not move it. The limiter
-            // has a loudness cost of its own, and on dense transients it takes more than the gain adds - measured on jellyfin-ffmpeg 7.1.4 on pink noise
-            // bursts, a trial at -16.87 LUFS trimmed +0.87 dB read -16.97, and was written 1.04 LU off by native aac and ac3 where untrimmed it was
-            // written -16.94 - so a limited trim is measured once more as it will be applied, the same pass as the trial with a gain and a limiter added.
+            // has a loudness cost of its own, and on dense transients it takes more than the gain adds - measured on jellyfin-ffmpeg 8.1.2 on pink noise
+            // bursts, a trial at -16.87 LUFS trimmed +0.87 dB read -16.97, and was written -17.04 by native aac and -17.05 by ac3 where untrimmed it was
+            // written -16.95 - so a limited trim is measured once more as it will be applied, the same pass as the trial with a gain and a limiter added.
             // A trial wider than its source gets no trim: a gain cannot narrow it.
             const raw = Number.isFinite(t.i) && !t.wider ? Math.round((preset.I - t.i) * 100) / 100 : 0;
             const trim = Math.abs(raw) < LOUDNORM_TRIM_MIN_DB ? 0 : raw;
@@ -4586,9 +4592,10 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
                 return { filter: preFilter, changed: false, measured: false, declined: true, recorded };
             }
             // What is written still differs from target by the limiter's own cost (0.17-0.24 LU on synthetic edge and dense tracks, at most 0.02 on real
-            // film) and encoder drift: on the film track above, native aac wrote 0.11 LU louder and 0.5 LU wider than its trial at 256k (0.45 / 1.4 at
-            // 128k) and aac_at 0.29 quieter; ac3 stayed within 0.1 LU of its trial on five real tracks and 0.34 on a 16 s clip, eac3 and libopus within
-            // 0.05. The worst written result measured was 0.54 LU off (native aac 128k).
+            // film) and encoder drift, whose sign depends on the track: on jellyfin-ffmpeg 8.1.2, native aac wrote a 180 s stereo film track 0.13 LU louder
+            // and 0.5 LU wider than its trial at 256k (0.29 / 1.4 at 128k) and aac_at 0.07 quieter, but the 5.1 film above 0.33 LU quieter at 512k with its
+            // range unchanged; ac3 stayed within 0.1 LU of its trial on five real tracks and 0.34 on a 16 s clip, eac3 and libopus within 0.05. Native aac
+            // 5.1 at 96k-256k lands 0.4 to 1.1 LU over target (worst 1.10, at 96k).
             return { filter: best.filter, changed: true, measured: true };
         };
 
@@ -4821,24 +4828,35 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         // Lo/Ro stereo downmix matrices, keyed by EXACT layout, never channel count: several standard layouts share a count but order their channels
         // differently (6ch can be 5.1, 5.1(side), 6.0, 6.0(front), hexagonal), and a count-based matrix would silently mis-route - dropping the wrong channel
         // as "LFE", panning a back-center where a surround belongs - audio that sounds wrong with no error. The matrix is built from speaker roles (gains +
-        // rationale at SPEAKER_GAINS below); a layout without a channel list returns null and the caller takes the plain aformat stereo fold (foldFilter - the
-        // matrix -ac 2 uses). Each list is the layout's decomposition in `ffmpeg -layouts` on jellyfin-ffmpeg 8.1.2, where 5.1.2 and 5.1.4 have side
-        // surrounds (SL/SR) and 5.1.2(back) back ones; array position is the pan filter's cN index. speakerPrefold reads the same lists.
+        // rationale at SPEAKER_GAINS below); a layout without a channel list returns null and the caller takes the plain stereo fold (foldFilter). Each list
+        // is the layout's decomposition in `ffmpeg -layouts` on jellyfin-ffmpeg 8.1.2, where 5.1.2 and 5.1.4 have side surrounds (SL/SR) and 5.1.2(back)
+        // back ones; array position is the pan filter's cN index. Every named layout with a speaker beyond the front pair and the LFE is listed, so it takes
+        // the same matrix as a custom order of its speakers (downmixMatrix); mono, stereo, 2.1, binaural and downmix are not. speakerPrefold reads the same
+        // lists.
         const CANON_LAYOUTS = {
+            '3.0':            ['FL', 'FR', 'FC'],
+            '3.0(back)':      ['FL', 'FR', 'BC'],
             '3.1':            ['FL', 'FR', 'FC', 'LFE'],
             '4.0':            ['FL', 'FR', 'FC', 'BC'],
             'quad':           ['FL', 'FR', 'BL', 'BR'],
             'quad(side)':     ['FL', 'FR', 'SL', 'SR'],
+            '4.1':            ['FL', 'FR', 'FC', 'LFE', 'BC'],
             '5.0':            ['FL', 'FR', 'FC', 'BL', 'BR'],
             '5.0(side)':      ['FL', 'FR', 'FC', 'SL', 'SR'],
             '5.1':            ['FL', 'FR', 'FC', 'LFE', 'BL', 'BR'],
             '5.1(side)':      ['FL', 'FR', 'FC', 'LFE', 'SL', 'SR'],
+            '6.0':            ['FL', 'FR', 'FC', 'BC', 'SL', 'SR'],
+            '6.0(front)':     ['FL', 'FR', 'FLC', 'FRC', 'SL', 'SR'],
+            'hexagonal':      ['FL', 'FR', 'FC', 'BL', 'BR', 'BC'],
             '6.1':            ['FL', 'FR', 'FC', 'LFE', 'BC', 'SL', 'SR'],
             '6.1(back)':      ['FL', 'FR', 'FC', 'LFE', 'BL', 'BR', 'BC'],
             '6.1(front)':     ['FL', 'FR', 'LFE', 'FLC', 'FRC', 'SL', 'SR'],
+            '7.0':            ['FL', 'FR', 'FC', 'BL', 'BR', 'SL', 'SR'],
+            '7.0(front)':     ['FL', 'FR', 'FC', 'FLC', 'FRC', 'SL', 'SR'],
             '7.1':            ['FL', 'FR', 'FC', 'LFE', 'BL', 'BR', 'SL', 'SR'],
             '7.1(wide)':      ['FL', 'FR', 'FC', 'LFE', 'BL', 'BR', 'FLC', 'FRC'],
             '7.1(wide-side)': ['FL', 'FR', 'FC', 'LFE', 'FLC', 'FRC', 'SL', 'SR'],
+            'octagonal':      ['FL', 'FR', 'FC', 'BL', 'BR', 'BC', 'SL', 'SR'],
             '3.1.2':          ['FL', 'FR', 'FC', 'LFE', 'TFL', 'TFR'],
             '5.1.2':          ['FL', 'FR', 'FC', 'LFE', 'SL', 'SR', 'TFL', 'TFR'],
             '5.1.2(back)':    ['FL', 'FR', 'FC', 'LFE', 'BL', 'BR', 'TFL', 'TFR'],
@@ -4888,9 +4906,9 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
             LFE2: { L: 0,    R: 0     },
         };
 
-        // Build a Lo/Ro pan=stereo matrix string for a known canonical layout, or null if the layout contributes no surround/center content (pure FL/FR or
-        // FL/FR/LFE) where the plain fold is already correct. Gains per SPEAKER_GAINS; a global sum-normalization is deliberately NOT used - it produces output
-        // 6-8 dB quieter than the source on typical content.
+        // Build a Lo/Ro pan=stereo matrix string for a speaker list (a CANON_LAYOUTS row or a custom order's speakers, from downmixMatrix), or null where the
+        // plain fold is already the right answer. Gains per SPEAKER_GAINS; a global sum-normalization is deliberately NOT used - it produces output 6-8 dB
+        // quieter than the source on typical content.
         const buildPanMatrix = (channelList) => {
             const termsL = [];
             const termsR = [];
@@ -4900,17 +4918,16 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
 
             channelList.forEach((spk) => {
                 const g = SPEAKER_GAINS[spk];
-                if (!g) return; // unknown speaker name — skip (shouldn't happen for canonical layouts)
+                if (!g) return; // downmixMatrix passes only lists whose every speaker has a gain
                 if (spk !== 'FL' && spk !== 'FR' && spk !== 'LFE') hasNonFront = true;
                 if (spk === 'FL') hasFL = true;
                 if (spk === 'FR') hasFR = true;
             });
 
-            // Defensive: every canonical layout carries a centre or surround channel, so this never fires today - it keeps the matrix safe if a pure
-            // FL/FR(/LFE) layout is ever added to CANON_LAYOUTS, where the plain fold is the right answer anyway.
+            // A list of nothing but FL, FR and LFE (a custom order such as LFE+FL+FR; CANON_LAYOUTS lists none) has nothing to pan: the plain fold.
             if (!hasNonFront) return null;
-            // Defensive likewise: a layout missing a front channel has no full-scale side for the matrix to fold onto, so it takes the plain fold. Every
-            // canonical layout leads with FL,FR, so this only guards a future non-FL/FR-leading addition to CANON_LAYOUTS.
+            // A list missing FL or FR (a custom order such as FC+SL+SR; every CANON_LAYOUTS row has both) has no full-scale side for the matrix to fold onto,
+            // so it takes the plain fold too.
             if (!hasFL || !hasFR) return null;
 
             channelList.forEach((spk, i) => {
@@ -4926,8 +4943,8 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
 
         // Resolve a source stream to its speaker list, then to a pan matrix (or null): its CANON_LAYOUTS list, keyed on the raw channel_layout (layoutKeyOf)
         // for the reason opusLayoutFor gives - CANON_LAYOUTS is keyed on libavutil's spellings - or, for a custom order, the speakers ffprobe spells it by
-        // (spelledSpeakers), when SPEAKER_GAINS has a gain for every one. A track reporting no layout, an unlisted one, or a custom order holding a speaker
-        // with no gain (DL/DR) returns null, so the caller takes the plain aformat stereo fold (foldFilter).
+        // (spelledSpeakers), when SPEAKER_GAINS has a gain for every one. A track reporting no layout or one CANON_LAYOUTS leaves out, or a list holding a
+        // speaker with no gain (DL/DR), returns null, so the caller takes the plain stereo fold (foldFilter).
         const downmixMatrix = (srcStream) => {
             const channelList = CANON_LAYOUTS[layoutKeyOf(srcStream)] || spelledSpeakers(srcStream);
             if (!channelList || !channelList.every((c) => Object.prototype.hasOwnProperty.call(SPEAKER_GAINS, c))) return null;
@@ -4938,14 +4955,25 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         };
 
         // Every fold sums channels, and on a hot mix that lands above full scale. Measured on jellyfin-ffmpeg 7.1.4 with three hot corpus samples (eac3
-        // 5.1.2, DTS-HD 7.1, DTS:X 7.1.4): a stereo fold peaked +2.30/+4.37/+2.85 dBFS, -ac 2 exactly as hot as the dialogue pan, because swresample
-        // normalises its matrix only for INTEGER output and every stereo encoder here takes float; the dialogue pan on a 24-bit (s32p) source ran in the
-        // integer domain and hard-clipped at 0.00 dBFS instead; and -ac 6 from 7.1 peaked +1.83 dBFS. So every fold runs in float and ends in this limiter:
-        // a -2 dBFS ceiling, level=0 (its auto-level would otherwise lift the whole track to that ceiling) and latency=1 (compensates the 5 ms lookahead so
-        // A/V sync holds). -2 rather than -1 because of the lossy encoder after it: at -1 dBFS libopus at 192k still decoded +0.66 dBFS on the eac3 mix
-        // (54 samples over), while at -2 aac, eac3 and opus all decoded under full scale on all three. The cost is integrated loudness on a peaky mix: 0.0 /
-        // 0.9 / 0.9 LU on the three (-1 dBFS cost 0.0 / 0.5 / 0.7). A global sum-normalisation would also stop the clipping, at 6-8 dB of lost level.
+        // 5.1.2, DTS-HD 7.1, DTS:X 7.1.4): a stereo fold peaked +2.30/+4.37/+2.85 dBFS, the default fold exactly as hot as the dialogue pan, because
+        // swresample normalises its matrix only for INTEGER output and every stereo encoder here takes float; the dialogue pan on a 24-bit (s32p) source ran
+        // in the integer domain and hard-clipped at 0.00 dBFS instead; and the 5.1 fold from 7.1 peaked +1.83 dBFS. So every fold runs in float and ends in
+        // this limiter: a -2 dBFS ceiling, level=0 (its auto-level would otherwise lift the whole track to that ceiling) and latency=1 (compensates the 5 ms
+        // lookahead so A/V sync holds). -2 rather than -1 because of the lossy encoder after it: at -1 dBFS libopus at 192k still decoded +0.66 dBFS on the
+        // eac3 mix (54 samples over), while at -2 aac, eac3 and opus all decoded under full scale on all three. The cost is integrated loudness on a peaky
+        // mix: 0.0 / 0.9 / 0.9 LU on the three (-1 dBFS cost 0.0 / 0.5 / 0.7). A global sum-normalisation would also stop the clipping, at 6-8 dB of lost
+        // level.
         const FOLD_LIMITER = 'alimiter=limit=0.794:level=0:latency=1';
+        // An AC-3 or E-AC-3 decode carries the track's own downmix levels and preferred matrix as DOWNMIX_INFO side data, and on jellyfin-ffmpeg 8.1.2 the
+        // fold's automatic conversion applies it. Measured with one tone per speaker through the emitted folds: an ffmpeg-default track (and an E-AC-3 with
+        // no mixing metadata) folds its centre at -4.5 dB and surrounds at -6 dB, a surround-off code drops the surrounds, an Lt/Rt or Pro Logic II code
+        // sends each surround into both sides in antiphase, an E-AC-3 LFE code mixes the LFE in at up to +10 dB, and a metadata change mid-file moves the
+        // gains mid-track; a PLII-flagged Atmos DD+ folded 3.6 LU louder, and through libopus decoded over full scale. So every plain fold deletes it
+        // first - ahead of speakerPrefold's pan too, which carries it through - and folds in an explicit aresample after the delete: with the delete alone
+        // in front, an input-side -t or -ss makes the CLI insert the conversion ahead of it and the Lt/Rt matrix comes back. Rejected: aresample's
+        // clev/slev/matrix_encoding options, which the side data overrides. The 5.1 fold's matrix moved with it on no layout measured (14 wider ones), and
+        // the dialogue matrix's pan never reads it; on a decode that carries none (DTS, TrueHD, aac, PCM) the delete writes byte-identical output.
+        const FOLD_SIDEDATA_STRIP = 'asidedata=mode=delete:type=DOWNMIX_INFO,aresample';
         // swresample's fold places only FL, FR, FC, LFE, BL, BR, FLC, FRC, BC, SL, SR, TFL and TFR (PREFOLD_KEPT): measured on jellyfin-ffmpeg 7.1.4 with
         // one tone per speaker, its stereo and 5.1 folds keep every one of those and silently drop every other speaker (TC, TFC, TBL, TBC, TBR, WL, WR, TSL,
         // TSR, BFC, BFL, BFR, SDL, SDR, SSL, SSR, TTL, TTR, DL, DR, and LFE2 from a 5.1), a 22.2 losing its SL, SR, TFL and TFR as well. On jellyfin-ffmpeg
@@ -4971,38 +4999,42 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
             ['TC', [['SL', 'BL'], 0.5, ['SR', 'BR']]], ['LFE2', [['LFE'], 1]],
         ]);
         // The track's speakers by index - its CANON_LAYOUTS list, the speakers ffprobe spells a custom order by (spelledSpeakers), or its count default when
-        // no layout is stored (PREFOLD_COUNT_DEFAULT) - then the pan. '' (the plain fold) when no speaker is to be sent into another, the count disagrees
-        // with the list, a speaker is in none of the three tables, or one to be sent has nowhere listed to go.
+        // no layout is stored (PREFOLD_COUNT_DEFAULT) - then the pan. A speaker a custom order repeats (a .mov chan atom can) is written once with every copy
+        // summed in: the plain fold keeps only the first copy and drops the rest silently (measured on jellyfin-ffmpeg 8.1.2, '6 channels
+        // (FL+FC+FR+FC+SL+SR)' lost its second FC), where the dialogue matrix gives each copy its gain. '' (the plain fold) when no speaker is to be sent into
+        // another or repeated, the count disagrees with the list, a speaker is in none of the three tables, or one to be sent has nowhere listed to go.
         const speakerPrefold = (src) => {
             const counted = noLayout(src) ? CANON_LAYOUTS[PREFOLD_COUNT_DEFAULT.get(Number(src.channels))] : undefined;
             const list = CANON_LAYOUTS[layoutKeyOf(src)] || spelledSpeakers(src) || counted;
-            if (!list || Number(src?.channels) !== list.length || !list.some((c) => PREFOLD_INTO.has(c))
+            if (!list || Number(src?.channels) !== list.length || !list.some((c, i) => PREFOLD_INTO.has(c) || list.indexOf(c) !== i)
                 || !list.every((c) => PREFOLD_INTO.has(c) || PREFOLD_KEPT.includes(c) || PREFOLD_DROPPED.includes(c))) return '';
             const keep = PREFOLD_KEPT.filter((c) => list.includes(c));
-            const terms = Object.fromEntries(keep.map((c) => [c, [`c${list.indexOf(c)}`]]));
-            for (const c of list.filter((x) => PREFOLD_INTO.has(x))) {
+            const terms = Object.fromEntries(keep.map((c) => [c, list.flatMap((x, i) => (x === c ? [`c${i}`] : []))]));
+            for (const [i, c] of list.entries()) {
+                if (!PREFOLD_INTO.has(c)) continue;
                 const [first, gain, second] = PREFOLD_INTO.get(c);
                 for (const opts of second ? [first, second] : [first]) {
                     const to = opts.find((t) => keep.includes(t));
                     if (!to) return '';
-                    terms[to].push(`${gain.toFixed(3)}*c${list.indexOf(c)}`);
+                    terms[to].push(`${gain.toFixed(3)}*c${i}`);
                 }
             }
             return `pan=${keep.join('+')}|${keep.map((c) => `${c}=${terms[c].join('+')}`).join('|')}`;
         };
-        // A named PCE source is relabelled ahead of the fold (pceRelabel).
+        // The plain fold is swresample's standard matrix whatever downmix levels the track carries (FOLD_SIDEDATA_STRIP). A named PCE source is relabelled
+        // ahead of the fold (pceRelabel).
         const foldFilter = (src, layout, matrix) => {
             if (matrix) return pceRelabel(src, `aformat=sample_fmts=fltp,${matrix},${FOLD_LIMITER}`);
             const prefold = speakerPrefold(src);
             const pre = prefold ? `,${prefold},aformat=sample_fmts=fltp` : '';
-            return pceRelabel(src, `aformat=sample_fmts=fltp${pre}:channel_layouts=${layout},${FOLD_LIMITER}`);
+            return pceRelabel(src, `${FOLD_SIDEDATA_STRIP},aformat=sample_fmts=fltp${pre}:channel_layouts=${layout},${FOLD_LIMITER}`);
         };
 
-        // Channel/filter snippet for a new or replaced stereo track. No guard check here: every call site either already passed guardBlocks or is a
-        // brand-new appended derivative (an unconditional lossy re-encode by construction), so loudnorm rides on whichever guarantee applies. The fold is
-        // always an explicit filter (foldFilter - aformat=channel_layouts=stereo is the matrix -ac 2 uses) rather than a bare -ac: ffmpeg applies an implicit
-        // -ac AFTER an explicit -filter:a, so neither the limiter nor loudnorm would see the folded signal. Returns { arg, measured, changed, declined,
-        // recorded }: `measured` and `recorded` gate the awk_loudnorm stamp (loudnormRideStamp), `changed` the ride-along log tag, `declined` marks a
+        // Channel/filter snippet for a new or replaced stereo track. No guard check here: every call site either already passed guardBlocks or is a brand-new
+        // appended derivative (an unconditional lossy re-encode by construction), so loudnorm rides on whichever guarantee applies. The fold is always an
+        // explicit filter (foldFilter) rather than a bare -ac: ffmpeg applies an implicit -ac AFTER an explicit -filter:a, so neither the limiter nor loudnorm
+        // would see the folded signal, and a bare -ac follows an AC-3 or E-AC-3 track's downmix levels (FOLD_SIDEDATA_STRIP). Returns { arg, measured, changed,
+        // declined, recorded }: `measured` and `recorded` gate the awk_loudnorm stamp (loudnormRideStamp), `changed` the ride-along log tag, `declined` marks a
         // correction its trial refused (buildLoudnormFilter), which `recorded` says the stamp keeps. Callers that don't run loudnorm read them all false.
         // `decides` is buildLoudnormFilter's: set only by the leftovers loop's remix, which measures the fold to decide whether to make it.
         const stereoArg = (idx, srcStream, decides = false) => {
@@ -5014,9 +5046,9 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
             return { arg: ` -filter:a:${idx} "${filter}"`, measured, changed, declined, recorded };
         };
 
-        // 6ch (5.1) channel/filter snippet for a new or replaced 5.1 track, mirroring stereoArg for the surround case: the explicit 5.1 fold (foldFilter -
-        // aformat=channel_layouts=5.1 is the matrix -ac 6 uses) ahead of the limiter and of loudnorm's analysis/correction, for the same -ac ordering trap
-        // stereoArg documents. Shared by appendSix and the in-place downmix_to_six 'replace' branch so the two can't drift.
+        // 6ch (5.1) channel/filter snippet for a new or replaced 5.1 track, mirroring stereoArg for the surround case: the explicit 5.1 fold (foldFilter)
+        // ahead of the limiter and of loudnorm's analysis/correction, for the same -ac ordering trap stereoArg documents. Shared by appendSix and the in-place
+        // downmix_to_six 'replace' branch so the two can't drift.
         const sixArg = (idx, srcStream) => {
             const fold = foldFilter(srcStream, '5.1', null);
             if (methodLoudnorm === 'disabled') return { arg: ` -filter:a:${idx} "${fold}"`, measured: false, changed: false };
@@ -5053,19 +5085,22 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         };
         // A .flv holds one audio track: jellyfin-ffmpeg 8.1.2 writes a second as a multitrack Enhanced FLV, which Tdarr's mediainfo.js 0.2.0 reads as one
         // track. So an add that would leave a .flv with two stands down with this line, in the wall lines' words (walledOps counts it); true when it does.
-        const secondTrackWalled = (srcStream, tag, what) => {
+        // `guarded` marks a 'replace' a guard turned into the add, which a guard switched off would make in place instead.
+        const secondTrackWalled = (srcStream, tag, what, guarded = false) => {
             if (dstContainer !== 'flv' || !(appendedAudio.length || audioStreams.some((s) => !removedIndices.has(s.index)))) return false;
-            skipDone += `☒${streamTag(srcStream.index)}${tag} ${what} - a .flv file cannot hold a second audio track; ${REMUX_WAY}\n`;
+            const ways = guarded ? `, and the source is kept (${guardTriple()}); disable the guard keeping it to replace it in place, or ${REMUX_WAY}`
+                : `; ${REMUX_WAY}`;
+            skipDone += `☒${streamTag(srcStream.index)}${tag} ${what} - a .flv file cannot hold a second audio track${ways}\n`;
             walledOps += 1;
             return true;
         };
         // appendSix and appendStereo build what differs - the title, encoder, fold and log line - for the downmix_to_six/_stereo 'add' branches AND the
         // layout-drop derivatives, and say whether they added the track (secondTrackWalled). srcCodecStr is the source's display codec at each site;
         // logSuffix carries the layout-drop "(source dropped ...)" note. An appended track is an unconditional lossy re-encode, so loudnorm always rides it
-        // (no guardBlocks - see the callers). appendStereo also serves a guarded layout remix: `tag` then names the settings behind the add, and
-        // `measuredTwo` is the stereoArg that remix already ran to decide whether to add at all.
-        const appendSix = (srcStream, srcAudioIdx, srcCodecStr, srcRateStr, regionKeyVal, logSuffix) => {
-            if (secondTrackWalled(srcStream, `[downmix_to_six=${downmixToSix}]`, 'Not making a 5.1')) return false;
+        // (no guardBlocks - see the callers). `guarded` is secondTrackWalled's. appendStereo also serves a guarded layout remix: `tag` then names the
+        // settings behind the add, and `measuredTwo` is the stereoArg that remix already ran to decide whether to add at all.
+        const appendSix = (srcStream, srcAudioIdx, srcCodecStr, srcRateStr, regionKeyVal, logSuffix, { guarded } = {}) => {
+            if (secondTrackWalled(srcStream, `[downmix_to_six=${downmixToSix}]`, 'Not making a 5.1', guarded)) return false;
             const newTitle = buildTitle(srcStream, '5.1');
             const enc = sixEnc(newStreamOutputIdx);
             const six = sixArg(newStreamOutputIdx, srcStream);
@@ -5074,8 +5109,8 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
             appendTrack(srcStream, srcAudioIdx, newTitle, enc, six, createdSixLangs, regionKeyVal);
             return true;
         };
-        const appendStereo = (srcStream, srcAudioIdx, srcCodecStr, srcRateStr, regionKeyVal, logSuffix, { tag, measuredTwo } = {}) => {
-            if (secondTrackWalled(srcStream, tag || `[downmix_to_stereo=${downmixToStereo}]`, 'Not making a stereo')) return false;
+        const appendStereo = (srcStream, srcAudioIdx, srcCodecStr, srcRateStr, regionKeyVal, logSuffix, { tag, measuredTwo, guarded } = {}) => {
+            if (secondTrackWalled(srcStream, tag || `[downmix_to_stereo=${downmixToStereo}]`, 'Not making a stereo', guarded)) return false;
             const newTitle = buildTitle(srcStream, '2.0');
             const enc = stereoEnc(newStreamOutputIdx);
             const two = measuredTwo || stereoArg(newStreamOutputIdx, srcStream);
@@ -5177,14 +5212,22 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
                 const sixWanted = downmixToSix !== 'disabled' && ffstreamChannels > 6 && !hasSixForLang(ffstreamRegionKey);
                 if (sixWanted && containerRefusesAudio(codecSurround)) {
                     skipDone += `☒${streamTag(ffstream.index)}[downmix_to_six=${downmixToSix}][codec_surround=${codecSurround}] Not making a 5.1 - `
-                        + `${wallText(codecSurround)}; ${wallRemedy('codec_surround')}\n`;
+                        + `${wallText(codecSurround)}; ${wallRemedy('codec_surround', downmixToSix === 'add')}\n`;
                     walledOps += 1;
                 } else if (sixWanted && layoutUnplaceable(ffstream)) {
                     skipDone += unplaceableSkip(ffstream, `downmix_to_six=${downmixToSix}`, 'Not making a 5.1');
                 } else if (sixWanted) {
                     const sixMode = (downmixToSix === 'replace' && guardBlocks(ffstream, codecSurround, 6, ffstreamChannels)) ? 'add' : downmixToSix;
+                    // A .flv holds one audio track, so where downmix_to_stereo replaces this source as well the stereo is the track that stays: it is folded
+                    // straight from the source below, one lossy generation in one pass, rather than from a 5.1 written here and replaced the next pass.
+                    const stereoTakesIt = dstContainer === 'flv' && sixMode === 'replace' && downmixToStereo === 'replace'
+                        && !hasStereoForLang(ffstreamRegionKey) && !containerRefusesAudio(codecStereo)
+                        && !guardBlocks(ffstream, codecStereo, 2, ffstreamChannels);
 
-                    if (sixMode === 'replace' && !modifiedAudioIdx.has(outputAudioIdx)) {
+                    if (stereoTakesIt) {
+                        skipDone += `☒${streamTag(ffstream.index)}[downmix_to_six=replace][downmix_to_stereo=replace] Not making a 5.1 - a .flv file holds `
+                            + 'one audio track, and downmix_to_stereo replaces this one with a stereo\n';
+                    } else if (sixMode === 'replace' && !modifiedAudioIdx.has(outputAudioIdx)) {
                         const enc = sixEnc(outputAudioIdx);
                         // guardBlocks already passed for sixMode==='replace' (loudnorm rides on that guarantee - see stereoArg above); sixArg builds the
                         // 5.1 fold snippet (foldFilter).
@@ -5195,7 +5238,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
                         convert = true;
                     } else if (sixMode === 'add') {
                         appendSix(ffstream, srcAudioIdx, ffstreamCodec, srcRateStr, ffstreamRegionKey,
-                            downmixToSix === 'replace' ? ` (the source is kept - ${guardTriple()})` : '');
+                            downmixToSix === 'replace' ? ` (the source is kept - ${guardTriple()})` : '', { guarded: downmixToSix === 'replace' });
                     }
                 }
                 // ====== END DOWNMIX TO 6 CHANNELS ======
@@ -5210,7 +5253,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
                 const stereoWanted = downmixToStereo !== 'disabled' && ffstreamChannels > 2 && !hasStereoForLang(ffstreamRegionKey);
                 if (stereoWanted && containerRefusesAudio(codecStereo)) {
                     skipDone += `☒${streamTag(ffstream.index)}[downmix_to_stereo=${downmixToStereo}][codec_stereo=${codecStereo}] Not making a stereo - `
-                        + `${wallText(codecStereo)}; ${wallRemedy('codec_stereo')}\n`;
+                        + `${wallText(codecStereo)}; ${wallRemedy('codec_stereo', downmixToStereo === 'add')}\n`;
                     walledOps += 1;
                 } else if (stereoWanted && layoutUnplaceable(ffstream)) {
                     skipDone += unplaceableSkip(ffstream, `downmix_to_stereo=${downmixToStereo}`, 'Not making a stereo');
@@ -5229,7 +5272,8 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
                     } else if (stereoMode === 'add' || (stereoMode === 'replace' && modifiedAudioIdx.has(outputAudioIdx))) {
                         const kept = stereoMode === 'replace' ? ' (downmix_to_six already replaced the source)'
                             : (downmixToStereo === 'replace' ? ` (the source is kept - ${guardTriple()})` : '');
-                        appendStereo(ffstream, srcAudioIdx, ffstreamCodec, srcRateStr, ffstreamRegionKey, kept);
+                        appendStereo(ffstream, srcAudioIdx, ffstreamCodec, srcRateStr, ffstreamRegionKey, kept,
+                            { guarded: stereoMode === 'add' && downmixToStereo === 'replace' });
                     }
                 }
 
@@ -5545,8 +5589,8 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
                             const two = stereoArg(guarded ? newStreamOutputIdx : outputAudioIdx, ffstream, true);
                             // The fold's verdict is cached in the route-scoped 'f' stamp, never the 'c' one: stereoArg measured the stereo FOLD, which this
                             // track never becomes here. A fold reads 0.95-3.0 LU quieter than the track natively (0.12 LU only on pure dialogue; measured on
-                            // this build), past LOUDNORM_TOLERANCE_LU, so a 'c' stamp would claim the surround content is at target and, once the settings
-                            // stop routing the track through the remix, suppress its correction for good; the 'f' stamp is trusted only on this route
+                            // jellyfin-ffmpeg 7.1.4), past LOUDNORM_TOLERANCE_LU, so a 'c' stamp would claim the surround content is at target and, once the
+                            // settings stop routing the track through the remix, suppress its correction for good; the 'f' stamp is trusted only on this route
                             // (loudnormStampSkips). A container that keeps no stamp pays one analysis per pass, and a trial when the fold is declined.
                             if (!two.changed) {
                                 // A correction its trial declined has said why already (buildLoudnormFilter).
