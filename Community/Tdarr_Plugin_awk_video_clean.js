@@ -14,7 +14,7 @@ const details = () => ({
                      -Stack order: clean_and_remux first; video_clean / audio_clean / sub_worker in any order (sub_worker before video_clean when the video
                      carries closed captions); stream_ordering last. Embedded closed captions are why sub_worker goes first: re-encoding is the one thing that
                      can destroy them (see guard_captions).\n\n`,
-    Version: '3.999.103',
+    Version: '3.999.104',
     Tags: 'pre-processing,ffmpeg,video only,hevc,h265,h264,av1,configurable',
     Inputs: [
         {
@@ -138,9 +138,10 @@ const details = () => ({
                 It runs GPU-accelerated on the node's encoder hardware, for one consistent look across NVIDIA, Intel, AMD and Apple, falling back to the
                 CPU otherwise. Lossy and one-way, since the HDR master is discarded, and it follows method_bitdepth - source gives 10-bit SDR, set 8 for
                 maximum compatibility.
-                \\nstrip_dynamic needs a base layer to fall back to, so it skips two cases: a single-layer DV carrying no HDR10 base (profile 5), and HDR
-                Vivid (CUVA), which no bitstream filter in this ffmpeg can remove at all. For either, tonemap_sdr - or a re-encode under normalize/shrink -
-                is the only way to be rid of the dynamic layer.`,
+                \\nWhere the strip would be the only change, strip_dynamic skips a file it cannot strip losslessly, and its log line says why and what works
+                instead. A single-layer DV carrying no HDR10 base (profile 5) has nothing to fall back to, so tonemap_sdr with guard_dv disabled is the only
+                way to be rid of it; HDR Vivid (CUVA), which no bitstream filter in this ffmpeg can remove, goes with tonemap_sdr or with the re-encode
+                action=shrink makes.`,
         },
         {
             name: 'quality_sd',
@@ -2756,14 +2757,14 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
 
     // Route the HDR->SDR tonemap to the GPU filter that rides the chosen encoder's device stack, keeping every node's output in the ONE consistent tonemap_*
     // family (cuda ~= opencl ~= videotoolbox, SSIM ~0.9997 - validated on real NVIDIA/Intel/Mac hardware). CPU 'tonemapx' scores SSIM 0.977 against that family
-    // on real PQ content and sits 0.49% behind a colourist's grade, the deficit mostly in the V plane (0.9748 vs 0.9796, Sol Levante, re-measured on
-    // jellyfin-ffmpeg 8.1.2 2026-11-19 by awk-ffmpeg-test's tonemap ground truth); it is used only as a fallback when no GPU tonemap initialises or the encoder
-    // is software. HLG input takes BT.2446 Method B in every one of these filters on 8.1.2 (measured on tonemapx, videotoolbox and opencl; no option turns it
-    // off): about 15% lower mean luma than jellyfin-ffmpeg 7.1.4 gave the same real HLG frames, accepted as production with no HLG grade to score it against,
-    // and tonemapx lands at SSIM 0.996 against the GPU filter there. A Dolby Vision stream over an HLG base stays in the family only because the GPU filter
-    // skips its RPU (tonemapNoRpu). nvenc->cuda (native, shares nvenc's driver); qsv/vaapi/amf->opencl (Intel/AMD); videotoolbox->itself. The GPU choice is
-    // probe-confirmed per node (falls back to tonemapx if e.g. the OpenCL ICD is absent). Tests inject __awkCap.tonemap.<backend>=false to force the fallback
-    // without spawning ffmpeg.
+    // on real PQ content, and against a colourist's grade it scores SSIM 0.9748 where the GPU family scores 0.9796 (0.49% lower, the deficit mostly in the V
+    // plane; Sol Levante, re-measured on jellyfin-ffmpeg 8.1.2 2026-11-19 by awk-ffmpeg-test's tonemap ground truth); it is used only as a fallback when no GPU
+    // tonemap initialises or the encoder is software. HLG input takes BT.2446 Method B in every one of these filters on 8.1.2 (measured on tonemapx,
+    // videotoolbox and opencl; no option turns it off): about 15% lower mean luma than jellyfin-ffmpeg 7.1.4 gave the same real HLG frames, accepted as
+    // production with no HLG grade to score it against, and tonemapx lands at SSIM 0.996 against the GPU filter there. A Dolby Vision stream over an HLG base
+    // stays in the family only because the GPU filter skips its RPU (tonemapNoRpu). nvenc->cuda (native, shares nvenc's driver); qsv/vaapi/amf->opencl
+    // (Intel/AMD); videotoolbox->itself. The GPU choice is probe-confirmed per node (falls back to tonemapx if e.g. the OpenCL ICD is absent). Tests inject
+    // __awkCap.tonemap.<backend>=false to force the fallback without spawning ffmpeg.
     const TONEMAP_BACKEND = { videotoolbox: 'videotoolbox', nvenc: 'cuda', qsv: 'opencl', vaapi: 'opencl', amf: 'opencl', cpu: 'cpu' };
     const resolveTonemapBackend = ({ family, otherArguments }) => {
         const base = TONEMAP_BACKEND[family] || 'cpu';
@@ -2988,7 +2989,12 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
                 '-progress', 'pipe:1', '-stats_period', '0.5', '-f', 'null', '-'];
             const r = o.spawn(o.ffmpeg, argv, { encoding: 'utf8', timeout: budgetS * 1000, maxBuffer: TEST_MAX_BUFFER, killSignal: 'SIGKILL' });
             const stderr = String((r && r.stderr) || '');
-            return { kind: classifySpawn(r), p: parseProgress(r && r.stdout), tail: stderrCause(stderr, encoderName), busy: TEST_BUSY_RE.test(stderr),
+            // A SIGABRT is no outside kill: ffmpeg raises it itself when one of its assertions fails, so the encode failed as an error exit does.
+            // tonemap_videotoolbox and tonemap_opencl abort that way on DCI-P3 or Display-P3 primaries (jellyfin-ffmpeg 8.1.2); read as a kill, the
+            // node dropped its hardware encoder for the file, or failed it under node_strict with a "node looked busy" line, where the CPU tonemap retry
+            // encodes it on the same encoder.
+            const kind = r && r.signal === 'SIGABRT' ? 'exit' : classifySpawn(r);
+            return { kind, p: parseProgress(r && r.stdout), tail: stderrCause(stderr, encoderName), busy: TEST_BUSY_RE.test(stderr),
                 dv: TEST_DV_RE.test(stderr), budgetS, code: r && r.error && r.error.code, status: r ? r.status : null };
         };
         // A start-up-inclusive reading only ever under-states the speed, so it may pass a candidate but never drop one: it is used only where it passes the
@@ -3565,14 +3571,29 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
             : getNvdecHwaccelPreset(file, { softwareFrames: true });
     };
 
+    // The HDR colour stamp's setparams spelling of each value it carries, keyed by both probes' lowercased spellings (ffprobe's enum name, MediaInfo's label).
+    // Only HDR values are listed, so a preserve stamp restores an HDR tag a decoder dropped and never writes an SDR one over a frame's own. ipt-c2, Dolby
+    // Vision's own matrix, is left out on purpose: a tonemap relabels it bt2020nc, without which both GPU islands refuse the frame (their format negotiation
+    // has no ipt-c2 - a real Profile 20 clip exited 178 on videotoolbox and OpenCL, jellyfin-ffmpeg 8.1.2) while tonemapx renders the same pixels either
+    // way; a tonemap is the only re-encode such a stream gets (dvNoBaseLayer).
+    const STAMP_PRIMARIES = { bt2020: 'bt2020', 'bt.2020': 'bt2020', smpte431: 'smpte431', 'dci p3': 'smpte431', smpte432: 'smpte432',
+        'display p3': 'smpte432' };
+    const STAMP_TRANSFERS = { smpte2084: 'smpte2084', pq: 'smpte2084', 'arib-std-b67': 'arib-std-b67', hlg: 'arib-std-b67' };
+    const STAMP_MATRICES = { bt2020nc: 'bt2020nc', 'bt.2020 non-constant': 'bt2020nc', bt2020c: 'bt2020c', 'bt.2020 constant': 'bt2020c' };
+    // The primaries and matrix a tonemap stamps as read rather than filling (colourStamp): an SDR value, so never stamped by a preserve, but a correctly
+    // tagged PQ or HLG stream can carry it, and the tonemap must convert from the colour the stream really has.
+    const TONEMAP_KEEPS = { bt709: 'bt709', 'bt.709': 'bt709' };
+    // The chroma sitings -chroma_sample_location takes, as ffprobe spells them; a stream that declares none omits the field.
+    const CHROMA_SITINGS = ['left', 'center', 'topleft', 'top', 'bottomleft', 'bottom'];
+
     // Build the video-encode arguments for the chosen encoder: decode-side (input) flags + the output -c:v block (encoder, quality, speed, pixel format, the
     // video filter chain, QuickTime fourCC). Returns { inputSide, videoOut } for the preset and the same arguments as argv arrays for the test encode,
-    // split from the same parts so the two cannot differ (the filter chain is the one token the preset quotes). Source colour metadata carries through
-    // automatically - no explicit colour flags (see the HDR-detection block below). Decode stays on software frames (nvenc via the shared nvdecPreset helper)
-    // so one CPU scale filter and -pix_fmt path work uniformly across families; VAAPI is the exception - it needs its frames uploaded, so it carries an
-    // explicit device (the candidate's render node) + format,hwupload filter.
+    // split from the same parts so the two cannot differ (the filter chain is the one token the preset quotes). The encoder takes its colour tags from the
+    // frames, so an HDR re-encode's colour is the stamp's job (colourStamp, see where the caller builds it). Decode stays on software frames (nvenc via
+    // the shared nvdecPreset helper) so one CPU scale filter and -pix_fmt path work uniformly across families; VAAPI is the exception - it needs its frames
+    // uploaded, so it carries an explicit device (the candidate's render node) + format,hwupload filter.
     const buildVideoArgs = ({ family, encoderName, device, targetCodec, qNorm, speed, want10Bit, willDownscale, outHeight, dstContainer, file, srcCodec,
-        tonemap, tonemapBackend, tonemapSetparams, tonemapNoRpu, preserveDv, preserveDvNoBase, deintFilter, dropCaptions, sliceDecode, oddSize }) => {
+        tonemap, tonemapBackend, colourStamp, chromaSiting, tonemapNoRpu, preserveDv, preserveDvNoBase, deintFilter, dropCaptions, sliceDecode, oddSize }) => {
         const vaDevice = device || VAAPI_DEVICE;
         const { getNvenc10BitFormatArg } = require('../methods/nvdecPreset');
         const qualityArg = nativeQuality(targetCodec, family, qNorm);
@@ -3591,11 +3612,13 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         const gpuIsland = `format=p010le,hwupload,tonemap_${tonemapBackend}=${gpuTmOpts}${outFmt},hwdownload,format=${outFmt}`;
         const tmDevice = `-init_hw_device ${tonemapBackend}=tm -filter_hw_device tm`;   // single-device families: the island replaces any hwaccel decode
         const pushTonemap = (fmt) => {   // the tonemap island (GPU) or tonemapx (CPU), then an optional trailing format filter; the downscale is NOT here
-            if (tonemap) vf.push(tonemapSetparams + (useGpuTm ? gpuIsland : cpuTonemap));
+            if (tonemap) vf.push(useGpuTm ? gpuIsland : cpuTonemap);
             if (fmt) vf.push(fmt);
         };
 
-        // Interlace repair leads the WHOLE chain, ahead of the downscale, and that order is the point of the feature: scaling combed video blends its two
+        // The colour stamp leads everything, so every filter after it and the encoder see the source's colour.
+        if (colourStamp) vf.push(colourStamp);
+        // Interlace repair leads the rest of the chain, ahead of the downscale, and that order is the point of the feature: scaling combed video blends its two
         // half-pictures into each other permanently (measured - idet then reads 'progressive' because the fields were averaged, not because anything was
         // deinterlaced), so a repair after the scaler would have nothing left to repair. It stays on the CPU even when the encoder is hardware: the GPU
         // deinterlacers are faster end-to-end but SILENTLY emit fully combed output on some real broadcast sources, and comb baked into a re-encode that is
@@ -3623,7 +3646,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         } else if (family === 'vaapi') {
             if (useGpuTm) {   // two devices: opencl tonemaps, frames download to software, then re-upload to vaapi for the encoder (proven on Intel)
                 inputSide = `-init_hw_device opencl=ocl -init_hw_device vaapi=va:${vaDevice}`;
-                vf.push(`${tonemapSetparams}format=p010le,hwupload=derive_device=opencl,tonemap_opencl=${gpuTmOpts}${outFmt}`
+                vf.push(`format=p010le,hwupload=derive_device=opencl,tonemap_opencl=${gpuTmOpts}${outFmt}`
                     + `,hwdownload,format=${outFmt},hwupload=derive_device=vaapi`);
             } else {
                 inputSide = `-vaapi_device ${vaDevice}`;
@@ -3648,6 +3671,14 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
                 parts.push('-dolbyvision:v:0 1', '-strict unofficial', `-maxrate:v:0 ${dvVbvKbps}k`, `-bufsize:v:0 ${dvVbvKbps * 2}k`);
             }
         }
+        // The source's chroma siting, named outright: on jellyfin-ffmpeg 8.1.2 every swscale step - the downscale, and the pixel-format conversion ahead of a
+        // hardware encoder - resets the frames' siting to unspecified, so HEVC read 'left' and AV1 'unspecified' where a 4:2:0 source said topleft. The pixels
+        // stay where they were only while the subsampling is unchanged: a 4:2:0 conversion keeps them, and a 4:2:0 downscale lands its chroma 0.25 px from
+        // both topleft and left, so the source's tag is no worse than either - which is why chromaSiting carries it from a 4:2:0 source only. This output
+        // option restores the tag on libx265 and libsvtav1 in the bitstream and the container, and on hevc_videotoolbox in the Matroska container only (its
+        // bitstream carries none, so a decoder reads HEVC's default, left), downscaled or not (measured 2026-11-20). scale's out_chroma_loc is not used: it
+        // also re-samples the chroma.
+        if (chromaSiting) parts.push(`-chroma_sample_location:v:0 ${chromaSiting}`);
 
         // Embedded closed captions (A53 SEI in the bitstream) survive a re-encode only where the encoder re-emits them, which is a per-(codec, family) fact -
         // A53_CAP holds the hardware-confirmed map and its five classes. dropCaptions means sub_worker already lifted them into a sidecar, so the bitstream
@@ -4192,11 +4223,12 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         // primary's ffprobe side-data list, normalised once for the DV/HDR reads below and the rotation-parity read further down
         const sideDataList = Array.isArray(primary.side_data_list) ? primary.side_data_list : [];
 
-        // HDR / Dolby Vision detection (both probes). ffmpeg auto-propagates static colour metadata (primaries/transfer/matrix)
-        // through a re-encode (verified libx265/libsvtav1/videotoolbox, incl. the scale filter), so static HDR10/HLG survives with no
-        // explicit colour flags. Dynamic metadata (Dolby Vision / HDR10+ / HDR Vivid) cannot survive a normal re-encode
-        // - detected from BOTH probes (mediaInfo HDR_Format + ffprobe DOVI/HDR10+ side_data or a DV codec tag); a single-probe false
-        // negative is destructive. isHdr (any HDR incl. static) gates tonemapping; dvSignal is DV specifically (excludes HDR10+).
+        // HDR / Dolby Vision detection (both probes). Static HDR10/HLG survives a re-encode: ffmpeg carries the MDCV and CLL through on its own (libx265,
+        // libsvtav1 and videotoolbox, downscaled or not; videotoolbox writes them to the container only, which an mp4 or mkv remux keeps - re-measured on
+        // jellyfin-ffmpeg 8.1.2, 2026-11-19), and the colour stamp (colourStamp) restores any primaries, transfer or matrix the decoder dropped. Dynamic
+        // metadata (Dolby Vision / HDR10+ / HDR Vivid) cannot survive a normal re-encode - detected from BOTH probes (mediaInfo HDR_Format + ffprobe
+        // DOVI/HDR10+ side_data or a DV codec tag); a single-probe false negative is destructive. isHdr (any HDR incl. static) gates tonemapping and the
+        // colour stamp; dvSignal is DV specifically (excludes HDR10+).
         const hdrFmt = String(mi?.HDR_Format || mi?.HDR_Format_Compatibility || '').toLowerCase();
         const dvCodecTag = DV_FOURCC_RE.test(String(primary.codec_tag_string || '').toLowerCase().trim());
         const ffprobeDynamicHdr = sideDataList
@@ -4249,13 +4281,14 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         const srcIsIptC2 = (primary.color_space || mi?.matrix_coefficients || '').toLowerCase().trim() === 'ipt-c2';
         // isHdr is the summary's own HDR test (isHdrVideo) or a dynamic layer.
         const isHdr = isHdrVideo(primary, mi) || isDynamicHdr;
-        // A single-layer DV whose base carries NO standard HDR transfer (e.g. profile 5's IPT-PQ base): no smpte2084/HLG to fall back
-        // to, so neither a lossless strip nor a normal re-encode keeps a valid picture. The transfer - not the DOVI compat id - is
-        // the reliable signal (a compat-0 stream that DOES carry a PQ transfer re-encodes fine; profile 7/8/10 carry smpte2084/HLG).
-        const dvNoBaseLayer = dvSignal && !HDR_TRANSFERS.includes(srcXfer);
-        // The HDR curve hdrFmt implies, for the three sites that stamp one when the stream's resolved transfer is not a known HDR curve: the tonemap island's
-        // setparams (the gate below explains why) and the two predicted output streams, lossless strip and transcode. At most one of the three runs per file,
-        // so holding the HLG spellings here is what makes an added spelling reach all three instead of only one.
+        // A single-layer DV with no HDR10 or HLG base to fall back to, so neither a lossless strip nor a normal re-encode keeps a valid picture: a base with no
+        // standard HDR transfer (profile 5's IPT-PQ base with its colour unlabelled), or one on DV's own IPT-C2 matrix whatever its transfer says (a profile
+        // 20 reads PQ under ipt-c2: libx265 refuses that matrix, and the strip writes the IPT picture without the RPU that decodes it). The colour, not the
+        // DOVI compat id, is the signal: a compat-0 stream under a PQ transfer and a bt2020 matrix re-encodes fine; profile 7/8/10 carry smpte2084/HLG.
+        const dvNoBaseLayer = dvSignal && (!HDR_TRANSFERS.includes(srcXfer) || srcIsIptC2);
+        // The HDR curve hdrFmt implies, for the three sites that stamp one when the stream's resolved transfer is not a known HDR curve: the colour stamp under
+        // a tonemap (colourStamp explains why) and the two predicted output streams, lossless strip and transcode. At most one of the three runs per file, so
+        // holding the HLG spellings here is what makes an added spelling reach all three instead of only one.
         const inferredHdrCurve = /hlg|log-gamma|b67/.test(hdrFmt) ? 'arib-std-b67' : 'smpte2084';   // PQ unless hdrFmt names an HLG spelling
         // ====== END SOURCE CLASSIFICATION ======
 
@@ -4389,6 +4422,12 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         // partial strip ran.
         const vividAlsoNames = [dvSignal ? dvLabel : '', isHdr10Plus ? 'HDR10+ layer' : ''].filter(Boolean).join(' and the ');
         const vividAlso = vividAlsoNames ? `, so the ${vividAlsoNames} alongside it stays too` : '';
+        // A skip line's route to a re-encode that removes the dynamic layer. guard_dv keeps an HEVC Dolby Vision's RPU through any re-encode, so the advice
+        // turns it off where it is on; and shrink, not normalize, is the action named, since normalize with no codec or downscale change lands on the same
+        // skip. Measured on an in-band Profile 8.1 Matroska (jellyfin-ffmpeg 8.1.2, 2026-11-20): action=shrink with guard_dv=disabled wrote HDR10 with no RPU
+        // and the MDCV and CLL kept, at the default guard_dv it kept the Dolby Vision, and an in-band HDR10+ one lost its 2094-40 under action=shrink alone.
+        const dvGuardBlocks = dvSignal && srcCodecName === 'hevc' && guardDvOn;
+        const reencodeAwayAdvice = `; to re-encode it away instead, use action=shrink${dvGuardBlocks ? ' with guard_dv=disabled' : ''}`;
 
         // Lossless dynamic-HDR strip eligibility, shared by hdr_cleanup_only and the no-real-transcode strip path: a no-base DV, any HDR Vivid, a DV signal
         // on a codec dovi_rpu refuses, an HDR10+ layer with nothing else strippable, a container whose muxer refuses the codec even on a copy, and an in-band
@@ -4439,7 +4478,8 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
             if (isMatroskaFamily(dstContainer) && srcCodecName === 'hevc' && hvccBytes > 0 && !(hvccBytes > HVCC_HEADER_BYTES)) {
                 return skip(`${head}${dynLabel} has no lossless strip path in Matroska here: this HEVC stream carries its parameter sets in-band, and ffmpeg`
                     + ` writes no bitstream-filtered copy of it into Matroska - left untouched; remux it to mp4 first (clean_and_remux container=mp4),`
-                    + ` where the strip runs${reencodeAdvice}\n`);
+                    + ` where the strip runs, though every stream mp4 cannot hold (such as PGS and DVB subtitles, ASS and its fonts) leaves the file`
+                    + `${reencodeAdvice}\n`);
             }
             return emitLosslessStrip();
         };
@@ -4456,8 +4496,8 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
                 return skip(`☑${pTag}[hdr_mode=strip_dynamic] No dynamic HDR (Dolby Vision / HDR10+ / HDR Vivid) to strip`
                     + ` - left untouched\n`);
             }
-            return tryLosslessStrip('switch to action=normalize or shrink with hdr_mode=tonemap_sdr to flatten it to SDR',
-                '; use action=normalize/shrink to re-encode it away');
+            return tryLosslessStrip(`switch to action=normalize or shrink with hdr_mode=tonemap_sdr${dvGuardBlocks ? ' and guard_dv=disabled' : ''} to flatten`
+                + ' it to SDR', reencodeAwayAdvice);
         }
 
         // The global tag a finished real transcode is fenced with - the setting it ran at (see videoSig) - so the next pass at the same setting
@@ -4624,19 +4664,44 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         const qualityInput = { sd: 'quality_sd', p720: 'quality_720p', p1080: 'quality_1080p', p4k: 'quality_4k' }[heightTier(outHeight)];   // qNorm's input
 
         // tonemap_sdr flattens ALL HDR -> SDR (a real re-encode). effHdrMode is never tonemap_sdr for a guard-protected DV file. The tonemap_* filters
-        // self-tag bt709 (verified), so no explicit colour flags; where it runs: see resolveTonemapBackend.
+        // self-tag bt709 (verified), so the output needs no colour flags; where it runs: see resolveTonemapBackend.
         const tonemap = effHdrMode === 'tonemap_sdr' && isHdr;
-        // A tonemap_* filter REJECTS a frame whose decoded transfer isn't a known HDR curve, and the island carries no explicit tags. When HDR
-        // is known (mediaInfo / dynamic metadata) but the stream's own transfer is NOT a recognised HDR curve - absent (a stripped VUI) OR
-        // present-but-non-HDR (a mislabelled bt2020-10) - stamp the inferred HDR curve onto the island so the filter has a valid HDR input.
-        const tonemapSetparams = (tonemap && !HDR_TRANSFERS.includes(srcXfer))
-            ? `setparams=color_trc=${inferredHdrCurve}:color_primaries=bt2020:colorspace=bt2020nc,`
-            : '';
+        // Every HDR re-encode - preserve, strip_dynamic and tonemap alike, on every encoder family - stamps the source's colour onto the decoded frames at the
+        // front of its filter chain, because the encoder takes its colour tags from the frames and a decoder can leave unspecified what the container holds.
+        // Measured on jellyfin-ffmpeg 8.1.2 (2026-11-19): an ffmpeg-written ProRes (header 2/2/6) under a bt2020/PQ/bt2020nc Matroska Colour decodes
+        // unknown/unknown/smpte170m, so a preserve output carried no primaries or transfer (a PQ picture shown as SDR, while the MDCV and the 'hdr' summary
+        // survive) and tonemap_videotoolbox and tonemap_opencl refused it (exit 178, 'unsupported transfer function characteristic: unknown'). An HEVC with no
+        // VUI colour under a PQ Colour element is written untagged and refused by those tonemaps the same way, and a DNxHR decodes a bt709 matrix. The -color_*
+        // output flags cannot do it: 8.1.2 ignores -color_primaries and -color_trc. The matrix goes in too: with primaries and transfer alone the ProRes output
+        // kept smpte170m (BT.601) and tonemap_videotoolbox aborted (exit 134). Each field is the both-probe read, stamped by a preserve only when it is a known
+        // HDR value (STAMP_PRIMARIES and its two siblings), so on a source whose frames already carry it the stamp changes nothing - a real HDR10 encode keeps
+        // its picture, tags, MDCV and CLL.
+        const colourRead = (table, value) => tableGet(table, String(value || '').toLowerCase().trim(), '');
+        const primariesRead = primary.color_primaries || mi?.colour_primaries;
+        const matrixRead = primary.color_space || mi?.matrix_coefficients;
+        // A tonemap needs a complete HDR input. A transfer the read cannot give takes the curve hdrFmt implies: the tonemap_* filters refuse a frame whose
+        // transfer is not an HDR curve, whether absent (a stripped VUI) or present but not HDR (a mislabelled bt2020-10). Primaries and matrix keep a bt709
+        // read (TONEMAP_KEEPS) and take bt2020 / bt2020nc for anything else - absent, unknown, or a value the GPU islands refuse (a smpte170m matrix aborts
+        // tonemap_videotoolbox; ipt-c2 fails both islands' format negotiation).
+        const tonemapFill = (value, fill) => (tonemap ? colourRead(TONEMAP_KEEPS, value) || fill : '');
+        const stampFields = [
+            ['color_trc', colourRead(STAMP_TRANSFERS, srcXfer) || (tonemap ? inferredHdrCurve : '')],
+            ['color_primaries', colourRead(STAMP_PRIMARIES, primariesRead) || tonemapFill(primariesRead, 'bt2020')],
+            ['colorspace', colourRead(STAMP_MATRICES, matrixRead) || tonemapFill(matrixRead, 'bt2020nc')],
+        ].filter(([, value]) => value);
+        const colourStamp = isHdr && stampFields.length ? `setparams=${stampFields.map(([name, value]) => `${name}=${value}`).join(':')}` : '';
+        // The source's declared chroma siting, which a re-encode names on its output (see buildVideoArgs) - only from a 4:2:0 source, by ffprobe's pix_fmt or,
+        // where ffprobe names none, MediaInfo's ChromaSubsampling. Converting 4:2:2 or 4:1:1 to 4:2:0 re-sites the chroma, so that tag would no longer describe
+        // the output (an NTSC DV or a 4:2:2 MPEG-2 would read topleft over vertically centred chroma); such a re-encode names none and the encoder writes its
+        // default, as does a source that declares none. nv[12][12] is not used: it would match nv11, which is 4:1:1.
+        const src420 = primary.pix_fmt ? /420|^nv(12|21)$|^p01[026]/.test(primary.pix_fmt) : String(mi?.ChromaSubsampling || '').startsWith('4:2:0');
+        const chromaSiting = CHROMA_SITINGS.includes(primary.chroma_location) && src420 ? primary.chroma_location : '';
         // A Dolby Vision stream over an HLG base (DOVI compat id 4: an iPhone Profile 8.4, or an AV1 10.4) tonemaps from that base alone, so every node
         // renders it alike: the GPU tonemap_* filters apply the RPU by default, while tonemapx renders a Profile 8.4 stream the same with and without it, and
         // on a real iPhone 8.4 clip a CPU node came out about 23% darker in mean luma than a GPU node (SSIM 0.956), against SSIM 0.998 with apply_dovi=0 on
         // the GPU filter (jellyfin-ffmpeg 8.1.2, 2026-11-19). Profile 5 and every PQ-base DV keep the RPU: Profile 5 has no other picture to tonemap.
-        // Reachable only with hdr_mode=tonemap_sdr and guard_dv=disabled, since guard_dv keeps a DV file's RPU through a libx265 re-encode instead.
+        // Reachable only with hdr_mode=tonemap_sdr; an HEVC one also needs guard_dv=disabled, since guard_dv keeps its RPU through a libx265 re-encode
+        // instead, while an AV1 one tonemaps under either (guard_dv protects HEVC only).
         const tonemapNoRpu = tonemap && !!dovi && dovi.compatId === 4;
 
         // Resolve the codec trigger + final target codec. depth is a PARAMETER (never a trigger); downscale, tonemap and interlace repair are triggers in
@@ -5047,8 +5112,8 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
             if (tonemap) { outStream.color_transfer = 'bt709'; outStream.index = -1; }
             // Unless guard_dv carried it, the re-encode DISCARDS the dynamic HDR layer (DV RPU and HDR10+ SEI alike - no encoder this plugin drives
             // carries either), so the prediction clears its carriers (see clearDynamicHdrCarriers). The surviving HDR10/HLG base still shows 'hdr' from the
-            // stream's own transfer - or, when neither probe reported one, from the curve inferred off HDR_Format and stamped here (same reason
-            // tonemapSetparams stamps the island). A tonemap already landed bt709 above and must keep it, so the stamp skips that case. A guard_dv encode into
+            // stream's own transfer - or, when neither probe reported one, from the curve inferred off HDR_Format and stamped here (the inference the colour
+            // stamp makes under a tonemap). A tonemap already landed bt709 above and must keep it, so the stamp skips that case. A guard_dv encode into
             // .mov carries the RPU but no box (movLosesDvBox), so the next pass reads it like a discarded layer.
             if (isDynamicHdr && (!preserveDv || dstContainer === 'mov')) {
                 clearDynamicHdrCarriers(outStream);
@@ -5228,8 +5293,8 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
                 if (!logOnly && captionGate === 'open' && dropsCaptions(c) && settleCaptions(c)) return { drop: 'captions' };
                 const tm0 = tonemap ? tonemapBackendFor(c.family) : null;
                 const build = (tonemapBackend) => buildVideoArgs({ family: c.family, encoderName: c.encoderName, device: c.device, targetCodec: targetCodecName,
-                    qNorm, speed, want10Bit, willDownscale, outHeight, dstContainer, file, srcCodec: srcCodecName, tonemap, tonemapBackend, tonemapSetparams,
-                    tonemapNoRpu, preserveDv, preserveDvNoBase, deintFilter: resolveDeintFilter(), dropCaptions: ccExported, sliceDecode,
+                    qNorm, speed, want10Bit, willDownscale, outHeight, dstContainer, file, srcCodec: srcCodecName, tonemap, tonemapBackend, colourStamp,
+                    chromaSiting, tonemapNoRpu, preserveDv, preserveDvNoBase, deintFilter: resolveDeintFilter(), dropCaptions: ccExported, sliceDecode,
                     oddSize: srcWidth % 2 === 1 || srcHeight % 2 === 1 });
                 let enc = build(tm0);
                 if (!canTest) return { ok: true, enc, tm: tm0, tmWhy: '', mem };
@@ -5853,8 +5918,10 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         const noTranscode = () => {
             response.infoLog += deintVerdictLine();
             if (effHdrMode === 'strip_dynamic' && isDynamicHdr) {   // strip_dynamic is the sole reason - do it losslessly (or skip when it can't be lossless)
+                // The tonemap advice names no guard_dv: an HEVC Dolby Vision reaches this strip only with guard_dv off (dvOverridesHdr).
                 return tryLosslessStrip('set hdr_mode=tonemap_sdr to flatten it to SDR', belowFloorLine
-                    ? `; guard_shrink_bitrate=${guardShrinkKbps} declined the re-encode that would remove it - lower it to re-encode` : '');
+                    ? `; guard_shrink_bitrate=${guardShrinkKbps} declined the re-encode that would remove it - lower it to re-encode`
+                    : action === 'shrink' ? '' : reencodeAwayAdvice);
             }
             // The declined size pass already logged WHY above; say only that nothing else was left, rather than falling to the shrink line below, which speaks
             // for a target with no encoder.
