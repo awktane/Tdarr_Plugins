@@ -45,7 +45,7 @@ const details = () => ({
                 Embedded closed captions are why this plugin goes before video_clean: re-encoding the video is the one thing that can destroy them. Extract
                 with remove_source stops the file in a library that writes its output to another folder (folder-to-folder), since the sidecars would land
                 beside the source, where the output never sees them.`,
-    Version: '3.999.130',
+    Version: '3.999.131',
     Tags: 'pre-processing,post-processing,ffmpeg,subtitle only,configurable',
     Inputs: [
         {
@@ -72,7 +72,9 @@ const details = () => ({
                 Matching only_languages to language_sub skips that one wasted import. While deduplicate compares text, a sidecar whose cues are an embedded
                 track's, every one moved by the same amount of at most 0.1 s - what converting an mp4 to mkv does to a sidecar extracted with
                 remove_source=false - counts as that track: it is not imported and stays on disk, so a sidecar you re-timed by less than 0.1 s is not
-                imported either.`,
+                imported either. The one exception is a sidecar this plugin imported and nothing changed since, whose cues all sit exactly the delay the
+                file's audio starts with from the track's - the 5 to 21 ms ffmpeg 8 reads in a Matroska file whose audio an older ffmpeg encoded: that is the
+                track's own text, and remove_source deletes it.`,
         },
         {
             name: 'only_languages',
@@ -1966,13 +1968,18 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         return { cues, end };
     };
     // -=-=-= readBundleSubtitle  [clean_and_remux, sub_worker] =-=-=-
-    // The subtitle inside a styled .mks bundle, decoded to ASS by ffmpeg into a private temp dir, and the codec of each font attachment
-    // ffmpeg's input listing names ("Stream #0:1: Attachment: ttf", measured on 7.1.4). { state: 'ok', buf, fonts }, or { state: 'unreadable',
-    // opened } when ffmpeg RAN and could not decode it - opened when it got as far as listing the input ("Input #0"), as a bundle does whose
-    // subtitle is not UTF-8 (decode exit 69), and not for what an interrupted export leaves: killed mid-write it ends "File ended prematurely",
+    // The subtitle inside a styled .mks bundle, decoded to ASS by ffmpeg into a private temp dir at the times the bundle stores (-copyts: ffmpeg otherwise
+    // moves an input back by the start it reads, a bundle's first cue's time wherever it reads one - read so, a complete bundle whose first cue is past
+    // CUE_SPAN_SLACK_S ended that much short of its stream), and the codec of each font attachment ffmpeg's input listing names ("Stream #0:1:
+    // Attachment: ttf", measured on 7.1.4; 8.x appends ", start S" on a stream that starts after 0). { state: 'ok', buf, fonts }, or { state:
+    // 'unreadable', opened } when ffmpeg RAN and could not decode it - opened when it got as far as listing the input ("Input #0"), as a bundle does
+    // whose subtitle is not UTF-8 (decode exit 69), and not for what an interrupted export leaves: killed mid-write it ends "File ended prematurely",
     // and a run whose OTHER output failed at write_header leaves a header with no cluster ("End of file"), both measured on 7.1.4 - or { state:
-    // 'unknown' } when it could not be judged (gone, or not a regular file - ffmpeg blocks on a FIFO's -i until the timeout -, no temp dir, a
-    // spawn error or timeout, a read-out over the cap), where every caller keeps the answer it had before it could look.
+    // 'unknown' } when it could not be judged (gone, or not a regular file - ffmpeg blocks on a FIFO's -i until the timeout -, no temp dir, a spawn
+    // error or timeout, a read-out over the cap), where every caller keeps the answer it had before it could look. Whenever ffmpeg ran, each also
+    // carries `start`: the start in seconds ffmpeg read off the bundle, from the input's own "  Duration: ..., start: S" line, which an import adds
+    // back (-itsoffset). ffmpeg reads one only where it reads packets to name a stream - a font under a mimetype it cannot name (font/ttf); under one
+    // it names (ttf) it prints none and moves nothing, read as 0 (both measured on 8.1.2).
     const readBundleSubtitle = (p) => {
         let dir = '';
         try { dir = fs.mkdtempSync(path.join(require('os').tmpdir(), 'awk_subbundle_')); } catch (e) { return { state: 'unknown' }; }
@@ -1980,14 +1987,18 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         let res = { state: 'unknown' };
         try {
             const { spawnSync } = require('child_process');
-            const r = fs.statSync(p).isFile() ? spawnSync(ffmpegPathOf(otherArguments), ['-hide_banner', '-y', '-loglevel', 'info', '-i', p, '-map', '0:s:0',
-                '-c:s', 'ass', '-fs', String(SIDECAR_HASH_MAX + 1), out],
+            const r = fs.statSync(p).isFile() ? spawnSync(ffmpegPathOf(otherArguments), ['-hide_banner', '-y', '-loglevel', 'info', '-copyts', '-i', p,
+                '-map', '0:s:0', '-c:s', 'ass', '-fs', String(SIDECAR_HASH_MAX + 1), out],
             { encoding: 'utf8', timeout: SIDECAR_SPAWN_TIMEOUT_MS, maxBuffer: SIDECAR_SPAWN_MAX_OUTPUT_BYTES, killSignal: 'SIGKILL' }) : null;
-            if (r && !r.error && r.status !== 0) res = { state: 'unreadable', opened: /^Input #0/m.test(String(r.stderr || '')) };
-            else if (r && !r.error && fs.statSync(out).size <= SIDECAR_HASH_MAX) {
-                res = { state: 'ok', buf: fs.readFileSync(out), fonts: String(r.stderr || '').split('\n')
-                    .filter((l) => l.trimStart().startsWith('Stream #') && l.includes(': Attachment:'))
-                    .map((l) => l.split(': Attachment:')[1].trim().split(/\s/)[0]) };
+            const listing = r && !r.error ? String(r.stderr || '').split('\n') : null;
+            // The input's own line, at its two-space indent: a metadata line, at four or more, can hold any text.
+            const duration = (listing || []).find((l) => l.startsWith('  Duration: ')) || '';
+            const start = listing ? Number((/^ {2}Duration: [^,]*, start: (-?\d+(?:\.\d+)?)/.exec(duration) || [])[1] || 0) : undefined;
+            const fonts = (listing || []).filter((l) => l.trimStart().startsWith('Stream #') && l.includes(': Attachment:'))
+                .map((l) => l.split(': Attachment:')[1].trim().split(/[\s,]/)[0]);
+            if (listing && r.status !== 0) res = { state: 'unreadable', opened: /^Input #0/m.test(String(r.stderr || '')), start };
+            else if (listing) {
+                res = fs.statSync(out).size <= SIDECAR_HASH_MAX ? { state: 'ok', buf: fs.readFileSync(out), fonts, start } : { state: 'unknown', start };
             }
         } catch (e) { /* not judged - the caller keeps its old answer */ }
         try { fs.rmSync(dir, { recursive: true, force: true }); } catch (e) { /* best effort - a temp dir left behind is harmless */ }
@@ -2934,7 +2945,8 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         text:     { ext: 'srt', enc: 'srt' },
         ass:      { ext: 'ass', enc: 'ass' },
         ssa:      { ext: 'ass', enc: 'ass' },
-        // Copied, not re-encoded: ffmpeg's decode writes &nbsp; back as a literal \h and drops cue ids, settings and tags (measured on 7.1.4).
+        // Copied, not re-encoded: ffmpeg's decode writes &nbsp; back as a literal \h and drops cue ids, settings and every tag but <b>/<i>/<u> (measured on
+        // 7.1.4; 8.1.2 keeps one of those carrying a class as plain styling, where 7.1.4 dropped it).
         webvtt:   { ext: 'vtt', enc: 'copy' },
         // The decodable-to-text formats a sidecar is the only way out for (the shared decodable text subtitle vocabulary). eia_608 alone takes its own
         // encoder; the legacy family carries no overrides, so it takes srt like the canonical rows above. Listed AFTER them so EXT_TO_CODEC still resolves
@@ -3013,7 +3025,6 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         const [p, sha] = x.split(':');
         return { rel: pctDecode(p), sha: MARKER_SHA_RE.test(sha || '') ? sha : null };
     });
-    const decodeMarkerList = (v) => decodeMarkerEntries(v).map((e) => e.rel);
     // The global tag that lists the sidecars an import muxed in - named once, because a read and a write that drift apart fail silently: the import never
     // recognises its own work again and re-muxes every sidecar on every pass.
     const SUB_MARKER_TAG = 'awk_sub_worker';
@@ -3609,8 +3620,8 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     // ====== END UNMAPPED-NODE LIBRARY ACCESS ======
 
     // ====== SIDECAR SCAN / HASH / DEDUP (both node types) ======
-    // The spawn ceiling for the subtitle reads below - the text hash, the round trip, cueLoss's cue count
-    // and avGap's packet counts: it scales with the container, and is a ceiling on a hang, not a target.
+    // The spawn ceiling for the subtitle reads below - the text hash, the round trip and cueLoss's cue count: it scales with the container, and is a ceiling
+    // on a hang, not a target.
     const SUB_EXTRACT_TIMEOUT_MS = 600000;
     // Where a sidecar can legitimately live. Plex is the only one of the three servers that reads a SUBFOLDER: it accepts `subs` or `subtitles` beside the
     // video (the season directory for a show), with the files inside named exactly as they would be beside the video. Jellyfin reads only the video's own
@@ -3657,7 +3668,8 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     // The text every content hash (subTextHash) is taken of, so a sidecar's own text, its round trip and an embedded extraction compare like for like;
     // cueTextKey, which leaves timing out, is the other key. It undoes ffmpeg's cheap-to-undo rewrites, measured on 7.1.4: CRLF folds to LF, a UTF-8 BOM is
     // dropped, a missing final blank line is added, and cue numbers are RENUMBERED from 1 (same byte COUNT, different bytes - a size check cannot even hint at
-    // it). So an ordinary CRLF, gap-numbered .srt matches on its OWN text, the match that proves an import lost nothing; everything else ffmpeg rewrites is
+    // it). The srt encoder writes LF alone (8.1.2; 7.1.4 wrote CRLF inside a multi-line cue), so the fold is for a CRLF sidecar a user or an older build
+    // wrote. So an ordinary CRLF, gap-numbered .srt matches on its OWN text, the match that proves an import lost nothing; everything else ffmpeg rewrites is
     // left to sidecarRoundTripHash. Two traps, both deliberate: (1) only a numeric line IMMEDIATELY PRECEDING a "-->" line is dropped, because that is
     // structurally the cue number - dropping every standalone numeric line would delete a cue whose text is literally "7" and make two different subtitles
     // collide; (2) ass is normalised only for its BOM, line endings and trailing whitespace, never reduced to its Dialogue: lines, which would hash two
@@ -3677,20 +3689,23 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     const CUE_TIMING = /^([ \t]*)((?:\d+:)?\d{1,2}:\d{1,2}[.,]\d{1,3})([ \t]*-->[ \t]*)((?:\d+:)?\d{1,2}:\d{1,2}[.,]\d{1,3})([\s\S]*)/;
     // The cue TEXTS of decoded subtitle text, in order - each cue's lines trimmed, its number, timing and settings left out. srt/vtt cues are the lines
     // after a '-->' line up to a blank one; ass/ssa cues the text after a Dialogue line's ninth comma. One pass over the lines, each tested with an anchored
-    // pattern, since the text is untrusted and up to SIDECAR_HASH_MAX. `lasting` leaves out a cue whose stamps both read and end no later than it starts.
+    // pattern, since the text is untrusted and up to SIDECAR_HASH_MAX. `lasting` leaves out a cue whose stamps both read and end no later than it starts -
+    // each format's own two stamps: an ass Dialogue's Start and End are its own pattern's groups 1 and 2, CUE_TIMING's groups 2 and 4.
     const cueTexts = (text, ext, lasting = false) => {
         const ass = ext === 'ass' || ext === 'ssa';
-        const lasts = (m) => !lasting || !m || !(hmsSeconds(m[4]) <= hmsSeconds(m[2]));
+        const lasts = (start, end) => !lasting || start === undefined || !(hmsSeconds(end) <= hmsSeconds(start));
         const cues = []; let cur = null; let keep = true;
         for (const line of String(text).split(/\r\n|\r|\n/)) {
             if (ass) {
                 if (!/^\s*Dialogue\s*:/i.test(line)) continue;
                 let at = -1;
                 for (let k = 0; k < 9; k += 1) { at = line.indexOf(',', at + 1); if (at < 0) break; }
-                if (at >= 0 && lasts(/^\s*Dialogue\s*:[^,]*,([^,]*),([^,]*),/i.exec(line))) cues.push(line.slice(at + 1).trim());
+                const m = /^\s*Dialogue\s*:[^,]*,([^,]*),([^,]*),/i.exec(line);
+                if (at >= 0 && lasts(m?.[1], m?.[2])) cues.push(line.slice(at + 1).trim());
             } else if (line.includes('-->')) {
                 if (cur && keep) cues.push(cur.join('\n'));
-                cur = []; keep = lasts(CUE_TIMING.exec(line));
+                const m = CUE_TIMING.exec(line);
+                cur = []; keep = lasts(m?.[2], m?.[4]);
             } else if (!line.trim()) {
                 if (cur && keep) cues.push(cur.join('\n'));
                 cur = null;
@@ -3718,13 +3733,18 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         });
         return { key: crypto.createHash('sha1').update(rest.join('\n')).digest('hex'), times };
     };
-    // How many cues show a viewer any text - the count a sidecar and what ffmpeg kept of it are compared on (deletionLoss). Tags (<i>, <font>) and {\...}
-    // overrides are taken out first, and a cue left with nothing is not counted on either side: ffmpeg drops an empty srt cue on the way in, mov_text also
-    // one holding only tags, it keeps an empty ass Dialogue (measured on 7.1.4), and the import leaves an empty WebVTT cue out of Matroska
+    // A cue's text without its tags (<i>, <font>) and {\...} overrides. Each pattern stops at the next bracket of its own kind, so the scan stays linear on
+    // untrusted text.
+    const untagged = (t) => t.replace(/<[^<>]*>|\{[^{}]*\}/g, '');
+    // How many cues show a viewer any text - the count a sidecar and what ffmpeg kept of it are compared on (deletionLoss). Tags and overrides are taken
+    // out first (untagged), and a cue left with nothing is not counted on either side: ffmpeg drops an empty srt cue on the way in, mov_text also one
+    // holding only tags, it keeps an empty ass Dialogue (measured on 7.1.4), and the import leaves an empty WebVTT cue out of Matroska
     // (VTT_EMPTY_CUE_DROP) - none of which shows anything on screen. Nor is a cue that ends no later than it starts: mov_text drops one, Matroska keeps it
-    // (measured on 7.1.4 in srt, vtt and ass: cc_dec writes one last in every caption sidecar). Each pattern stops at the next bracket of its own kind, so
-    // the scan stays linear on untrusted text.
-    const textCueCount = (text, ext) => cueTexts(text, ext, true).filter((t) => t.replace(/<[^<>]*>|\{[^{}]*\}/g, '').trim()).length;
+    // (measured on 7.1.4 in srt, vtt and ass: cc_dec writes one last in every caption sidecar).
+    const textCueCount = (text, ext) => cueTexts(text, ext, true).filter((t) => untagged(t).trim()).length;
+    // The cue texts with their tags taken out (untagged), as one sha1: what is left the same when two ffmpeg builds read a tag differently - 8.1.2 keeps
+    // the <i> of a WebVTT <i.loud> in mov_text, where 7.1.4 dropped it (goneSinceImport).
+    const untaggedCueKey = (text, ext) => crypto.createHash('sha1').update(cueTexts(text, ext).map((t) => untagged(t).trim()).join('\n\n')).digest('hex');
     // How many cues of WebVTT text ffmpeg's reader turns into a zero-byte packet, the ones VTT_EMPTY_CUE_DROP leaves out: a timing line with no text line
     // after it - the next line empty or the end of the file, a line ending at CR, LF or CRLF. Measured on 7.1.4 with LF and CRLF, with and without a cue
     // id or settings; a cue of spaces or &nbsp; is text to it and stays. On text whose lines end at CR alone that reader ends no cue at a blank line, so it
@@ -3810,7 +3830,8 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     // tag case and Comment placement are re-serialised, nothing visible changes - and a WebVTT loses only its STYLE and REGION blocks, which ffmpeg's WebVTT
     // reader drops on the way in: the Matroska block keeps each cue's id, its settings (align/position/line) and every tag, and the copy extract gives
     // them back (TEXT_SUB). Into mp4's mov_text an ass/ssa loses all its styling, a vtt its cue settings and every tag except <b>/<i>/<u> - voice, class,
-    // lang, ruby (flattened into the text) and karaoke timestamps - and an srt or vtt its <font> tags and {\...} overrides ({\an8} positioning).
+    // lang, ruby (flattened into the text) and karaoke timestamps - and an srt or vtt its <font> tags and {\...} overrides ({\an8} positioning). A <b>, <i>
+    // or <u> carrying a class keeps its style on 8.1.2 and loses the class, and with it any colour a WebVTT default class (.yellow) gives, so it is flagged.
     // Over-reporting only keeps a sidecar that could have gone, so the scan is coarse - and linear, never a backtracking pattern, since a sidecar is
     // untrusted text up to SIDECAR_HASH_MAX. Returns the first loss for each target family, '' for none.
     const importLosses = (text, ext) => {
@@ -3919,6 +3940,23 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     // reports every ext it admits as one of TEXT_EXTS (see IMPORT_ONLY_EXTS), so the webvtt fallback only guards a future caller that reads a sidecar
     // without going through it.
     const sidecarCodec = (f) => EXT_TO_CODEC[sidecarContent(f)?.kind || f.ext] || 'webvtt';
+    // Whether a sidecar's text still hashes to `was`, the hash a marker entry recorded for it at its import (an entry with none answers false).
+    const sameAsRecorded = (f, was) => {
+        const now = sidecarContent(f)?.sha1;
+        return !!was && !!now && now.startsWith(was);
+    };
+
+    // Every loose text sidecar goes into Matroska through this filter, which drops zero-byte packets - the empty WebVTT cues, which show nothing - and
+    // leaves every other byte alone: cue ids, settings and voice tags included. ffmpeg's Matroska muxer stores an empty cue as a block with nothing after
+    // its id and settings lines (two bytes, 0a0a, when it has neither), and a reader older than FFmpeg 8.0 (commit a79720e1) - a player's or a media
+    // server's - refuses that block and then skips the REST OF ITS CLUSTER on every stream read with it, the video and audio included. Measured on 7.1.4:
+    // a 6 s file read whole gave 62 of 150 video and 110 of 260 audio packets, and the next -map 0 remux kept only those. 8.1.2 still writes the block
+    // and reads it back whole, as a zero-byte packet, while 7.1.4 read 8.1.2's unfiltered import at 63 of 150. A cue of spaces or &nbsp; is not empty and
+    // reads back fine. It goes on every text sidecar, not only a .vtt, because ffmpeg reads a file as WebVTT by its content (sidecarContent), whatever
+    // it is called; the srt and ass readers make no zero-byte packet, so on them it changes nothing (byte-identical tracks, measured). Every Matroska
+    // write also copies each webvtt track already in the file through it (commitPreset), which takes out a block an earlier import left - losslessly,
+    // measured on 8.1.2 - and so keeps a track imported beside it readable to those readers. mp4 converts to mov_text and needs nothing.
+    const VTT_EMPTY_CUE_DROP = 'noise=drop=not(size)';
 
     // Source indices whose text decoded to no cues at all, filled in by embeddedTextHashes on the one pass it already makes. Only meaningful
     // once that call has returned, and every reader calls it first, so an unrun probe can never be mistaken for "no empty tracks".
@@ -3929,6 +3967,8 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     const embeddedCues = new Map();
     // And its text apart from its timing (timingApart): what shiftedTrack holds a sidecar to.
     const embeddedTiming = new Map();
+    // And its cue texts without their tags (untaggedCueKey): what goneSinceImport holds an unchanged sidecar to.
+    const embeddedUntagged = new Map();
 
     // The CONTENT of every embedded text subtitle, as a sha1 keyed by source stream index - the only sound answer to "is this sidecar already in the file":
     // metadata cannot answer it in either direction (retitling changes every visible field while the text stays identical; two tracks can share language+title
@@ -3961,7 +4001,10 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
             const out = path.join(dir, `s${s.index}.${enc.ext}`);
             // -fs is a per-OUTPUT byte cap, so it bounds this staging directory at write time rather than after the fact - see the SIDECAR_HASH_MAX
             // comment below for what it buys and why the ceiling sits one byte above the cap.
-            args.push('-map', `0:${s.index}`, '-c:s', enc.enc, '-fs', String(SIDECAR_HASH_MAX + 1), out);
+            // A webvtt track is read through VTT_EMPTY_CUE_DROP, as every copy this plugin writes of one is: an empty-cue block an earlier import left reads
+            // back whole on 8.1.2, as a timing line and blank lines that neither the sidecar's round trip nor any track this plugin writes holds.
+            const drop = codecNameOf(s) === 'webvtt' ? ['-bsf:s:0', VTT_EMPTY_CUE_DROP] : [];
+            args.push('-map', `0:${s.index}`, '-c:s', enc.enc, ...drop, '-fs', String(SIDECAR_HASH_MAX + 1), out);
             outs.set(s.index, out);
         }
         const r = spawnSync(ffmpegPathOf(otherArguments), args,
@@ -3987,6 +4030,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
                     embeddedSpan.set(idx, cueSpan(text, ext));
                     embeddedCues.set(idx, cueTextKey(text, ext));
                     embeddedTiming.set(idx, timingApart(buf, ext));
+                    embeddedUntagged.set(idx, untaggedCueKey(text, ext));
                     // A track that decoded to no cues is EMPTY, not a duplicate. It gets no hash deliberately: every empty track would otherwise hash
                     // alike and be reported as a copy of the others, which describes the wrong problem and leaves one empty track standing.
                     if (hasNoCues(text, ext)) { embeddedEmptyIdx.add(idx); continue; }
@@ -4050,17 +4094,6 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     // beside a Windows-1252 srt, listed with no packet by an ffprobe that exits 0, where the text read of every track exits 69).
     const cueCount = (index) => { cueLoss(index); return cueCounts.has(index) ? cueCounts.get(index) : null; };
 
-    // Every loose text sidecar goes into Matroska through this filter, which drops zero-byte packets - the empty WebVTT cues, which show nothing - and
-    // leaves every other byte alone: cue ids, settings and voice tags included. ffmpeg 7.1's Matroska muxer stores an empty cue as a block with nothing
-    // after its id and settings lines (two bytes, 0a0a, when it has neither), and its demuxer refuses that block and then skips the REST OF ITS CLUSTER on
-    // every stream read with it, the video and audio included (FFmpeg fixed the demuxer in 8.0, commit a79720e1; jellyfin 7.1.4 does not carry it).
-    // Measured on 7.1.4: a 6 s file read whole gave 62 of 150 video and 110 of 260 audio packets, and the next -map 0 remux kept only those; a per-stream
-    // read (-select_streams) still saw them all, so nothing that probes one stream shows it. A cue of spaces or &nbsp; is not empty and reads back fine.
-    // It goes on every text sidecar, not only a .vtt, because ffmpeg reads a file as WebVTT by its content (sidecarContent), whatever it is called; the srt
-    // and ass readers make no zero-byte packet, so on them it changes nothing (byte-identical tracks, measured). The drop option needs FFmpeg 5.0 or later,
-    // and an older ffmpeg fails the import loudly. mp4 converts to mov_text and needs nothing.
-    const VTT_EMPTY_CUE_DROP = 'noise=drop=not(size)';
-
     // A sidecar's identity as the IMPORT will store it: the sidecar alone, muxed into the target's container the way the import mux does it (copied into
     // Matroska, converted to mov_text for mp4) and extracted back through TEXT_SUB like every embedded track. Its own text cannot stand in for that: ffmpeg
     // re-serialises far more than subTextForHash undoes - trimmed spaces, sorted cues, rewritten timestamps, a dropped vtt header, ass Comment lines moved,
@@ -4069,9 +4102,11 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     // on all 34 shapes tried (17 srt/vtt/ass/ssa sidecars x mkv/mp4). The container step is required - decoding and re-encoding with none differed for
     // mov_text on 2 of them. Two short ffmpeg runs, memoised per target; null when either fails, and callers then have the sidecar's own text alone.
     // roundTripCues keeps, per target, how many text-bearing cues came back (textCueCount), for deletionLoss, and roundTripTiming what came back apart from
-    // its timing (timingApart), for shiftedTrack. Into Matroska the sidecar is copied through VTT_EMPTY_CUE_DROP, as the import copies it.
+    // its timing (timingApart), for shiftedTrack, and roundTripUntagged its cue texts without their tags (untaggedCueKey), for goneSinceImport. Into
+    // Matroska the sidecar is copied through VTT_EMPTY_CUE_DROP, as the import copies it.
     // roundTripRefused keeps the targets whose mux ffmpeg ran and refused (sidecarMuxRefused).
-    const roundTripMemo = new Map(); const roundTripCues = new Map(); const roundTripTiming = new Map(); const roundTripRefused = new Set();
+    const roundTripMemo = new Map(); const roundTripCues = new Map(); const roundTripTiming = new Map(); const roundTripUntagged = new Map();
+    const roundTripRefused = new Set();
     const sidecarRoundTripHash = (f, mp4) => {
         const key = `${mp4 ? 'mp4' : 'mkv'}|${f.rel}`;
         if (roundTripMemo.has(key)) return roundTripMemo.get(key);
@@ -4096,6 +4131,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
                 roundTripMemo.set(key, subTextHash(back, path.extname(out)));
                 roundTripCues.set(key, textCueCount(back.toString('utf8'), enc.ext));
                 roundTripTiming.set(key, timingApart(back, enc.ext));
+                roundTripUntagged.set(key, untaggedCueKey(back.toString('utf8'), enc.ext));
             }
         } catch (e) { /* no round-trip identity - callers fall back to the sidecar's own text */ }
         try { fs.rmSync(dir, { recursive: true, force: true }); } catch (e) { /* best effort - a temp dir left behind is harmless */ }
@@ -4109,13 +4145,14 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         sidecarRoundTripHash(f, mp4);
         return roundTripRefused.has(`${mp4 ? 'mp4' : 'mkv'}|${f.rel}`);
     };
-    // A styled bundle's identity: the ASS inside it, read out the way embeddedTextHashes reads every embedded ass track. Import copies those packets in
-    // unchanged (-map k:s:0, -c copy), so the bundle and its imported track hash alike by construction - the content test a bundle never had, which left
-    // its NAME as the only evidence: a bundle whose subtitle carries a title the name does not spell (clean_and_remux's export writes no title token), or
-    // one with no fonts at all, never matched its own imported track and was added again on every pass. The same run lists the bundle's font
-    // attachments by codec from ffmpeg's input listing ("Stream #0:1: Attachment: ttf", measured on 7.1.4), so a deletion knows whether the file must hold
-    // fonts for nothing to be lost and an import's Expected results show the fonts it restores. Memoised per rel with the read-out's state
-    // (readBundleSubtitle); null when the run fails, and callers then fall back to the name (metadataMatchesEmbedded).
+    // A styled bundle's identity: the ASS inside it, read out the way embeddedTextHashes reads every embedded ass track, at the times the bundle stores
+    // (readBundleSubtitle). Import copies those packets in unchanged at those times (-map k:s:0, -c copy, -itsoffset at the start ffmpeg reads), so the
+    // bundle and its imported track hash alike by construction - the content test a bundle never had, which left its NAME as the only evidence: a bundle
+    // whose subtitle carries a title the name does not spell (clean_and_remux's export writes no title token), or one with no fonts at all, never matched
+    // its own imported track and was added again on every pass. The same run lists the bundle's font attachments by codec from ffmpeg's input listing
+    // ("Stream #0:1: Attachment: ttf", measured on 7.1.4), so a deletion knows whether the file must hold fonts for nothing to be lost and an import's
+    // Expected results show the fonts it restores. Memoised per rel with the read-out's state (readBundleSubtitle); null when the run fails, and callers
+    // then fall back to the name (metadataMatchesEmbedded).
     const bundleMemo = new Map();
     const bundleContent = (f) => {
         if (bundleMemo.has(f.rel)) return bundleMemo.get(f.rel).content;
@@ -4123,7 +4160,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         bundleMemo.set(f.rel, memo);
         if (!f.bundle || !sidecarContent(f)) return null;   // gone, or over the cap
         const b = readBundleSubtitle(libPathOf(f.rel));
-        memo.state = b.state; memo.opened = !!b.opened;
+        Object.assign(memo, { read: true, state: b.state, opened: !!b.opened, start: b.start });
         if (b.state !== 'ok') return null;   // no content identity - callers fall back to the name
         const text = b.buf.toString('utf8');
         memo.content = {
@@ -4131,8 +4168,18 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
             sha1: hasNoCues(text, 'ass') ? null : subTextHash(b.buf, '.ass'),
             fonts: b.fonts,
             span: cueSpan(text, 'ass'),
+            // Its subtitle apart from its timing (timingApart): an earlier import's track that holds it at other times (goneSinceImport).
+            timing: timingApart(b.buf, 'ass'),
         };
         return memo.content;
+    };
+    // The start ffmpeg reads off a bundle (readBundleSubtitle's), which its import adds back: from bundleContent's read, or read now for a bundle that one
+    // passes over (over SIDECAR_HASH_MAX with its fonts). undefined when ffmpeg could not be run on it.
+    const bundleStart = (f) => {
+        bundleContent(f);
+        const memo = bundleMemo.get(f.rel);
+        if (!memo.read) Object.assign(memo, { read: true, start: readBundleSubtitle(libPathOf(f.rel)).start });
+        return memo.start;
     };
     // Whether ffmpeg ran on a bundle and could not read it out - what an interrupted export leaves, and what fails an import's whole mux (exit 183 on a
     // 0-byte bundle, 251 on one cut off after its header, measured on 7.1.4). The same read as bundleContent's.
@@ -4152,32 +4199,60 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         return rt && set.has(rt) ? 'roundtrip' : null;
     };
     // A container conversion moves every cue of a subtitle by one constant: the audio's encoder delay an mp4 edit list holds, which Matroska writes into the
-    // timestamps (measured on 7.1.4: 21 ms from an mp4 with 48 kHz aac, 23 ms at 44.1 kHz, 46 ms at 22.05 kHz, 44 ms from a HandBrake mp4). SHIFT_MAX_MS is
-    // the largest shift counted as that rather than as a re-time. SHIFT_ROUNDING_MS is how far one cue's shift may differ from another's: one millisecond,
-    // the unit srt and vtt print a stamp in - the rounding itself measured 0 on every cue of mp4 -> mkv, mkv -> mp4 and mp4 -> mkv -> mp4 conversions, cue
-    // times with sub-millisecond parts and frame-aligned ones included.
+    // timestamps (measured on 7.1.4: 21 ms from an mp4 with 48 kHz aac, 23 ms at 44.1 kHz, 46 ms at 22.05 kHz, 44 ms from a HandBrake mp4). So does a build
+    // change: 8.1.2 reads a Matroska file whose audio ffmpeg encoded (a CodecDelay) at a start that delay later than 7.1.4 did - aac 21 ms, ac3 and eac3 5, mp2
+    // 10, opus 7 - so every sidecar 7.1.4 imported into or extracted from such a file reads that far from its track. A user's re-time of 0.1 s or less reads
+    // exactly the same, so a sidecar is deleted on this match only where the file's own audio delay is the shift and the sidecar is the text this plugin
+    // imported (delayMoved). SHIFT_MAX_MS is the largest shift counted as a move rather than as a re-time. SHIFT_ROUNDING_MS is how far one cue's shift may
+    // differ from another's: one millisecond, the unit srt and vtt print a stamp in - the rounding itself measured 0 on every cue of mp4 -> mkv, mkv -> mp4 and
+    // mp4 -> mkv -> mp4 conversions, cue times with sub-millisecond parts and frame-aligned ones included. ASS prints centiseconds, so there it allows no
+    // spread at all: a CodecDelay moves every cue of a sidecar imported at its own times by one amount (aac's 21 ms reads 20), and a centisecond more on one
+    // Dialogue is a nudge by hand.
     const SHIFT_MAX_MS = 100;
     const SHIFT_ROUNDING_MS = 1;
+    // How a line names a shifted match's shift ('' for none: a stamp spelled another way moves nothing).
+    const shiftWords = (shift) => (shift ? ` with every cue ${Math.abs(shift)} ms ${shift < 0 ? 'earlier' : 'later'}` : '');
     // The track (source index) of `hashes` that holds this sidecar with its timing moved: its text apart from its timing (timingApart) is the track's - its
     // own text's or, on a miss, the round trip's (sidecarMatch) - and every cue's start and end lie within SHIFT_ROUNDING_MS of one shift of at most
-    // SHIFT_MAX_MS. { index, shift } in milliseconds, the track's cue time less the sidecar's; null when no track does. Of two such tracks the one with
-    // the smaller shift is taken (the first on a tie): the nearer is the likelier conversion of the sidecar's own track.
+    // SHIFT_MAX_MS. { index, shift, how } - the shift in milliseconds, the track's cue time less the sidecar's, and the side that matched ('text', its own;
+    // 'roundtrip'), as sidecarMatch names them; null when no track does. Of two such tracks the one with the smaller shift is taken (the first on a tie):
+    // the nearer is the likelier conversion of the sidecar's own track.
     const shiftedTrack = (f, mp4, hashes) => {
         sidecarRoundTripHash(f, mp4);
-        const sides = [sidecarContent(f)?.timing, roundTripTiming.get(`${mp4 ? 'mp4' : 'mkv'}|${f.rel}`)].filter((x) => x && x.times.length);
+        const sides = [[sidecarContent(f)?.timing, 'text'], [roundTripTiming.get(`${mp4 ? 'mp4' : 'mkv'}|${f.rel}`), 'roundtrip']]
+            .filter(([x]) => x && x.times.length);
         let best = null;
         for (const [index] of hashes) {
             const t = embeddedTiming.get(index);
-            for (const s of sides) {
+            for (const [s, how] of sides) {
                 if (!t || t.key !== s.key || t.times.length !== s.times.length) continue;
                 let lo = Infinity; let hi = -Infinity;
                 s.times.forEach(([a, b], i) => { for (const d of [t.times[i][0] - a, t.times[i][1] - b]) { lo = Math.min(lo, d); hi = Math.max(hi, d); } });
                 const shift = t.times[0][0] - s.times[0][0];
                 const fits = hi - lo <= SHIFT_ROUNDING_MS && Math.max(-lo, hi) <= SHIFT_MAX_MS;
-                if (fits && (!best || Math.abs(shift) < Math.abs(best.shift))) best = { index, shift };
+                if (fits && (!best || Math.abs(shift) < Math.abs(best.shift))) best = { index, shift, how };
             }
         }
         return best;
+    };
+    // The delays, in whole milliseconds, an audio stream of the file being judged starts with: its start (ffprobe's start_time, else mediaInfo's Delay, in
+    // seconds) and its encoder's padding (initial_padding samples at sample_rate). The ffmpeg command line takes a file's start off every packet, so on 8.1.2
+    // a 7.1.4-written Matroska file whose audio ffmpeg encoded reads every cue that much early - both probes report aac 0.021, ac3 0.005, opus 0.007, pcm 0.
+    // A write by 8.1.2 bakes that in: the file it writes starts at 0 with every cue stored that much earlier, and only the padding still names the delay
+    // (measured, -c copy: start 0, padding 1024, 256 and 312 at 48 kHz - 21, 5 and 7 ms - and each first cue 21, 5 and 7 ms early).
+    const audioDelaysMs = (streamList) => streamList.filter((s) => codecTypeOf(s) === 'audio').flatMap((s) => {
+        const ff = Number.parseFloat(s.start_time);
+        const start = Number.isFinite(ff) ? ff : Number.parseFloat(mediaInfoFor(s)?.Delay);
+        const padding = Number(s.initial_padding) / Number(s.sample_rate);
+        return [start, padding].filter((sec) => Number.isFinite(sec) && sec > 0).map((sec) => Math.round(sec * 1000));
+    });
+    // Whether sidecar f's `shift` (shiftedTrack's: the track's cue time less the sidecar's) is what one of those delays does to its cues, so that the match
+    // may delete it: every cue the delay earlier, within SHIFT_ROUNDING_MS. An ASS track read out of Matroska prints centiseconds: each cue time less the
+    // delay, rounded half up, so a sidecar at its own centisecond times reads aac's 21 ms as 20, ac3's 5 as 0 and opus's 7 as 10 (all three measured). A
+    // shift of 0 moves nothing. Any other shift - one no audio delay in the file explains - is a re-time, and never deletes.
+    const delayMoved = (f, shift, streamList, mp4) => {
+        const ass = !mp4 && sidecarContent(f)?.kind === 'ass';
+        return shift === 0 || audioDelaysMs(streamList).some((d) => (ass ? shift === Math.floor((5 - d) / 10) * 10 : Math.abs(shift + d) <= SHIFT_ROUNDING_MS));
     };
     // remove_source deletes a sidecar only when nothing is lost by it. A 'text' match proves the file holds the whole subtitle; a 'roundtrip' match only
     // that it holds what the import kept, so a sidecar the import strips stays, and this names what deleting it would cost ('' = safe to delete). The
@@ -4204,57 +4279,8 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     };
     const unstoredText = (tokens) => ({ mov: '.mov stores no role flag', webm: '.webm keeps only forced and one of sdh and descriptive' }[dstContainer]
         || `.${dstContainer} stores no ${tokens.join(' or ')} flag`);
-    // What an earlier sub_worker version's import of a WebVTT with n empty cues did to a Matroska file (VTT_EMPTY_CUE_DROP), and the repair while no remux
-    // has made it permanent - said where the import finds that sidecar (cutByEarlierImport) and where a deletion would take it (deletionLoss).
-    const earlierCutWords = (n) => `by an earlier sub_worker version with ${n} empty WebVTT cue${n === 1 ? '' : 's'}, after each of which ffmpeg 7.1 skips`
-        + ' a few seconds of the video and audio, and any remux makes that permanent';
-    // The repair: beside a gap avGap measured, as a fact; on the import's line, which reads no packets, on the condition that shows the gap, with the way to
-    // end that line for `rel`, the sidecar it names - once a remux has made the cut permanent, nothing repairs it, and the sidecar alone holds the cues the
-    // cut took from the track.
-    const cutRepairWords = (rel) => {
-        const fix = `FFmpeg 8 or later repairs it losslessly: ffmpeg -i FILE -map 0 -c copy -bsf:s 'noise=drop=not(size)' FIXED.${dstContainer}`;
-        return rel === undefined ? `no remux has made it permanent yet, and ${fix}` : "if Tdarr's ffprobe (7.1), with -count_packets, still reads fewer"
-            + ` video packets with every stream than with -select_streams v:0 alone, no remux has made it permanent yet and ${fix}; delete ${logSafe(rel)}`
-            + ' once it is repaired, or delete it to accept the cut, which ends this line and loses the cues the cut took from the track';
-    };
-    // Whether this file still shows that gap: Tdarr's ffprobe (7.1) reads fewer of the video's packets with every stream than with the video alone, which
-    // reads around the refused blocks. { all, alone } when the two differ; null when they agree or the file has no video; { failed: why } when a read
-    // cannot be made (no ffprobe, an error, the timeout) - nothing then shows a gap and the sidecar goes as it would have, said (gapUncheckedLine): the
-    // repair needs the video alone. Two whole-file reads (measured on 7.1.4: about 550 MB/s from local disk and 190 MB/s cold over SMB, the second from the
-    // page cache when the file fits it), made once a pass and only for a WebVTT with empty cues that a Matroska file would otherwise see deleted (gapApplies).
-    const gapApplies = (f, mp4) => !mp4 && isMatroskaFamily(dstContainer) && sidecarContent(f)?.emptyVttCues > 0;
-    let avGapMemo;
-    const avGap = () => {
-        if (avGapMemo !== undefined) return avGapMemo;
-        avGapMemo = null;
-        const probeBin = deriveFfprobePath(ffmpegPathOf(otherArguments));
-        const target = String(file._id || file.file || libFilePath || '');
-        if (!probeBin || !target) { avGapMemo = { failed: 'there was no ffprobe or file path to read' }; return avGapMemo; }
-        const read = (args) => spawnSync(probeBin, ['-v', 'error', ...args, '-count_packets', target],
-            { encoding: 'utf8', timeout: SUB_EXTRACT_TIMEOUT_MS, maxBuffer: SPAWN_MAX_OUTPUT_BYTES, killSignal: 'SIGKILL' });
-        const failure = (r) => (r.error ? (r.error.code === 'ETIMEDOUT' ? `a read ran past ${SUB_EXTRACT_TIMEOUT_MS / 60000} minutes`
-            : `ffprobe could not start (${r.error.code || r.error.message})`) : r.status !== 0 ? `ffprobe ${r.status === null ? `was stopped by ${r.signal}`
-            : `exited ${r.status}`}` : '');
-        const every = read(['-show_entries', 'stream=index,codec_type,nb_read_packets:stream_disposition=attached_pic', '-of', 'json']);
-        let v = null;
-        try { v = !failure(every) && JSON.parse(every.stdout).streams.find((x) => x.codec_type === 'video' && x.disposition?.attached_pic !== 1); }
-        catch (e) { avGapMemo = { failed: "ffprobe's answer could not be read" }; return avGapMemo; }
-        const alone = v && read(['-select_streams', String(v.index), '-show_entries', 'stream=nb_read_packets', '-of', 'csv=p=0']);
-        const failed = failure(every) || (alone && failure(alone));
-        if (failed) { avGapMemo = { failed }; return avGapMemo; }
-        const [all, one] = [Number(v?.nb_read_packets), Number(String(alone ? alone.stdout : '').replace(/[\s,]+$/, ''))];
-        if (Number.isInteger(all) && Number.isInteger(one) && all !== one) avGapMemo = { all, alone: one };
-        return avGapMemo;
-    };
-    // The line a deletion adds for a sidecar whose gap check applied and could not run (avGap's failed); `named`, as deletionLoss's.
-    const gapUncheckedLine = (f, mp4, named = f) => {
-        const failed = gapApplies(f, mp4) && avGap()?.failed;
-        return failed ? `☒[remove_source=true] ${logSafe(named.rel)} went without the check for seconds of video and audio that an earlier sub_worker`
-            + ` version's import of its empty WebVTT cues can cut from this file - ${failed}\n` : '';
-    };
     // `settled`: roles said by a line of their own (keptByEmbeddedLine), left out here; `named`: the sidecar whose own name the roles are read from, one
-    // member of an identical-text group (the cues are the group's). A WebVTT with empty cues is checked last, and only on Matroska, for the gap an earlier
-    // version's import of it left (avGap): its words are the only line that names it, so it stays while the gap does.
+    // member of an identical-text group (the cues are the group's).
     const deletionLoss = (f, how, mp4, holders = [], settled = [], named = f) => {
         const roles = rolesUnshown(named, holders).filter((t) => !settled.includes(t));
         if (roles.length) {
@@ -4269,9 +4295,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
             if (own?.loss?.[mp4 ? 'mp4' : 'any']) return own.loss[mp4 ? 'mp4' : 'any'];
             if (own && kept < own.cues) return `${own.cues - kept} of its ${own.cues} cues`;
         }
-        const gap = gapApplies(f, mp4) ? avGap() : null;
-        return gap && !gap.failed ? `seconds of the video and audio - its text was imported into this file ${earlierCutWords(own.emptyVttCues)} (${gap.all}`
-            + ` video packets read with every stream, ${gap.alone} with the video alone); ${cutRepairWords()}` : '';
+        return '';
     };
     // `imported`: false for a role a sidecar already in the file names, which the track may never have had (a flag cleared after the extract, a
     // sidecar named by hand), so no import lost it.
@@ -4982,8 +5006,10 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     // candidate. A false negative merely keeps the sidecar (a later pass, or the user, removes it) and never loses subtitle content, so this fails safe.
     const deleteImportedSidecars = (streamList, globalTags, mp4Target) => {
         const delReason = 'remove_source=true';   // this pass only runs when removal is on
-        const marked = new Set(decodeMarkerList(getTagCI(globalTags || {}, SUB_MARKER_TAG)));
+        const entries = decodeMarkerEntries(getTagCI(globalTags || {}, SUB_MARKER_TAG));
+        const marked = new Set(entries.map((e) => e.rel));
         if (!marked.size) return { deleted: 0, log: '' };
+        const recorded = new Map(entries.map((e) => [e.rel, e.sha]));
         const scan = scanSidecarDirs();
         if (scan.err) {
             return { deleted: 0, log: `☒[${delReason}] Cannot read the library directory to remove imported sidecars: `
@@ -5004,8 +5030,26 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
             if (!hashes || !hashes.size) return null;
             return sidecarMatch(f, mp4Target, hashes.values());
         };
+        // On a miss, the track holding it with every cue moved by one small shift (shiftedTrack): a sidecar 7.1.4 imported into a file whose audio carries a
+        // CodecDelay reads 21 ms off on 8.1.2. Taken only where that shift is the file's own audio delay (delayMoved) and the sidecar's text is still the
+        // one the marker recorded at its import (sameAsRecorded): one the user re-timed - by 0.1 s or less, which reads exactly the same - is no copy of the
+        // track, and stays, as does one whose entry recorded no hash. A marker an earlier build wrote can hold a re-time's own hash (every write re-hashed
+        // the entries it carried), so the delay is what tells the two apart there. Every other sidecar on disk with its text must pass the same test, as
+        // every member of an import's group must (delayTaken): one the import found at that shift and said stays on disk is not deleted here either.
+        // { index, shift, how }, or null.
+        const onDisk = scan.rels.map(parseSidecarRel).filter((x) => x && !x.bundle);
+        const unchangedImport = (x) => sameAsRecorded(x, recorded.get(x.rel));
+        const shiftedConfirms = (f) => {
+            if (f.bundle || contentConfirms(f) || !hashes || !hashes.size || !unchangedImport(f)) return null;
+            const sha = sidecarContent(f)?.sha1;
+            if (onDisk.some((x) => x.rel !== f.rel && sidecarContent(x)?.sha1 === sha && !unchangedImport(x))) return null;
+            const moved = shiftedTrack(f, mp4Target, hashes);
+            return moved && delayMoved(f, moved.shift, streamList, mp4Target) ? moved : null;
+        };
         const confirmedWhy = (f) => {
             if (!f.bundle && contentConfirms(f)) return 'its text is in the file';
+            const moved = shiftedConfirms(f);
+            if (moved) return `its text is in the file${shiftWords(moved.shift)}`;
             // A loose sidecar the text cannot confirm STAYS - whether the probe ran and found no such text, or could not run at all. A failed probe must never
             // hand the unlink to the resemblance instead: the same file whose marker names the sidecar can make the probe fail (one text cue past the
             // extractor's 1 MiB event buffer exits 190), so a forged marker plus a forced failure would delete a sidecar that was never embedded anywhere.
@@ -5025,16 +5069,17 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
                     hashes === null ? " (the file's subtitle text could not be read)" : ''} - not deleting (unverified)\n`;
                 continue;
             }
-            const how = contentConfirms(f);
+            const moved = shiftedConfirms(f);
+            const how = moved ? moved.how : contentConfirms(f);
             const held = how === 'text' ? sidecarContent(f)?.sha1 : (how === 'roundtrip' ? sidecarRoundTripHash(f, mp4Target) : null);
-            const holders = held ? embedded.filter((s) => hashes?.get(s.index) === held) : [];
+            const holders = moved ? embedded.filter((s) => s.index === moved.index) : held ? embedded.filter((s) => hashes?.get(s.index) === held) : [];
             const loss = deletionLoss(f, how, mp4Target, holders);
             // A role the output stores that no track holding the text shows was taken after the import - by a later removal or retitle - not dropped by it.
             const taken = rolesUnshown(f, holders).some((t) => storedTokens(nameRoles(f)).includes(t));
             if (loss) { log += keepForLossLine(f.rel, loss, !taken); continue; }
             try {
                 fs.unlinkSync(libPathOf(f.rel)); deleted += 1;
-                log += `☑[${delReason}] Deleted sidecar (${why}): ${logSafe(f.rel)}\n${originalLostLine(f, holders)}${gapUncheckedLine(f, mp4Target)}`;
+                log += `☑[${delReason}] Deleted sidecar (${why}): ${logSafe(f.rel)}\n${originalLostLine(f, holders)}`;
             }
             catch (e) { log += `☒[${delReason}] Could not delete sidecar ${logSafe(f.rel)}: ${logPath(e && e.message ? e.message : e)}\n`; }
         }
@@ -5239,7 +5284,13 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         // Every video in source order, for mp4TimecodeArgs and dvCopyFourccArgs.
         const mapped = streams.filter((s) => !uncopyable.includes(s) && !staged.leaveOut.includes(s));
         const outGone = [...uncopyable, ...staged.leaveOut].map((s) => s.index);
-        let full = out + dropMaps(outGone) + (ccStripAt ? ccStripArg(ccStripAt.index, new Set([...ccStripAt.removed, ...outGone])) : '')
+        // Into Matroska, each webvtt track the file already holds is copied through VTT_EMPTY_CUE_DROP on its own subtitle slot - its place among the
+        // subtitles `list` keeps, the imports last, each of which carries the filter already - so an empty-cue block an earlier import left is not written
+        // again, and the next sub_worker write of a file holding one takes it out.
+        const subsOut = list.filter((s) => codecTypeOf(s) === 'subtitle' && (mapped.includes(s) || !streams.includes(s)));
+        const vttDrop = !isMatroskaFamily(dstContainer) ? '' : subsOut.map((s, k) => (streams.includes(s) && codecNameOf(s) === 'webvtt'
+            ? ` -bsf:s:${k} ${VTT_EMPTY_CUE_DROP}` : '')).join('');
+        let full = out + dropMaps(outGone) + vttDrop + (ccStripAt ? ccStripArg(ccStripAt.index, new Set([...ccStripAt.removed, ...outGone])) : '')
             + mp4StrictArg(dstContainer, streams) + dvCopyFourccArgs(dstContainer, mapped) + movLangRespellArgs(dstContainer, streams)
             + mp4TimecodeArgs(dstContainer, mapped) + mp4NameCarryArgs(dstContainer, list.filter((s) => mapped.includes(s)), titleWritten)
             + matroskaCoverArgs(staged.kept);
@@ -6852,22 +6903,23 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         // text (splitByTrack), from the track pick on: the marker skip (settled) runs before the split and still reads the group's title.
         const writtenAs = new Map();
         // A sidecar whose text still hashes to the one the marker recorded for it - imported here, unchanged since.
-        const unchangedSinceImport = (m) => {
-            const was = markerSha.get(m.rel);
-            const now = sidecarContent(m)?.sha1;
-            return !!was && !!now && now.startsWith(was);
-        };
+        const unchangedSinceImport = (m) => sameAsRecorded(m, markerSha.get(m.rel));
         // Such a sidecar whose text a surviving track holds is settled whatever the track's tags now read: clean_and_remux may rewrite exactly what a name
         // carries (tag_title, language_fill, cleanStreamTitle), and judged by its tags alone the import retagged it back, the two plugins taking turns on
         // every cycle (measured). The metadata match decides any other: an edit, a bundle, an entry with no hash.
         const alreadyEmbedded = (f) => importedSet.has(f.rel) && (f.bundle ? bundleConfirmed(f)
             : (unchangedSinceImport(f) && !!survivingTextHashes() && !!sidecarMatch(f, isMp4, survivingTextHashes().values()))
                 || metadataMatchesEmbedded(writtenAs.get(f.rel) || f, embeddedSubs, hasFontAttachment, isMp4));
-        // The marker entries a write records: each listed sidecar with the hash of its text now (what this pass imports, or carries forward), else the
-        // hash an earlier entry already held for it.
-        const markerFor = (rels) => rels.map((rel) => {
+        // The marker entries a write records, each with the hash of the text it went in with. One this pass imports or finds in the file as it is (`fresh`)
+        // takes its text's hash now, else the one its earlier entry held. One carried forward keeps its earlier entry's: re-hashed, a sidecar re-timed since
+        // its import would read as unchanged since, and post-processing would delete it as a copy a CodecDelay moved (shiftedConfirms). With none recorded
+        // it takes its text's hash now only where the file holds that text as it is - a bundle, whose subtitle no shift is matched on, always.
+        const markerFor = (rels, fresh) => rels.map((rel) => {
             const f = found.find((x) => x.rel === rel);
-            return { rel, sha: (f && sidecarContent(f)?.sha1) || markerSha.get(rel) || null };
+            const now = (f && sidecarContent(f)?.sha1) || null;
+            if (fresh.includes(rel)) return { rel, sha: now || markerSha.get(rel) || null };
+            const held = !!now && (f.bundle || (!!survivingTextHashes()?.size && !!sidecarMatch(f, isMp4, survivingTextHashes().values())));
+            return { rel, sha: markerSha.get(rel) || (held ? now : null) };
         });
         // A sidecar written with remove_source=false left the track it came from IN the file, so importing it adds a SECOND copy of that subtitle.
         // That is not a mistake to correct - it is the point of an edit round trip, where the sidecar on disk is deliberately no longer what was extracted -
@@ -7144,11 +7196,14 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
             return [...byTrack].map(([idx, members]) => ({ ...f, members, name: srcOf(members).name, rel: srcOf(members).rel, embeddedAt: idx }));
         };
         // On a miss, the same tracks holding the sidecar with every cue moved by one small shift (shiftedTrack) - what a container conversion leaves of a
-        // sidecar extracted with remove_source=false. That sidecar is not imported, and it is never deleted on this match, which is no proof the file holds
-        // the subtitle as the sidecar times it: it stays out of alreadyInFile, which this pass's deletions and the marker's consumed entries come from, and
-        // post-processing deletes only a sidecar whose text the file holds as it is (contentConfirms).
+        // sidecar extracted with remove_source=false, what 8.1.2 reads of one 7.1.4 imported or extracted beside a CodecDelay, and what a user's re-time of
+        // 0.1 s or less leaves. It is not imported. It counts as one the file holds as it is - in alreadyInFile, which this pass's deletions and the marker's
+        // consumed entries come from - only where the match can be nothing but the delay's (delayTaken), as post-processing takes it: every member listed by
+        // the marker and unchanged since its import, and the shift the file's own audio delay (delayMoved). Any other stays out of alreadyInFile, and its line
+        // says it stays on disk, since neither pass deletes it. A shift of 0 ms moves nothing.
         const shiftedAt = (f) => (f.bundle || !embeddedHashes || !embeddedHashes.size || !groupHash.has(f.members) ? null
             : shiftedTrack(f, isMp4, embeddedHashes));
+        const delayTaken = (f) => f.members.every(unchangedSinceImport) && delayMoved(f, f.shift, streams, isMp4);
         // A track already in the file needs no mux, so the only open question is its METADATA - and unlike a new track it has metadata of its own to
         // disagree with. method_import_metadata decides who wins: 'embedded' keeps the track's tags and reports the difference (a sidecar name is frozen
         // when written, so an old one carries no token for a flag that did not exist yet, and applying it would STRIP that flag); 'sidecar' makes the
@@ -7189,13 +7244,11 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
             let at = f.embeddedAt ?? embeddedAt(f);
             // A sidecar found with its timing moved (shiftedAt) is that track here too, so its name's metadata is weighed below like any other.
             const moved = at === null ? shiftedAt(f) : null;
-            if (moved) {
-                at = moved.index;
-            } else {
-                if (at === null) { toMux.push(f); continue; }
-                f.embeddedAt = at;
-                alreadyInFile.push(f);
-            }
+            if (moved) { at = moved.index; Object.assign(f, { matchedBy: moved.how, shift: moved.shift }); }
+            if (at === null) { toMux.push(f); continue; }
+            f.embeddedAt = at;
+            const taken = !f.shift || delayTaken(f);
+            if (taken) alreadyInFile.push(f);
             const cur = keptSubs.find((s) => s.index === at);
             // The members that speak for the track (said); one unheard (splitByTrack) never does. Where one is at the track's current name, as extract spells
             // it now, another at the track's own index is an earlier name of it - one extract left beside the current one on a node that cannot rename - and
@@ -7209,14 +7262,13 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
             const { wantTitle, nameDisp, wantDisp, nameLang, wantLang, same } = retuneFor(cur, said, f.title);
             // Named by the sidecars that speak for the track: the group's chosen file can be an earlier name that says nothing, or name another index.
             const inFile = `${said.map((m) => logSafe(m.rel)).join(', ')} ${said.length > 1 ? 'are' : 'is'} already in the file`;
-            response.infoLog += moved ? `☑${streamTag(at)}[deduplicate=${dedupeMode}] ${inFile} with every cue ${Math.abs(moved.shift)} ms ${
-                moved.shift < 0 ? 'earlier' : 'later'} - not importing a second copy; the sidecar${said.length > 1 ? 's stay' : ' stays'} on disk\n`
-                : `☑${streamTag(at)}[deduplicate=${dedupeMode}] ${inFile} - not importing a second copy\n`;
+            response.infoLog += `☑${streamTag(at)}[deduplicate=${dedupeMode}] ${inFile}${shiftWords(f.shift)} - not importing a second copy${
+                taken ? '' : `; the sidecar${said.length > 1 ? 's stay' : ' stays'} on disk`}\n`;
             // Who speaks for the track once the sidecars in `said` are deleted - the other heard members, picked as `said` picks, else the silenced ones,
             // each of which speaks for the track its own pick names (`toOf`, aimedAt; the plain/SDH/plain fold put the SDH name here, a twin away) - and
             // what they write on each such track (`land.each`, retagOf, for landWords). The lines' remedies say that, track by track: read off the first
             // silenced name's track alone, the line named one of the two twins that deleting the speakers flagged SDH (measured).
-            const holders = f.embeddedAt === undefined ? [cur].filter(Boolean) : holdersOf(f);
+            const holders = holdersOf(f);
             const restHeard = heard.filter((m) => !said.includes(m));
             const after = restHeard.length ? restHeard : f.members.filter((m) => unheard.has(m));
             const next = !f.apart || !after.length ? after : [after.find((m) => carries(cur, m)) || after.find((m) => nameTextOf(m.title)) || after[0]];
@@ -7271,18 +7323,9 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
             return m ? embeddedSubs.filter((s) => isTextSub(s) && metaMatchesStream(s, writtenAs.get(m.rel) || m, isMp4)) : null;
         };
         // Such a track in a text format the sidecar's round trip does not read back as (TEXT_SUB's ext) was converted since - a .vtt imported into mp4 and
-        // moved to mkv is subrip now - so the two texts cannot be compared and the group arrives here; it lost nothing, and is neither removed nor cut.
+        // moved to mkv is subrip now - so the two texts cannot be compared and the group arrives here; it lost nothing, and is not removed.
         const otherFormat = (f, tracks) => !!tracks?.length
             && !tracks.some((s) => TEXT_SUB[codecNameOf(s)].ext === TEXT_SUB[isMp4 ? 'mov_text' : sidecarCodec(f)].ext);
-        // A WebVTT an EARLIER sub_worker imported into this Matroska file went in with its empty cues, as blocks ffmpeg 7.1 refuses (VTT_EMPTY_CUE_DROP): the
-        // cues after each one in its cluster were lost with the video and audio, so its track is short of the sidecar and the group arrives here, neither
-        // settled nor found in the file. Importing it again would add a second copy, and like any remux make the loss permanent where FFmpeg 8 can still
-        // repair it; calling it removed would be false. So it is named, with the check and the repair, and not imported - its marker entry is carried
-        // (priorStillPresent). The evidence costs no read of the video: the marker records the import of its text, its track is still there by metadata as
-        // WebVTT (importedTracks; one removed since is goneSinceImport's), and it holds an empty cue and a cue with text - with none, it imported as an
-        // empty track and cut nothing. This version's own Matroska import leaves those cues out, so its track matches and never arrives here.
-        const cutByEarlierImport = (f, tracks) => isMatroskaFamily(dstContainer) && sidecarContent(f)?.emptyVttCues > 0 && sidecarContent(f).cues > 0
-            && !!tracks?.some((s) => codecNameOf(s) === 'webvtt');
         // Takes out of toMux, last first, every group `test` answers for, and hands it to `report` with that answer.
         const withdraw = (test, report) => {
             for (let k = toMux.length - 1; k >= 0; k -= 1) {
@@ -7290,20 +7333,35 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
                 if (why) report(toMux.splice(k, 1)[0], why);
             }
         };
-        // Said once the pass knows whether it remuxes anyway (nothingToMux), which would make the loss permanent itself.
-        const cutGroups = [];
-        withdraw((f) => {
-            const tracks = importedTracks(f);
-            const other = otherFormat(f, tracks);
-            return other || cutByEarlierImport(f, tracks) ? { tracks, other } : null;
-        }, (f, { tracks, other }) => {
-            if (!other) { cutGroups.push(f); return; }
+        withdraw((f) => { const tracks = importedTracks(f); return otherFormat(f, tracks) && tracks; }, (f, tracks) => {
             response.infoLog += `☒${logSafe(f.rel)} was imported by an earlier pass, and its track is in the file as ${[...new Set(tracks.map(codecNameOf))]
                 .join(' or ')} now, whose text cannot be compared with the sidecar's - not importing it again, and the sidecar stays on disk\n`;
         });
-        // The marker is written whole, so a removal the guard upholds survives only while its entry does: every marker rebuilt below carries goneRels, or
-        // the first pass with other work to do (a new sidecar, a retune, a dedup drop) would erase it and the next pass would import the subtitle again.
-        const goneRels = [];
+        // The marker is written whole, so the record of a group withdrawn below survives only while its entry does: every marker rebuilt below carries
+        // carriedRels, or the first pass with other work to do (a new sidecar, a retune, a dedup drop) would erase it and the next pass would import the
+        // subtitle again.
+        const carriedRels = [];
+        // An unchanged sidecar whose earlier import is still in the file, read back otherwise by this ffmpeg: a WebVTT 7.1.4 imported into mp4 with a
+        // <i.loud>, whose italic 8.1.2's conversion keeps and 7.1.4's dropped, or a bundle an earlier import placed at other times. A track the marker's
+        // entry names by metadata (importedTracks) holds its round trip's cue texts without their tags (untaggedCueKey), or a track holds the bundle's
+        // subtitle apart from its timing (timingApart). Such a group is settled as any the file holds: called removed, its remedy (a rename) imported a
+        // second copy. Post-processing keeps the sidecar, since no track is its text as this ffmpeg reads it.
+        const readOtherwise = (f) => {
+            const surviving = f.members.every(unchangedSinceImport) && survivingTextHashes();
+            if (!surviving) return false;
+            if (f.bundle) {
+                const t = bundleContent(f)?.timing;
+                return !!t && [...surviving.keys()].some((idx) => embeddedTiming.get(idx)?.key === t.key);
+            }
+            sidecarRoundTripHash(f, isMp4);
+            const key = roundTripUntagged.get(`${isMp4 ? 'mp4' : 'mkv'}|${f.rel}`);
+            return !!key && !!importedTracks(f)?.some((x) => surviving.has(x.index) && embeddedUntagged.get(x.index) === key);
+        };
+        withdraw(readOtherwise, (f) => {
+            carriedRels.push(...f.members.map((m) => m.rel));
+            const names = f.members.length > 1 ? `${f.members.length} copies of it (${f.members.map((m) => m.rel).join(', ')})` : f.rel;
+            response.infoLog += `☑Skipping ${names} - already embedded by an earlier pass\n`;
+        });
         // Identical-text sidecars went in as ONE track carrying every member's flags (the merge, above), so a plain sidecar's text left with an SDH twin's
         // flag: remove_sub_sdh=all took the merged track and no subtitle of the text was left (measured). The line names them all, and where some give the
         // sdh role (a token or the title) and some do not, the way back proven on a real loop: delete the SDH ones and rename the others, which unchanged
@@ -7331,7 +7389,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
                     : allSdh(f) ? `rename them, ${sdhDropWords(f.members)}` : 'rename them to import them again'}\n`;
         };
         withdraw(goneSinceImport, (f) => {
-            goneRels.push(...f.members.map((m) => m.rel));
+            carriedRels.push(...f.members.map((m) => m.rel));
             response.infoLog += isCcSidecar(f.rel)
                 ? `☒[embedded_cc=enabled] The closed captions imported from ${logSafe(f.rel)} have since been removed from the file (by another plugin's `
                     + 'subtitle filter, or by hand) - not importing them again; that hidden sidecar now holds the only copy\n'
@@ -7367,13 +7425,18 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         // bundle it opens but whose subtitle it cannot decode (not UTF-8) muxes, but every read of the track it makes fails (exit 0, then 69,
         // measured on 7.1.4), so it is refused like a loose sidecar that is not UTF-8. A loose sidecar with no cue (sidecarContent's noCues: a
         // 0-byte or header-only .vtt or .ass, or a WebVTT whose cues are all empty) muxes, as a track with nothing in it that no content can
-        // ever confirm. Each is left out and named, and the others go in; nothing records it, so it stays on disk until it is fixed or deleted.
+        // ever confirm. A bundle ffmpeg could not be run on gives no start (bundleStart), which its import needs: gone since the scan, or a read that failed
+        // or ran out of time, it would fail the run or go in early. Each is left out and named, and the others go in; nothing records it, so it stays on
+        // disk until it is fixed or deleted, or a later pass reads it.
         withdraw((f) => {
             const refused = f.bundle ? bundleUnreadable(f) : sidecarMuxRefused(f, isMp4);
-            return refused ? 'refused' : !f.bundle && sidecarContent(f)?.noCues === true ? 'empty' : '';
+            return refused ? 'refused' : f.bundle && bundleStart(f) === undefined ? 'unread'
+                : !f.bundle && sidecarContent(f)?.noCues === true ? 'empty' : '';
         }, (f, why) => {
             refusedText += 1;
             const what = why === 'empty' ? 'it holds no subtitle, and importing it would add an empty track; fix or delete it'
+                : why === 'unread' ? 'ffmpeg could not read this styled-subtitle bundle to find where its first cue starts, and without that every cue would go'
+                    + ' in that much early; a later pass tries again'
                 : !f.bundle ? `ffmpeg cannot read it as a subtitle file${isMp4 ? `, or the ${dstContainer} muxer refuses it (an empty file, an srt whose`
                     + ' cues have no numbers, or a cue that ends before it starts' : ' (an empty file, or an srt whose cues have no numbers'}?), and muxing it`
                     + ' would fail the whole import; fix or delete it'
@@ -7428,11 +7491,6 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         // sidecars out - hand-spelled copies are chances for them to stop agreeing (one that missed the marker rewrite kept a held-back sidecar listed).
         const muxDue = () => toMux.length > 0 || !!retuneMeta || removedIndices.size > 0 || unlist.length > 0;
         const nothingToMux = !muxDue();
-        for (const f of cutGroups) {
-            response.infoLog += `☒${logSafe(f.rel)}'s text was imported into this file ${earlierCutWords(sidecarContent(f).emptyVttCues)} - not importing it`
-                + ` again, and the sidecar stays; ${nothingToMux ? cutRepairWords(f.rel) : 'this pass remuxes the file for its other work, which makes that'
-                + ' permanent'}\n`;
-        }
 
         // Sidecars that were only ever redundant, with nothing to mux alongside them. Both cleanup shortcuts below run on nothingToMux
         // alone (see there), so a queued embedded-dedup drop is never discarded. A sidecar whose import stripped something stays
@@ -7492,7 +7550,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
             // settled (alreadyEmbedded), exactly as the mux path below does for the same reason: dropped from the marker, it is no longer skipped and the
             // next pass imports it again as a duplicate track. A .mks bundle has no other way back - an archive is not comparable text, so its content can
             // never re-settle it and the marker entry is the whole record. Nothing is unlinked in this branch, so every entry added here still exists.
-            const markList = [...new Set([...stranded, ...found.filter(alreadyEmbedded).map((f) => f.rel), ...goneRels])];
+            const markList = [...new Set([...stranded, ...found.filter(alreadyEmbedded).map((f) => f.rel), ...carriedRels])];
             // The only route left, so it is taken rather than offered: a lossless copy of the whole file is emitted purely to reach the post-processing stage
             // above. Making this a setting would only work for someone who already knew the trap existed, and by then they have been caught by it: asking for
             // the sidecars to be deleted IS asking for whatever it takes. It cannot repeat - one extra pass per file, ever - because the marker stamped here
@@ -7500,7 +7558,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
             response.infoLog += '☒[remove_source=true] Every sidecar is already in the file and this node cannot delete them from the library - '
                 + 'remuxing losslessly, since only an accepted transcode gives the server a pass in which to do it\n';
             for (const rel of stranded) response.infoLog += `☐[remove_source=true] Queued for removal once accepted: ${rel}\n`;
-            return commitWithExpected(` -map 0 -c copy${globalMetaArg(SUB_MARKER_TAG, encodeMarkerEntries(markerFor(markList)))}${
+            return commitWithExpected(` -map 0 -c copy${globalMetaArg(SUB_MARKER_TAG, encodeMarkerEntries(markerFor(markList, stranded)))}${
                 ccApiRead.length ? ccTagArg(...ccApiRead) : ''}`, streams);   // see endImport
         }
         // Deleting them also needs the file this pass read, the one the content check above hashed, to BE the library file: the text is then in the library
@@ -7531,8 +7589,8 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
                 const rel = m.rel;
                 try {
                     fs.unlinkSync(libPathOf(rel)); gone += 1; removedRels.add(rel);
-                    response.infoLog += `☑[remove_source=true] Deleted sidecar (its content is already in the file): ${rel}\n`
-                        + originalLostLine(m, f.holders || []) + gapUncheckedLine(f, isMp4, m);
+                    response.infoLog += `☑[remove_source=true] Deleted sidecar (its content is already in the file${shiftWords(f.shift)}): ${rel}\n`
+                        + originalLostLine(m, f.holders || []);
                 }
                 catch (e) { response.infoLog += `☒[remove_source=true] Could not delete sidecar ${rel}: ${e && e.message ? e.message : e}\n`; }
             }
@@ -7571,11 +7629,15 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
             toMux.forEach((f, k) => {
                 const outIdx = keptSubs.length + k;
                 // A bundle is a container, not raw text, so it takes no -sub_charenc and its subtitle is selected by type (:s:0) rather than by index.
+                // ffmpeg moves every input back by the start it reads, a bundle's first cue's time wherever it reads one (readBundleSubtitle), so
+                // -itsoffset adds back the start the bundle's read printed (bundleStart): without it every cue went in that much early (measured on 7.1.4
+                // and 8.1.2: 1.8 s -> 0.0 s). Where it prints none ffmpeg moves nothing, and none is added (2 s there put the first cue at 4 s).
                 // Its fonts come back only when the file has none of its own - every bundle carries the full font set, so one restore is always complete
                 // and a second bundle (or a re-import into a file that kept its fonts) can never duplicate them.
                 const restoreFonts = f.bundle && !hasFontAttachment && !fontsFrom;
                 if (f.bundle) {
-                    inputSide += ` -i "${libPathOf(f.rel)}"`;
+                    const start = bundleStart(f);
+                    inputSide += `${start ? ` -itsoffset ${start}` : ''} -i "${libPathOf(f.rel)}"`;
                     extraMaps += ` -map ${k + 1}:s:0`;
                     if (restoreFonts) { extraMaps += ` -map ${k + 1}:t?`; fontsFrom = f; }
                 } else {
@@ -7617,7 +7679,8 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
                 const emptyCues = dropsEmptyCues ? sidecarContent(f)?.emptyVttCues : 0;
                 if (emptyCues) {
                     response.infoLog += `☐Leaving ${emptyCues} empty cue${emptyCues === 1 ? '' : 's'} of ${logSafe(f.rel)} out of subtitle ${outIdx}`
-                        + ` - an empty WebVTT cue shows nothing, and in ${dstContainer} ffmpeg 7.1 skips the next few seconds of video and audio after one\n`;
+                        + ` - an empty WebVTT cue shows nothing, and in ${dstContainer} a reader older than FFmpeg 8 (a player's or a media server's) loses the`
+                        + ' next few seconds of video and audio after one\n';
                 }
             });
             // Consumed = every sidecar this pass accounted for, INCLUDING the ones already in the file. They are not muxed, but their content is provably
@@ -7634,7 +7697,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
             // the post-processing pass later deletes simply stops being found, and a marker entry naming a file that no longer exists - or one the file no
             // longer carries - is harmless either way, since the entry only counts while the confirmation agrees with it.
             const priorStillPresent = found.filter(alreadyEmbedded).map((f) => f.rel);
-            const markList = [...new Set([...consumed, ...priorStillPresent, ...goneRels])].filter((rel) => !heldBack.has(rel) && !offMarker.has(rel));
+            const markList = [...new Set([...consumed, ...priorStillPresent, ...carriedRels])].filter((rel) => !heldBack.has(rel) && !offMarker.has(rel));
             if (unlist.length) {
                 response.infoLog += `☐[remove_source=true] Taking ${unlist.map((rel) => logSafe(rel)).join(', ')} off the marker an earlier pass wrote, so`
                     + ` post-processing does not delete ${unlist.length > 1 ? 'them' : 'it'}${!toMux.length && !retuneMeta && !removedIndices.size
@@ -7673,7 +7736,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
             // full tag sets aimed at one slot would leave the LAST one standing - the fold - discarding the retune this run just logged as applied.
             const folds = (dupes.retag || []).filter((r) => !retunes.some((t) => t.index === r.index));
             meta += retagArgs(folds, keptSubs);
-            const out = `${inputSide} -map 0${extraMaps} -c copy${meta}${globalMetaArg(SUB_MARKER_TAG, encodeMarkerEntries(markerFor(markList)))}`;
+            const out = `${inputSide} -map 0${extraMaps} -c copy${meta}${globalMetaArg(SUB_MARKER_TAG, encodeMarkerEntries(markerFor(markList, consumed)))}`;
             // The fonts a bundle restores, as the next pass reads them: each by the codec ffmpeg names it, after every track (outputView).
             const fontsBack = ((fontsFrom && bundleContent(fontsFrom)?.fonts) || []).map((c) => ({ codec_type: 'attachment', codec_name: c, index: -1 }));
             // The arrow is required, not stylistic: a bare .map(sidecarToStream) would hand Array.map's INDEX over as the mp4 flag.

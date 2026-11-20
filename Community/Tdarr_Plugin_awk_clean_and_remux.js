@@ -32,7 +32,7 @@ const details = () => ({
                      -Includes option to attempt to recover damaged or corrupted files by removing corrupt frames and fixing timestamps\n\n
                      -Embedded fonts are kept while a styled subtitle that uses them (ASS/SSA) survives, and removed once orphaned. Unidentifiable
                          attachments are left untouched on mkv, and dropped for an mp4 target (which cannot carry any attachment).\n\n`,
-    Version: '4.999.100',
+    Version: '4.999.101',
     Tags: 'pre-processing,ffmpeg,configurable',
     Inputs: [
         {
@@ -2308,13 +2308,18 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         return { cues, end };
     };
     // -=-=-= readBundleSubtitle  [clean_and_remux, sub_worker] =-=-=-
-    // The subtitle inside a styled .mks bundle, decoded to ASS by ffmpeg into a private temp dir, and the codec of each font attachment
-    // ffmpeg's input listing names ("Stream #0:1: Attachment: ttf", measured on 7.1.4). { state: 'ok', buf, fonts }, or { state: 'unreadable',
-    // opened } when ffmpeg RAN and could not decode it - opened when it got as far as listing the input ("Input #0"), as a bundle does whose
-    // subtitle is not UTF-8 (decode exit 69), and not for what an interrupted export leaves: killed mid-write it ends "File ended prematurely",
+    // The subtitle inside a styled .mks bundle, decoded to ASS by ffmpeg into a private temp dir at the times the bundle stores (-copyts: ffmpeg otherwise
+    // moves an input back by the start it reads, a bundle's first cue's time wherever it reads one - read so, a complete bundle whose first cue is past
+    // CUE_SPAN_SLACK_S ended that much short of its stream), and the codec of each font attachment ffmpeg's input listing names ("Stream #0:1:
+    // Attachment: ttf", measured on 7.1.4; 8.x appends ", start S" on a stream that starts after 0). { state: 'ok', buf, fonts }, or { state:
+    // 'unreadable', opened } when ffmpeg RAN and could not decode it - opened when it got as far as listing the input ("Input #0"), as a bundle does
+    // whose subtitle is not UTF-8 (decode exit 69), and not for what an interrupted export leaves: killed mid-write it ends "File ended prematurely",
     // and a run whose OTHER output failed at write_header leaves a header with no cluster ("End of file"), both measured on 7.1.4 - or { state:
-    // 'unknown' } when it could not be judged (gone, or not a regular file - ffmpeg blocks on a FIFO's -i until the timeout -, no temp dir, a
-    // spawn error or timeout, a read-out over the cap), where every caller keeps the answer it had before it could look.
+    // 'unknown' } when it could not be judged (gone, or not a regular file - ffmpeg blocks on a FIFO's -i until the timeout -, no temp dir, a spawn
+    // error or timeout, a read-out over the cap), where every caller keeps the answer it had before it could look. Whenever ffmpeg ran, each also
+    // carries `start`: the start in seconds ffmpeg read off the bundle, from the input's own "  Duration: ..., start: S" line, which an import adds
+    // back (-itsoffset). ffmpeg reads one only where it reads packets to name a stream - a font under a mimetype it cannot name (font/ttf); under one
+    // it names (ttf) it prints none and moves nothing, read as 0 (both measured on 8.1.2).
     const readBundleSubtitle = (p) => {
         let dir = '';
         try { dir = fs.mkdtempSync(path.join(require('os').tmpdir(), 'awk_subbundle_')); } catch (e) { return { state: 'unknown' }; }
@@ -2322,14 +2327,18 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         let res = { state: 'unknown' };
         try {
             const { spawnSync } = require('child_process');
-            const r = fs.statSync(p).isFile() ? spawnSync(ffmpegPathOf(otherArguments), ['-hide_banner', '-y', '-loglevel', 'info', '-i', p, '-map', '0:s:0',
-                '-c:s', 'ass', '-fs', String(SIDECAR_HASH_MAX + 1), out],
+            const r = fs.statSync(p).isFile() ? spawnSync(ffmpegPathOf(otherArguments), ['-hide_banner', '-y', '-loglevel', 'info', '-copyts', '-i', p,
+                '-map', '0:s:0', '-c:s', 'ass', '-fs', String(SIDECAR_HASH_MAX + 1), out],
             { encoding: 'utf8', timeout: SIDECAR_SPAWN_TIMEOUT_MS, maxBuffer: SIDECAR_SPAWN_MAX_OUTPUT_BYTES, killSignal: 'SIGKILL' }) : null;
-            if (r && !r.error && r.status !== 0) res = { state: 'unreadable', opened: /^Input #0/m.test(String(r.stderr || '')) };
-            else if (r && !r.error && fs.statSync(out).size <= SIDECAR_HASH_MAX) {
-                res = { state: 'ok', buf: fs.readFileSync(out), fonts: String(r.stderr || '').split('\n')
-                    .filter((l) => l.trimStart().startsWith('Stream #') && l.includes(': Attachment:'))
-                    .map((l) => l.split(': Attachment:')[1].trim().split(/\s/)[0]) };
+            const listing = r && !r.error ? String(r.stderr || '').split('\n') : null;
+            // The input's own line, at its two-space indent: a metadata line, at four or more, can hold any text.
+            const duration = (listing || []).find((l) => l.startsWith('  Duration: ')) || '';
+            const start = listing ? Number((/^ {2}Duration: [^,]*, start: (-?\d+(?:\.\d+)?)/.exec(duration) || [])[1] || 0) : undefined;
+            const fonts = (listing || []).filter((l) => l.trimStart().startsWith('Stream #') && l.includes(': Attachment:'))
+                .map((l) => l.split(': Attachment:')[1].trim().split(/[\s,]/)[0]);
+            if (listing && r.status !== 0) res = { state: 'unreadable', opened: /^Input #0/m.test(String(r.stderr || '')), start };
+            else if (listing) {
+                res = fs.statSync(out).size <= SIDECAR_HASH_MAX ? { state: 'ok', buf: fs.readFileSync(out), fonts, start } : { state: 'unknown', start };
             }
         } catch (e) { /* not judged - the caller keeps its old answer */ }
         try { fs.rmSync(dir, { recursive: true, force: true }); } catch (e) { /* best effort - a temp dir left behind is harmless */ }
