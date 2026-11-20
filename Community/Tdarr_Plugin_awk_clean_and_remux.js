@@ -32,7 +32,7 @@ const details = () => ({
                      -Includes option to attempt to recover damaged or corrupted files by removing corrupt frames and fixing timestamps\n\n
                      -Embedded fonts are kept while a styled subtitle that uses them (ASS/SSA) survives, and removed once orphaned. Unidentifiable
                          attachments are left untouched on mkv, and dropped for an mp4 target (which cannot carry any attachment).\n\n`,
-    Version: '4.999.101',
+    Version: '4.999.102',
     Tags: 'pre-processing,ffmpeg,configurable',
     Inputs: [
         {
@@ -1190,10 +1190,17 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     // source for every HDR-curve test.
     const HDR_TRANSFERS = ['smpte2084', 'arib-std-b67', 'pq', 'hlg'];
     // -=-=-= videoTransferOf (+ isHdrVideo) [all five] =-=-=-
-    // A video stream's transfer curve from either probe (ffprobe's tag is routinely absent, or a loose bt2020-10, on a file mediaInfo reads as HDR10), and
-    // whether the stream is HDR: an HDR curve, or ANY HDR format mediaInfo names (static HDR10 announces itself "SMPTE ST 2086"). It is the summary's hdr
-    // token, so a gate that must treat a file as HDR whenever the log calls it hdr - video_clean's tonemap, sub_worker's SEI strip - builds on it.
-    const videoTransferOf = (s, mi = mediaInfoFor(s)) => (s.color_transfer || mi?.transfer_characteristics || '').toLowerCase().trim();
+    // A video stream's transfer curve from either probe (ffprobe's tag is routinely absent, or a loose bt2020-10, on a file mediaInfo reads as HDR10),
+    // and whether the stream is HDR: an HDR curve, or ANY HDR format mediaInfo names (static HDR10 announces itself "SMPTE ST 2086"). It is the
+    // summary's hdr token, so a gate that must treat a file as HDR whenever the log calls it hdr - video_clean's tonemap, sub_worker's SEI strip -
+    // builds on it. A curve that names no HDR transfer over a bitstream mediaInfo reads as HLG or PQ (transfer_characteristics_Original) is a container
+    // contradicting the bitstream, which jellyfin-ffmpeg 8.1.2 reports as the container states it, so the bitstream's curve is taken (measured: an HLG
+    // HEVC copied with -color_trc bt709 read bt709, SDR; across a 137-file corpus all five plugins decided nothing else differently).
+    const videoTransferOf = (s, mi = mediaInfoFor(s)) => {
+        const read = (s.color_transfer || mi?.transfer_characteristics || '').toLowerCase().trim();
+        const vui = String(mi?.transfer_characteristics_Original || '').toLowerCase().trim();
+        return !HDR_TRANSFERS.includes(read) && HDR_TRANSFERS.includes(vui) ? vui : read;
+    };
     const isHdrVideo = (s, mi = mediaInfoFor(s)) => HDR_TRANSFERS.includes(videoTransferOf(s, mi)) || !!String(mi?.HDR_Format || '').trim();
     // -=-=-= HDR10P_RE / VIVID_HDR_RE [all five] =-=-=-
     // Dynamic-HDR recognisers over a lowercased HDR_Format, split BY FORMAT because they differ downstream: HDR10+ has a lossless strip path
@@ -1415,16 +1422,52 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     // The stream's Dolby Vision configuration record as ffprobe reports it, or undefined.
     const doviRecord = (s) => (Array.isArray(s?.side_data_list) ? s.side_data_list : [])
         .find((sd) => /dovi configuration record/i.test(String(sd?.side_data_type || '')));
+    // -=-=-= STAMP_PRIMARIES / STAMP_TRANSFERS / STAMP_MATRICES [all five] =-=-=-
+    // The spelling each HDR colour value is written in, keyed by both probes' lowercased spellings (ffprobe's enum name, MediaInfo's label): video_clean's
+    // encode stamp (setparams) and a copy's restatement (colourRestate's -color_* options) take the same names. Only HDR values are listed, so neither ever
+    // writes an SDR tag over the stream's own. ipt-c2, Dolby Vision's own matrix, is left out on purpose: a tonemap relabels it bt2020nc, without which both
+    // GPU islands refuse the frame (their format negotiation has no ipt-c2 - a real Profile 20 clip exited 178 on videotoolbox and OpenCL, jellyfin-ffmpeg
+    // 8.1.2) while tonemapx renders the same pixels either way; a tonemap is the only re-encode such a stream gets (video_clean's dvNoBaseLayer).
+    const STAMP_PRIMARIES = { bt2020: 'bt2020', 'bt.2020': 'bt2020', smpte431: 'smpte431', 'dci p3': 'smpte431', smpte432: 'smpte432',
+        'display p3': 'smpte432' };
+    const STAMP_TRANSFERS = { smpte2084: 'smpte2084', pq: 'smpte2084', 'arib-std-b67': 'arib-std-b67', hlg: 'arib-std-b67' };
+    const STAMP_MATRICES = { bt2020nc: 'bt2020nc', 'bt.2020 non-constant': 'bt2020nc', bt2020c: 'bt2020c', 'bt.2020 constant': 'bt2020c' };
+    // -=-=-= colourRestate (+ colourAsCopied, colourRestateArgs, colourRestateLog) [all five] =-=-=-
+    // The colour a -c copy of a Dolby Vision or HDR video restates: each field ffprobe lacks that mediaInfo names a known HDR value for (the STAMP_* tables),
+    // with the ffmpeg option that writes it and the word a log line uses. jellyfin-ffmpeg 8.1.2 takes a container's colour over the bitstream's all-or-nothing,
+    // so a Matroska Colour element naming only some of the three reads - and copies - the rest as unknown, while mediaInfo still reads them off the bitstream;
+    // its muxers then drop a Dolby Vision record that needs them (dvRecordSurvivesCopy). The -color_* output options take effect on a copy: restated, a real
+    // Profile 8.1 kept its record, and it and an HDR10 read back whole on both probes, in mkv and mp4 (jellyfin-ffmpeg 8.1.2, 2026-11-20). The restatement only
+    // rides a remux something else starts, and the next pass reads the colour whole and restates nothing. `mi` is the stream's own mediaInfo track.
+    const COLOUR_RESTATE = [['color_primaries', 'colour_primaries', STAMP_PRIMARIES, 'color_primaries', 'primaries'],
+        ['color_transfer', 'transfer_characteristics', STAMP_TRANSFERS, 'color_trc', 'transfer'],
+        ['color_space', 'matrix_coefficients', STAMP_MATRICES, 'colorspace', 'matrix']];
+    const colourRestate = (s, mi = mediaInfoFor(s)) => (codecTypeOf(s) !== 'video' || isCoverArt(s) || !(isDolbyVisionVideo(s, mi) || isHdrVideo(s, mi))
+        ? [] : COLOUR_RESTATE.filter(([field]) => !s[field]).map(([field, miField, table, flag, word]) => {
+            const read = String(mi?.[miField] || '').toLowerCase().trim();
+            return { field, flag, word, value: Object.prototype.hasOwnProperty.call(table, read) ? table[read] : '' };
+        }).filter((r) => r.value));
+    // Stream s with its colour as a copy writes it.
+    const colourAsCopied = (s, mi = mediaInfoFor(s)) => ({ ...s, ...Object.fromEntries(colourRestate(s, mi).map((r) => [r.field, r.value])) });
+    // The -color_* args on `kept`, the streams the output writes in output order: each video is addressed by its place among
+    // the output's video streams. `miOf` reads a stream's mediaInfo track (video_clean's restore passes the original file's).
+    const colourRestateArgs = (kept, miOf = mediaInfoFor) => kept.filter((s) => codecTypeOf(s) === 'video')
+        .map((v, n) => colourRestate(v, miOf(v)).map((r) => ` -${r.flag}:v:${n} ${r.value}`).join('')).join('');
+    // One ☐ line per video the args restate.
+    const colourRestateLog = (kept, miOf = mediaInfoFor) => kept.map((s) => [s, colourRestate(s, miOf(s))]).filter(([, r]) => r.length)
+        .map(([s, r]) => `☐${streamTag(s.index)} Restating the video's colour (${r.map((x) => `${x.word} ${x.value}`).join(', ')}) - its container`
+            + ` names only part of it, and a copy would leave the rest unknown${doviRecord(s) ? ' and drop the Dolby Vision record' : ''}\n`).join('');
     // -=-=-= dvRecordSurvivesCopy [all five] =-=-=-
-    // Whether a -c copy keeps the stream's Dolby Vision record (true with none), the fourcc aside: jellyfin's muxers check the base layer's pixel format and
-    // colour against the compat id (its ff_isom_validate_dovi_config) and drop a record that fails under ANY fourcc, mkv to mkv included, so any remux costs
-    // such a stream its Dolby Vision. Matched the copy on all 17 measured sources (P5, P7, P8.1, P8.2, P8.4, P20 from Dolby, ffmpeg, mkvmerge, MP4Box and an
-    // iPhone-style mov). Compat 0's fourcc condition is dvNeedsDvFourcc's (below). Read by clean_and_remux's convert gate, hevcCopyPlan's Matroska arm and
-    // dvCopyDropsRecord (below).
+    // Whether a -c copy keeps the stream's Dolby Vision record (true with none), the fourcc aside: jellyfin's muxers check the base layer's pixel
+    // format and colour against the compat id (its ff_isom_validate_dovi_config) and drop a record that fails under ANY fourcc, mkv to mkv included, so
+    // any remux costs such a stream its Dolby Vision. Matched the copy on all 17 measured sources (P5, P7, P8.1, P8.2, P8.4, P20 from Dolby, ffmpeg,
+    // mkvmerge, MP4Box and an iPhone-style mov). It reads the colour a copy writes (colourAsCopied), which every copy restates. Compat 0's fourcc
+    // condition is dvNeedsDvFourcc's (below). Read by clean_and_remux's convert gate, hevcCopyPlan's Matroska arm and dvCopyDropsRecord (below).
     const dvRecordSurvivesCopy = (s) => {
+        const c = colourAsCopied(s);
         const id = String(doviRecord(s)?.dv_bl_signal_compatibility_id ?? '');
         const p10 = s.pix_fmt === 'yuv420p10le';
-        const hdr = (trc) => p10 && s.color_transfer === trc && s.color_primaries === 'bt2020' && s.color_space === 'bt2020nc' && s.color_range === 'tv';
+        const hdr = (trc) => p10 && c.color_transfer === trc && c.color_primaries === 'bt2020' && c.color_space === 'bt2020nc' && c.color_range === 'tv';
         return id === '0' ? p10 : id === '1' || id === '6' ? hdr('smpte2084') : id === '2' ? s.pix_fmt === 'yuv420p' : id === '4' ? hdr('arib-std-b67') : true;
     };
     // -=-=-= dvNeedsDvFourcc [all five] =-=-=-
@@ -2456,9 +2499,10 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     // ===== END SHARED: title canonicalization =====
     // ===== SHARED [audio_clean, clean_and_remux, stream_ordering, sub_worker, video_clean]: track title =====
     // -=-=-= HDLR_TYPE_FOURCCS / GENERIC_HANDLER_RES / nameTextOf / isGenericHandler  [all five] =-=-=-
-    // A track HANDLER holds a name or a writing tool's boilerplate, and only a name is a title. On mp4 it is the one place a track name survives an ffmpeg
-    // remux, which reads handler_name back and writes it again but never reads back the udta/name box it writes a title into; HandBrake --aname and MP4Box
-    // :name= write the name there too. A copy of the handler-type fourcc ('soun') is boilerplate, compared exactly, as MediaInfoLib does.
+    // A track HANDLER holds a name or a writing tool's boilerplate, and only a name is a title. On mp4 it is the one place a track name
+    // survives an ffmpeg remux, which reads handler_name back and writes it again but not the udta/name box it writes a title into, which
+    // ffprobe reads back only as a `name` tag no mp4 muxer writes again (jellyfin-ffmpeg 8.1.2); HandBrake --aname and MP4Box :name=
+    // write the name there too. A copy of the handler-type fourcc ('soun') is boilerplate, compared exactly, as MediaInfoLib does.
     const HDLR_TYPE_FOURCCS = new Set(['vide', 'soun', 'sbtl', 'text', 'subt', 'subp', 'clcp', 'tmcd', 'meta', 'hint', 'data', 'mdta', 'mdir', 'pict',
         'auxv', 'twen', 'odsm', 'sdsm', 'ocsm', 'alis', 'url', 'mpeg']);
     // Boilerplate measured on 80 local mp4-family files: ffmpeg's own (VideoHandler, SoundHandler, SubtitleHandler; its source adds DataHandler,
@@ -2803,13 +2847,13 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         return isGenericHandler(x) && !rolesNamed(x, type).length
             && !(/\s/.test(x) && !HDLR_TYPE_FOURCCS.has(x) && GENERIC_HANDLER_RES.slice(1).every((re) => !re.test(x)));
     };
-    // A stream's title: ffprobe's title tag, else mediaInfo's Title outside the handler's echo (titleBesideHandler - on mp4 the udta/name box, which ffprobe
-    // never surfaces), else a NAMED handler (isGenericHandler). A real title outranks the handler, so a GPAC release name in the handler never displaces
-    // "Main Feature"; the handler is the title only when nothing else names the track, or when, with no title tag, the box beside it reads as boilerplate
-    // (measured: 'Core Media Audio' beside 'Deutsch Kommentar' became an mkv conversion's title and the handler was wiped, its name gone). Beside a
-    // boilerplate handler such a box is no name either where a tool wrote it (boxNamesNothing); a name it merely reads as stays. On matroska
-    // ffmpeg keeps an mp4 handler only as a HANDLER_NAME tag (mediaInfo shows it as the Title, mkvmerge as no track name), so this makes an mp4 -> mkv
-    // remux carry the name as a real title.
+    // A stream's title: ffprobe's title tag, else mediaInfo's Title outside the handler's echo (titleBesideHandler - on mp4 the udta/name box,
+    // which ffprobe shows only as a `name` tag that nothing here reads), else a NAMED handler (isGenericHandler). A real title outranks the
+    // handler, so a GPAC release name in the handler never displaces "Main Feature"; the handler is the title only when nothing else names the
+    // track, or when, with no title tag, the box beside it reads as boilerplate (measured: 'Core Media Audio' beside 'Deutsch Kommentar'
+    // became an mkv conversion's title and the handler was wiped, its name gone). Beside a boilerplate handler such a box is no name either
+    // where a tool wrote it (boxNamesNothing); a name it merely reads as stays. On matroska ffmpeg keeps an mp4 handler only as a HANDLER_NAME
+    // tag (mediaInfo shows it as the Title, mkvmerge as no track name), so this makes an mp4 -> mkv remux carry the name as a real title.
     const mediaTitleFor = (s) => {
         const beside = titleBesideHandler(s);
         const name = handlerTextOf(getTagCI(s?.tags, 'handler_name'));
@@ -3069,14 +3113,14 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         // A handler already holding the name as escMeta writes it is left alone: rewritten, it changed no byte and claimed a move (measured).
         const move = next === null || next === handler || (next && escMeta(next) === handler) || (!next && !grows) ? null : next;   // '' is the muxer's default
         const beside = move === null && !!titleBesideHandler(s);
-        // The name goes into the title box as well, in escMeta's form (a double quote, a backslash, a control character and '<io>' rewritten): whole wherever
-        // the box takes it, else the .mov cut where the box takes that (titleBoxTakes). So no pass that moves a name leaves the box without it (measured:
-        // 'Descriptive<TAB>Audio' moved into the handler left both Apple boxes empty until the next remux), a name the handler already holds keeps the box it
-        // had (measured: 'Director "Cut" Commentary' in both boxes lost it to every carrier's remux), and a long ASCII .mov name stays whole there beside its
-        // cut (measured: with a tab in it the box got the cut). A name stays out of the box only where titleBoxTakes refuses every form: a non-ASCII .mov name
-        // whose cut is not ASCII. ffmpeg never reads a title box back, so mediaInfo's Title is a title-box name's only reading, and a line break in it comes
-        // back as ' / ' (mediaInfoFill): the carry restates 'Audio / Description' for a stored 'Audio<LF>Description', a stated residual. A handler's line
-        // break, which ffprobe shows, is written as escMeta writes it, a space.
+        // The name goes into the title box as well, in escMeta's form (a double quote, a backslash, a control character and '<io>' rewritten): whole
+        // wherever the box takes it, else the .mov cut where the box takes that (titleBoxTakes). So no pass that moves a name leaves the box without it
+        // (measured: 'Descriptive<TAB>Audio' moved into the handler left both Apple boxes empty until the next remux), a name the handler already holds
+        // keeps the box it had (measured: 'Director "Cut" Commentary' in both boxes lost it to every carrier's remux), and a long ASCII .mov name stays
+        // whole there beside its cut (measured: with a tab in it the box got the cut). A name stays out of the box only where titleBoxTakes refuses every
+        // form: a non-ASCII .mov name whose cut is not ASCII. ffprobe reads a title box back only as a `name` tag, which nothing here reads, so mediaInfo's
+        // Title is a title-box name's only reading, and a line break in it comes back as ' / ' (mediaInfoFill): the carry restates 'Audio / Description'
+        // for a stored 'Audio<LF>Description', a stated residual. A handler's line break, which ffprobe shows, is written as escMeta writes it, a space.
         const said = [title, move].map((x) => escMeta(x || '')).find((x) => x && titleBoxTakes(x, container)) || '';
         // Beside a handler the carry keeps, the title box is a name's only place (fate): one escMeta alters is restated in escMeta's form, and one the .mov box
         // refuses is lost - each logged with the reason the handler stays (why: a role the name does not give, a name that reads as boilerplate, or a handler
@@ -3970,6 +4014,14 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
                     }
                     nameWritten = true;
                 }
+                // ffprobe 8.x reads an mp4/mov track's udta/name box as a `name` tag, which a copy into Matroska writes as a NAME
+                // tag beside the title - the name twice, and a stale one once the track is retitled - so a conversion clears it.
+                const boxName = getTagCI(ffstream.tags, 'name');
+                if (dstContainer === 'mkv' && isMp4Family(srcContainer) && boxName) {
+                    workDone += `☐${streamTag(ffstream.index)}[container=${dstContainer}] Wiping name tag (${typeWord}) "${logSafe(boxName)}" - the mp4`
+                        + ' track name, which Matroska would keep as a second copy beside the title\n';
+                    tidyMeta(` -metadata:s:${typeLetter}:${idx} "name="`, 'handler names');
+                }
                 // Quoted as the file will hold it: a queued title went in as escMeta writes it, and so does a title-box name beside a handler left as it is
                 // (mp4NameCarry restates it); a source title tag rides -map 0 unaltered.
                 if (dstContainer === 'mp4' && title && !named && (nameWritten || (!ffstream.tags?.title && escMeta(title) !== title))) {
@@ -4659,9 +4711,9 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
             const mappedStreams = streams.filter((s) => !removedIndices.has(s.index) && !muxerRebuilt.includes(s));
             workDone += mp4TimecodeLog(dstContainer, mappedStreams);
             // The Dolby Vision record a copy drops, judged on each video as this command writes it (its fourcc included).
-            workDone += dvCopyLossLine(dstContainer, mappedStreams.map(asWritten));
+            workDone += dvCopyLossLine(dstContainer, mappedStreams.map(asWritten)) + colourRestateLog(mappedStreams);
             response.preset += `${fflags}${inputArgs}<io>${sidecarOut} -map 0 -c copy${extraArguments}${nameCarryArgs}${strictArg}`
-                + `${mp4TimecodeArgs(dstContainer, mappedStreams)}${globalOutputOpt}`;
+                + `${mp4TimecodeArgs(dstContainer, mappedStreams)}${colourRestateArgs(mappedStreams)}${globalOutputOpt}`;
             response.infoLog += workDone;
             // A stream whose cleared handler or title held a role (clearedRolePrediction), as the output will carry it: the handler gone (or holding the title,
             // whose text is in the surviving role fields), the promoted flags set, and only the role fields that survive. roleFieldsLower memoises per stream

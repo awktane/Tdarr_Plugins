@@ -15,7 +15,7 @@ const details = () => ({
                   closed captions); stream_ordering last.\n\n
                   Because it can delete and re-encode audio, set the options deliberately - this can be destructive, especially with incorrectly
                   tagged audio tracks`,
-    Version: '4.999.109',
+    Version: '4.999.110',
     Tags: 'pre-processing,ffmpeg,audio_only,configurable',
     Inputs: [
         {
@@ -1183,16 +1183,19 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     // ===== END SHARED: preset path safety =====
     // ===== SHARED [audio_clean, stream_ordering, sub_worker]: matroska cover keep =====
     // -=-=-= matroskaCovers (+ its staging, -attach and log helpers)  [audio_clean, stream_ordering, sub_worker] =-=-=-
-    // A Matroska cover is an image attachment the demuxer reports as an attached_pic video stream (only for an image/gif, image/jpeg, image/png or image/tiff
-    // mimetype - any other image is an ordinary attachment that -map 0 copies byte-identical), and a -map 0 -c copy writes it back as a one-frame video track
-    // (V_MJPEG; V_MS/VFW/FOURCC for png, V_QUICKTIME for gif) that has lost attached_pic and probes at 30000/1, with -disposition attached_pic or without. Only
-    // -attach writes an attachment, and it reads a FILE, so a remux these plugins make for another reason copies each cover's bytes out first, leaves the
-    // stream out of its map and attaches the file again. The cover is never itself a reason to remux, and one that cannot be attached again is copied as a
-    // video track instead, with a line, never a failed file. A track a plain copy made of a cover keeps the attachment's mimetype tag (see isCoverArt), so it
-    // is found too: the next remux that can stage it turns it back into an attachment. An attached one is dropped only when its picture does not read as
-    // an image (see stageMatroskaCovers), and every cover on .webm, which stores neither.
-    const COVER_EXT_BY_CODEC = { mjpeg: 'jpg', png: 'png', gif: 'gif', tiff: 'tiff' };
-    const COVER_MIME_BY_CODEC = { mjpeg: 'image/jpeg', png: 'image/png', gif: 'image/gif', tiff: 'image/tiff' };
+    // A Matroska cover is an image attachment the demuxer reports as an attached_pic video stream (for an image/gif, image/jpeg, image/png or image/tiff
+    // mimetype, and image/webp in jellyfin-ffmpeg 8.1.2 - any other image is an ordinary attachment that -map 0 copies byte-identical), and a -map 0 -c copy
+    // writes it back as a one-frame video track (V_MJPEG; V_MS/VFW/FOURCC for png, V_QUICKTIME for gif) that has lost attached_pic and probes at 30000/1,
+    // with -disposition attached_pic or without - bar a webp one, which the muxer refuses as a track ('No bmp codec tag found for codec webp', exit 234).
+    // Only -attach writes an attachment, and it reads a FILE, so a remux these plugins make for another reason copies each cover's bytes out first, leaves
+    // the stream out of its map and attaches the file again. The cover is never itself a reason to remux, and one that cannot be attached again is copied as
+    // a video track instead, with a line, never a failed file. A track a plain copy made of a cover keeps the attachment's mimetype tag (see isCoverArt), so
+    // it is found too: the next remux that can stage it turns it back into an attachment. A cover is dropped only where it cannot be a track - its picture
+    // does not read as an image, or Matroska stores no track of its codec (see stageMatroskaCovers) - and every cover on .webm, which stores neither.
+    const COVER_EXT_BY_CODEC = { mjpeg: 'jpg', png: 'png', gif: 'gif', tiff: 'tiff', webp: 'webp' };
+    const COVER_MIME_BY_CODEC = { mjpeg: 'image/jpeg', png: 'image/png', gif: 'image/gif', tiff: 'image/tiff', webp: 'image/webp' };
+    // The cover codecs Matroska writes as a video track (above).
+    const COVER_TRACK_CODECS = ['mjpeg', 'png', 'gif', 'tiff'];
     const matroskaCovers = (container, streams) => (isMatroskaFamily(container) ? (streams || []).filter((s) => codecTypeOf(s) === 'video'
         && (s.disposition?.attached_pic === 1 || (!!COVER_EXT_BY_CODEC[codecNameOf(s)] && /^image\//i.test(getTagCI(s.tags, 'mimetype'))))) : []);
     // This job's work directory. Tdarr hands a classic plugin a cacheFilePath inside its tdarr-workDir2-<jobId> folder (a Flow, inside a per-run
@@ -1252,13 +1255,16 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         const path = require('path');
         const fs = require('fs');
         const res = { kept: [], dropped: [], asTrack: [], leaveOut: [] };
-        // An attached picture that does not parse as its mimetype's codec (a PNG or WebP labelled image/jpeg, a truncated JPEG) probes at 0x0, and copied as a
-        // track it takes the whole Matroska mux down ('dimensions not set', exit 234; measured 2026-11-09 on jellyfin 7.1.4), so only one with dimensions
-        // can stay a track; the other is dropped for that reason.
+        // An attached picture that does not parse as its mimetype's codec (a PNG or WebP labelled image/jpeg, a truncated JPEG)
+        // probes at 0x0, and copied as a track it takes the whole Matroska mux down ('dimensions not set', exit 234; measured
+        // 2026-11-09 on jellyfin 7.1.4), so only one with dimensions can stay a track; the other is dropped for that reason. A
+        // cover in a codec Matroska stores no track of (COVER_TRACK_CODECS) is dropped too, its line naming both reasons.
         const fail = (it, why, detail = '') => {
-            if (why !== 'webm' && (it.track || (Number(it.s.width) > 0 && Number(it.s.height) > 0)))
-                res.asTrack.push({ s: it.s, why, detail, track: it.track });
-            else res.dropped.push(why === 'webm' ? { s: it.s, why, detail } : { s: it.s, why: 'unreadable', detail: '' });
+            const codec = codecNameOf(it.s);
+            if (why === 'webm') res.dropped.push({ s: it.s, why, detail });
+            else if (!COVER_TRACK_CODECS.includes(codec)) res.dropped.push({ s: it.s, why, detail, noTrack: codec || 'unknown' });
+            else if (it.track || (Number(it.s.width) > 0 && Number(it.s.height) > 0)) res.asTrack.push({ s: it.s, why, detail, track: it.track });
+            else res.dropped.push({ s: it.s, why: 'unreadable', detail: '' });
         };
         const dir = coverWorkDir(otherArgs);
         const stageDir = dir ? `${dir}/awk_cover` : '';
@@ -1342,7 +1348,8 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         : 'Copying out the cover art to keep it as'} an attachment (${coverShownName(it)}) - read back after every track and attachment\n`).join('')
         + [...staged.dropped.map((d) => ['Cover art dropped', d]), ...staged.asTrack.map((d) => [d.track ? 'The cover-art track stays a video track'
             : 'Cover art kept as a video track until a later remux can attach it again', d])]
-            .map(([what, d]) => `☒${streamTag(d.s.index)} ${what} - ${COVER_LOST_WHY[d.why]}${d.detail ? ` (${d.detail})` : ''}\n`).join('');
+            .map(([what, d]) => `☒${streamTag(d.s.index)} ${what} - ${d.noTrack ? `Matroska stores no ${d.noTrack} picture as a video track, and ` : ''}`
+                + `${COVER_LOST_WHY[d.why]}${d.detail ? ` (${d.detail})` : ''}\n`).join('');
     // ===== END SHARED: matroska cover keep =====
     // ===== SHARED [audio_clean, stream_ordering, sub_worker, video_clean]: mp4 uncopyable streams =====
     // -=-=-= isUnidentifiedStream / mp4UncopyableStreams (+ mp4LostData, mp4UncopyableLog)  [audio_clean, stream_ordering, sub_worker, video_clean] =-=-=-
@@ -1472,12 +1479,12 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     // ===== SHARED [audio_clean, stream_ordering]: mka cover-art refusal =====
     // -=-=-= mkaCarriesCoverArt + mkaCoverArtSkipLine  [audio_clean, stream_ordering] =-=-=-
     // An audio-medium .mka with cover art is left untouched by audio_clean and stream_ordering alike. Production ffprobe (jellyfin 7.1.4) reports Matroska's
-    // image attachment as an attached_pic VIDEO stream - video/mjpeg, avg_frame_rate 0/0, probed last - so any video-typed stream in one is cover art. A
-    // plain -c copy would write it back as a real V_MJPEG video TRACK, after which Tdarr reads the music file as a video and clean_and_remux renames it to
-    // .mkv; a remux by these plugins keeps it an attachment only by copying the image out and attaching it again (matroskaCovers), which needs Tdarr's work
-    // directory and an extra ffmpeg run, and copies it as that video track when either fails. A music file's cover is its one picture, so neither plugin
-    // puts it through that, and both refuse the file with the same words. An .mka Tdarr reads as a video - one carrying an earlier plain copy's cover TRACK -
-    // is not refused: it takes the video path, where a remux made anyway turns the track back into an attachment.
+    // image attachment as an attached_pic VIDEO stream - video/mjpeg, avg_frame_rate 0/0, probed last - so any video-typed stream in one is cover art. A plain
+    // -c copy would write it back as a real V_MJPEG video TRACK, after which Tdarr reads the music file as a video and clean_and_remux renames it to .mkv; a
+    // remux by these plugins keeps it an attachment only by copying the image out and attaching it again (matroskaCovers), which needs Tdarr's work directory
+    // and an extra ffmpeg run, and copies it as that video track (drops a webp one, which Matroska stores no track of) when either fails. A music file's cover
+    // is its one picture, so neither plugin puts it through that, and both refuse the file with the same words. An .mka Tdarr reads as a video - one carrying
+    // an earlier plain copy's cover TRACK - is not refused: it takes the video path, where a remux made anyway turns the track back into an attachment.
     const mkaCarriesCoverArt = (container, streams) => container === 'mka' && (streams || []).some((s) => codecTypeOf(s) === 'video');
     const mkaCoverArtSkipLine = '☒[mka] This .mka carries cover art - left untouched, so a remux can never lose it\n';
     // ===== END SHARED: mka cover-art refusal =====
@@ -1743,10 +1750,17 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     // source for every HDR-curve test.
     const HDR_TRANSFERS = ['smpte2084', 'arib-std-b67', 'pq', 'hlg'];
     // -=-=-= videoTransferOf (+ isHdrVideo) [all five] =-=-=-
-    // A video stream's transfer curve from either probe (ffprobe's tag is routinely absent, or a loose bt2020-10, on a file mediaInfo reads as HDR10), and
-    // whether the stream is HDR: an HDR curve, or ANY HDR format mediaInfo names (static HDR10 announces itself "SMPTE ST 2086"). It is the summary's hdr
-    // token, so a gate that must treat a file as HDR whenever the log calls it hdr - video_clean's tonemap, sub_worker's SEI strip - builds on it.
-    const videoTransferOf = (s, mi = mediaInfoFor(s)) => (s.color_transfer || mi?.transfer_characteristics || '').toLowerCase().trim();
+    // A video stream's transfer curve from either probe (ffprobe's tag is routinely absent, or a loose bt2020-10, on a file mediaInfo reads as HDR10),
+    // and whether the stream is HDR: an HDR curve, or ANY HDR format mediaInfo names (static HDR10 announces itself "SMPTE ST 2086"). It is the
+    // summary's hdr token, so a gate that must treat a file as HDR whenever the log calls it hdr - video_clean's tonemap, sub_worker's SEI strip -
+    // builds on it. A curve that names no HDR transfer over a bitstream mediaInfo reads as HLG or PQ (transfer_characteristics_Original) is a container
+    // contradicting the bitstream, which jellyfin-ffmpeg 8.1.2 reports as the container states it, so the bitstream's curve is taken (measured: an HLG
+    // HEVC copied with -color_trc bt709 read bt709, SDR; across a 137-file corpus all five plugins decided nothing else differently).
+    const videoTransferOf = (s, mi = mediaInfoFor(s)) => {
+        const read = (s.color_transfer || mi?.transfer_characteristics || '').toLowerCase().trim();
+        const vui = String(mi?.transfer_characteristics_Original || '').toLowerCase().trim();
+        return !HDR_TRANSFERS.includes(read) && HDR_TRANSFERS.includes(vui) ? vui : read;
+    };
     const isHdrVideo = (s, mi = mediaInfoFor(s)) => HDR_TRANSFERS.includes(videoTransferOf(s, mi)) || !!String(mi?.HDR_Format || '').trim();
     // -=-=-= HDR10P_RE / VIVID_HDR_RE [all five] =-=-=-
     // Dynamic-HDR recognisers over a lowercased HDR_Format, split BY FORMAT because they differ downstream: HDR10+ has a lossless strip path
@@ -2072,16 +2086,52 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     // The stream's Dolby Vision configuration record as ffprobe reports it, or undefined.
     const doviRecord = (s) => (Array.isArray(s?.side_data_list) ? s.side_data_list : [])
         .find((sd) => /dovi configuration record/i.test(String(sd?.side_data_type || '')));
+    // -=-=-= STAMP_PRIMARIES / STAMP_TRANSFERS / STAMP_MATRICES [all five] =-=-=-
+    // The spelling each HDR colour value is written in, keyed by both probes' lowercased spellings (ffprobe's enum name, MediaInfo's label): video_clean's
+    // encode stamp (setparams) and a copy's restatement (colourRestate's -color_* options) take the same names. Only HDR values are listed, so neither ever
+    // writes an SDR tag over the stream's own. ipt-c2, Dolby Vision's own matrix, is left out on purpose: a tonemap relabels it bt2020nc, without which both
+    // GPU islands refuse the frame (their format negotiation has no ipt-c2 - a real Profile 20 clip exited 178 on videotoolbox and OpenCL, jellyfin-ffmpeg
+    // 8.1.2) while tonemapx renders the same pixels either way; a tonemap is the only re-encode such a stream gets (video_clean's dvNoBaseLayer).
+    const STAMP_PRIMARIES = { bt2020: 'bt2020', 'bt.2020': 'bt2020', smpte431: 'smpte431', 'dci p3': 'smpte431', smpte432: 'smpte432',
+        'display p3': 'smpte432' };
+    const STAMP_TRANSFERS = { smpte2084: 'smpte2084', pq: 'smpte2084', 'arib-std-b67': 'arib-std-b67', hlg: 'arib-std-b67' };
+    const STAMP_MATRICES = { bt2020nc: 'bt2020nc', 'bt.2020 non-constant': 'bt2020nc', bt2020c: 'bt2020c', 'bt.2020 constant': 'bt2020c' };
+    // -=-=-= colourRestate (+ colourAsCopied, colourRestateArgs, colourRestateLog) [all five] =-=-=-
+    // The colour a -c copy of a Dolby Vision or HDR video restates: each field ffprobe lacks that mediaInfo names a known HDR value for (the STAMP_* tables),
+    // with the ffmpeg option that writes it and the word a log line uses. jellyfin-ffmpeg 8.1.2 takes a container's colour over the bitstream's all-or-nothing,
+    // so a Matroska Colour element naming only some of the three reads - and copies - the rest as unknown, while mediaInfo still reads them off the bitstream;
+    // its muxers then drop a Dolby Vision record that needs them (dvRecordSurvivesCopy). The -color_* output options take effect on a copy: restated, a real
+    // Profile 8.1 kept its record, and it and an HDR10 read back whole on both probes, in mkv and mp4 (jellyfin-ffmpeg 8.1.2, 2026-11-20). The restatement only
+    // rides a remux something else starts, and the next pass reads the colour whole and restates nothing. `mi` is the stream's own mediaInfo track.
+    const COLOUR_RESTATE = [['color_primaries', 'colour_primaries', STAMP_PRIMARIES, 'color_primaries', 'primaries'],
+        ['color_transfer', 'transfer_characteristics', STAMP_TRANSFERS, 'color_trc', 'transfer'],
+        ['color_space', 'matrix_coefficients', STAMP_MATRICES, 'colorspace', 'matrix']];
+    const colourRestate = (s, mi = mediaInfoFor(s)) => (codecTypeOf(s) !== 'video' || isCoverArt(s) || !(isDolbyVisionVideo(s, mi) || isHdrVideo(s, mi))
+        ? [] : COLOUR_RESTATE.filter(([field]) => !s[field]).map(([field, miField, table, flag, word]) => {
+            const read = String(mi?.[miField] || '').toLowerCase().trim();
+            return { field, flag, word, value: Object.prototype.hasOwnProperty.call(table, read) ? table[read] : '' };
+        }).filter((r) => r.value));
+    // Stream s with its colour as a copy writes it.
+    const colourAsCopied = (s, mi = mediaInfoFor(s)) => ({ ...s, ...Object.fromEntries(colourRestate(s, mi).map((r) => [r.field, r.value])) });
+    // The -color_* args on `kept`, the streams the output writes in output order: each video is addressed by its place among
+    // the output's video streams. `miOf` reads a stream's mediaInfo track (video_clean's restore passes the original file's).
+    const colourRestateArgs = (kept, miOf = mediaInfoFor) => kept.filter((s) => codecTypeOf(s) === 'video')
+        .map((v, n) => colourRestate(v, miOf(v)).map((r) => ` -${r.flag}:v:${n} ${r.value}`).join('')).join('');
+    // One ☐ line per video the args restate.
+    const colourRestateLog = (kept, miOf = mediaInfoFor) => kept.map((s) => [s, colourRestate(s, miOf(s))]).filter(([, r]) => r.length)
+        .map(([s, r]) => `☐${streamTag(s.index)} Restating the video's colour (${r.map((x) => `${x.word} ${x.value}`).join(', ')}) - its container`
+            + ` names only part of it, and a copy would leave the rest unknown${doviRecord(s) ? ' and drop the Dolby Vision record' : ''}\n`).join('');
     // -=-=-= dvRecordSurvivesCopy [all five] =-=-=-
-    // Whether a -c copy keeps the stream's Dolby Vision record (true with none), the fourcc aside: jellyfin's muxers check the base layer's pixel format and
-    // colour against the compat id (its ff_isom_validate_dovi_config) and drop a record that fails under ANY fourcc, mkv to mkv included, so any remux costs
-    // such a stream its Dolby Vision. Matched the copy on all 17 measured sources (P5, P7, P8.1, P8.2, P8.4, P20 from Dolby, ffmpeg, mkvmerge, MP4Box and an
-    // iPhone-style mov). Compat 0's fourcc condition is dvNeedsDvFourcc's (below). Read by clean_and_remux's convert gate, hevcCopyPlan's Matroska arm and
-    // dvCopyDropsRecord (below).
+    // Whether a -c copy keeps the stream's Dolby Vision record (true with none), the fourcc aside: jellyfin's muxers check the base layer's pixel
+    // format and colour against the compat id (its ff_isom_validate_dovi_config) and drop a record that fails under ANY fourcc, mkv to mkv included, so
+    // any remux costs such a stream its Dolby Vision. Matched the copy on all 17 measured sources (P5, P7, P8.1, P8.2, P8.4, P20 from Dolby, ffmpeg,
+    // mkvmerge, MP4Box and an iPhone-style mov). It reads the colour a copy writes (colourAsCopied), which every copy restates. Compat 0's fourcc
+    // condition is dvNeedsDvFourcc's (below). Read by clean_and_remux's convert gate, hevcCopyPlan's Matroska arm and dvCopyDropsRecord (below).
     const dvRecordSurvivesCopy = (s) => {
+        const c = colourAsCopied(s);
         const id = String(doviRecord(s)?.dv_bl_signal_compatibility_id ?? '');
         const p10 = s.pix_fmt === 'yuv420p10le';
-        const hdr = (trc) => p10 && s.color_transfer === trc && s.color_primaries === 'bt2020' && s.color_space === 'bt2020nc' && s.color_range === 'tv';
+        const hdr = (trc) => p10 && c.color_transfer === trc && c.color_primaries === 'bt2020' && c.color_space === 'bt2020nc' && c.color_range === 'tv';
         return id === '0' ? p10 : id === '1' || id === '6' ? hdr('smpte2084') : id === '2' ? s.pix_fmt === 'yuv420p' : id === '4' ? hdr('arib-std-b67') : true;
     };
     // -=-=-= dvNeedsDvFourcc [all five] =-=-=-
@@ -2348,9 +2398,10 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     // ===== END SHARED: title canonicalization =====
     // ===== SHARED [audio_clean, clean_and_remux, stream_ordering, sub_worker, video_clean]: track title =====
     // -=-=-= HDLR_TYPE_FOURCCS / GENERIC_HANDLER_RES / nameTextOf / isGenericHandler  [all five] =-=-=-
-    // A track HANDLER holds a name or a writing tool's boilerplate, and only a name is a title. On mp4 it is the one place a track name survives an ffmpeg
-    // remux, which reads handler_name back and writes it again but never reads back the udta/name box it writes a title into; HandBrake --aname and MP4Box
-    // :name= write the name there too. A copy of the handler-type fourcc ('soun') is boilerplate, compared exactly, as MediaInfoLib does.
+    // A track HANDLER holds a name or a writing tool's boilerplate, and only a name is a title. On mp4 it is the one place a track name
+    // survives an ffmpeg remux, which reads handler_name back and writes it again but not the udta/name box it writes a title into, which
+    // ffprobe reads back only as a `name` tag no mp4 muxer writes again (jellyfin-ffmpeg 8.1.2); HandBrake --aname and MP4Box :name=
+    // write the name there too. A copy of the handler-type fourcc ('soun') is boilerplate, compared exactly, as MediaInfoLib does.
     const HDLR_TYPE_FOURCCS = new Set(['vide', 'soun', 'sbtl', 'text', 'subt', 'subp', 'clcp', 'tmcd', 'meta', 'hint', 'data', 'mdta', 'mdir', 'pict',
         'auxv', 'twen', 'odsm', 'sdsm', 'ocsm', 'alis', 'url', 'mpeg']);
     // Boilerplate measured on 80 local mp4-family files: ffmpeg's own (VideoHandler, SoundHandler, SubtitleHandler; its source adds DataHandler,
@@ -2695,13 +2746,13 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         return isGenericHandler(x) && !rolesNamed(x, type).length
             && !(/\s/.test(x) && !HDLR_TYPE_FOURCCS.has(x) && GENERIC_HANDLER_RES.slice(1).every((re) => !re.test(x)));
     };
-    // A stream's title: ffprobe's title tag, else mediaInfo's Title outside the handler's echo (titleBesideHandler - on mp4 the udta/name box, which ffprobe
-    // never surfaces), else a NAMED handler (isGenericHandler). A real title outranks the handler, so a GPAC release name in the handler never displaces
-    // "Main Feature"; the handler is the title only when nothing else names the track, or when, with no title tag, the box beside it reads as boilerplate
-    // (measured: 'Core Media Audio' beside 'Deutsch Kommentar' became an mkv conversion's title and the handler was wiped, its name gone). Beside a
-    // boilerplate handler such a box is no name either where a tool wrote it (boxNamesNothing); a name it merely reads as stays. On matroska
-    // ffmpeg keeps an mp4 handler only as a HANDLER_NAME tag (mediaInfo shows it as the Title, mkvmerge as no track name), so this makes an mp4 -> mkv
-    // remux carry the name as a real title.
+    // A stream's title: ffprobe's title tag, else mediaInfo's Title outside the handler's echo (titleBesideHandler - on mp4 the udta/name box,
+    // which ffprobe shows only as a `name` tag that nothing here reads), else a NAMED handler (isGenericHandler). A real title outranks the
+    // handler, so a GPAC release name in the handler never displaces "Main Feature"; the handler is the title only when nothing else names the
+    // track, or when, with no title tag, the box beside it reads as boilerplate (measured: 'Core Media Audio' beside 'Deutsch Kommentar'
+    // became an mkv conversion's title and the handler was wiped, its name gone). Beside a boilerplate handler such a box is no name either
+    // where a tool wrote it (boxNamesNothing); a name it merely reads as stays. On matroska ffmpeg keeps an mp4 handler only as a HANDLER_NAME
+    // tag (mediaInfo shows it as the Title, mkvmerge as no track name), so this makes an mp4 -> mkv remux carry the name as a real title.
     const mediaTitleFor = (s) => {
         const beside = titleBesideHandler(s);
         const name = handlerTextOf(getTagCI(s?.tags, 'handler_name'));
@@ -2961,14 +3012,14 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         // A handler already holding the name as escMeta writes it is left alone: rewritten, it changed no byte and claimed a move (measured).
         const move = next === null || next === handler || (next && escMeta(next) === handler) || (!next && !grows) ? null : next;   // '' is the muxer's default
         const beside = move === null && !!titleBesideHandler(s);
-        // The name goes into the title box as well, in escMeta's form (a double quote, a backslash, a control character and '<io>' rewritten): whole wherever
-        // the box takes it, else the .mov cut where the box takes that (titleBoxTakes). So no pass that moves a name leaves the box without it (measured:
-        // 'Descriptive<TAB>Audio' moved into the handler left both Apple boxes empty until the next remux), a name the handler already holds keeps the box it
-        // had (measured: 'Director "Cut" Commentary' in both boxes lost it to every carrier's remux), and a long ASCII .mov name stays whole there beside its
-        // cut (measured: with a tab in it the box got the cut). A name stays out of the box only where titleBoxTakes refuses every form: a non-ASCII .mov name
-        // whose cut is not ASCII. ffmpeg never reads a title box back, so mediaInfo's Title is a title-box name's only reading, and a line break in it comes
-        // back as ' / ' (mediaInfoFill): the carry restates 'Audio / Description' for a stored 'Audio<LF>Description', a stated residual. A handler's line
-        // break, which ffprobe shows, is written as escMeta writes it, a space.
+        // The name goes into the title box as well, in escMeta's form (a double quote, a backslash, a control character and '<io>' rewritten): whole
+        // wherever the box takes it, else the .mov cut where the box takes that (titleBoxTakes). So no pass that moves a name leaves the box without it
+        // (measured: 'Descriptive<TAB>Audio' moved into the handler left both Apple boxes empty until the next remux), a name the handler already holds
+        // keeps the box it had (measured: 'Director "Cut" Commentary' in both boxes lost it to every carrier's remux), and a long ASCII .mov name stays
+        // whole there beside its cut (measured: with a tab in it the box got the cut). A name stays out of the box only where titleBoxTakes refuses every
+        // form: a non-ASCII .mov name whose cut is not ASCII. ffprobe reads a title box back only as a `name` tag, which nothing here reads, so mediaInfo's
+        // Title is a title-box name's only reading, and a line break in it comes back as ' / ' (mediaInfoFill): the carry restates 'Audio / Description'
+        // for a stored 'Audio<LF>Description', a stated residual. A handler's line break, which ffprobe shows, is written as escMeta writes it, a space.
         const said = [title, move].map((x) => escMeta(x || '')).find((x) => x && titleBoxTakes(x, container)) || '';
         // Beside a handler the carry keeps, the title box is a name's only place (fate): one escMeta alters is restated in escMeta's form, and one the .mov box
         // refuses is lost - each logged with the reason the handler stays (why: a role the name does not give, a name that reads as boilerplate, or a handler
@@ -5786,7 +5837,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
                 + `${titleTagFate(s).lost.length > 1 ? 's' : ''} - no join of the two reads both their roles\n`).join('');
             response.infoLog += mp4UncopyableLog(dstContainer, uncopyable, mapped) + matroskaCoverLog(staged) + mp4TagPlanLog(tagPlan, dstContainer, mapped)
                 + mp4TimecodeLog(dstContainer, mapped) + mp4NameCarryLog(dstContainer, mapped, titleWrittenSrc) + titleTagLost
-                + dvCopyFourccLog(dstContainer, mapped) + dvCopyLossLine(dstContainer, mapped) + movDvLossLine(dstContainer, mapped)
+                + dvCopyFourccLog(dstContainer, mapped) + colourRestateLog(mapped) + dvCopyLossLine(dstContainer, mapped) + movDvLossLine(dstContainer, mapped)
                 + roleLossLine(dstContainer, mapped) + movLangRespellLog(dstContainer, mapped);
             // The streams the output will not hold though no setting removed them: a stream the container cannot copy and the muxer does not rebuild
             // (mp4LostData), a cover it cannot store (mp4CoversLost) and a Matroska cover the remux leaves out of its map (stageMatroskaCovers).
@@ -5801,7 +5852,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
             const mapDrops = [...uncopyable, ...staged.leaveOut].map((s) => ` -map -0:${s.index}`).join('');
             response.preset += `<io>-map 0${mapDrops}${attachLast ? ' -map -0:t' : ''} -c copy${mp4NameCarryArgs(dstContainer, mapped, titleWrittenSrc)}`
                 + `${extraArguments}${movLangRespellArgs(dstContainer, file.ffProbeData.streams)}${attachLast ? ' -map 0:t?' : ''}${strictArg}`
-                + `${mp4TimecodeArgs(dstContainer, mapped)}${dvCopyFourccArgs(dstContainer, mapped)}`
+                + `${mp4TimecodeArgs(dstContainer, mapped)}${dvCopyFourccArgs(dstContainer, mapped)}${colourRestateArgs(mapped)}`
                 + `${matroskaCoverArgs(staged.kept)}${globalOutputOpt}${mp4MovflagsArg(dstContainer, tagPlan)}${outputMuxerArg(dstContainer)}`;
             response.infoLog += staleStatsNote(statsCleared);
             response.infoLog += `☑Expected results: ${buildOutputSummary({ leftOut, unmapped: uncopyable, keptCovers: staged.kept, coverTracks: staged.asTrack,
