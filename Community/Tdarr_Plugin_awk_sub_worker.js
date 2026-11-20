@@ -13,8 +13,9 @@ const details = () => ({
                 A STYLED subtitle (ASS/SSA) in a file that has embedded fonts is exported as a bundle named
                 .<video>.s<streamIndex>[.<title>][.<other flags>].<lang>[.<forced|sdh>].styled.mks - one Matroska holding the subtitle plus those fonts,
                 which leave the video with it (they exist nowhere else, and Matroska is the only container that can carry both). The leading dot hides it
-                from Plex/Jellyfin. Import restores the subtitle and its fonts together. An mp4 target cannot hold font attachments at all, so a bundle is
-                left on disk until the file is mkv again.
+                from Plex/Jellyfin. Import restores the subtitle together with every font of it the video does not already hold (compared byte for byte),
+                and deletes the bundle only once the video holds them all. An mp4 target cannot hold font attachments at all, so a bundle is left on disk
+                until the file is mkv again.
                 action=import muxes matching sidecars back into the file (restoring language, title, and disposition) and, by default, deletes the sidecar
                 once it is safely embedded. Import never drops a subtitle - anything not already embedded is muxed in (a copy already present just becomes a
                 duplicate, never a loss), except a sidecar ffmpeg cannot read whole - text in a legacy character set such as Windows-1252 - which is named in
@@ -45,7 +46,7 @@ const details = () => ({
                 Embedded closed captions are why this plugin goes before video_clean: re-encoding the video is the one thing that can destroy them. Extract
                 with remove_source stops the file in a library that writes its output to another folder (folder-to-folder), since the sidecars would land
                 beside the source, where the output never sees them.`,
-    Version: '3.999.131',
+    Version: '3.999.132',
     Tags: 'pre-processing,post-processing,ffmpeg,subtitle only,configurable',
     Inputs: [
         {
@@ -102,7 +103,8 @@ const details = () => ({
                 \\nenabled_only_sidecar (default) - compare the SIDECARS only. On import an identical-text group becomes a single track carrying their
                 combined flags (a plain + SDH pair imports once, tagged SDH) and the first of their titles that keeps every role their names give (English
                 SDH over English; copies no one title covers, such as English SDH and English Forced, go in as separate tracks), and a sidecar whose text is
-                already embedded is skipped instead of added a second time. Nothing is removed from the video.
+                already embedded is skipped instead of added a second time - a styled-subtitle bundle once the video also holds every font it carries. Nothing
+                is removed from the video.
                 \\nenabled_checkmedia - also read the video's own subtitle tracks, in both actions. That catches two problems the sidecars alone cannot
                 show: a subtitle the video carries twice (the first copy survives and inherits the others' flags and language, and the first title that keeps
                 every role their names give - English SDH over English - so no tagging is lost; copies no one title covers, such as English SDH and English
@@ -3825,13 +3827,18 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         let end = -Infinity;
         return cues.some(([start, stop]) => { const over = start < end; end = Math.max(end, stop); return over; });
     };
+    // WebVTT's built-in colour classes (the spec's default classes): a cue's text colour, and with bg_ its background. Matched without case, which can
+    // only over-report.
+    const VTT_COLOUR_CLASSES = new Set(['white', 'lime', 'cyan', 'red', 'yellow', 'magenta', 'blue', 'black']);
     // What importing a sidecar provably DROPS, so remove_source never deletes the only complete copy (deletionLoss). Measured on jellyfin-ffmpeg 7.1.4 by
     // muxing each shape into mkv and mp4 and extracting it back. Into Matroska an srt or ass/ssa survives whole - spaces, timestamp spelling, cue order,
     // tag case and Comment placement are re-serialised, nothing visible changes - and a WebVTT loses only its STYLE and REGION blocks, which ffmpeg's WebVTT
     // reader drops on the way in: the Matroska block keeps each cue's id, its settings (align/position/line) and every tag, and the copy extract gives
     // them back (TEXT_SUB). Into mp4's mov_text an ass/ssa loses all its styling, a vtt its cue settings and every tag except <b>/<i>/<u> - voice, class,
     // lang, ruby (flattened into the text) and karaoke timestamps - and an srt or vtt its <font> tags and {\...} overrides ({\an8} positioning). A <b>, <i>
-    // or <u> carrying a class keeps its style on 8.1.2 and loses the class, and with it any colour a WebVTT default class (.yellow) gives, so it is flagged.
+    // or <u> carrying a class keeps its style on 8.1.2 and loses only the class name, which styles nothing without the STYLE block flagged above - but a
+    // WebVTT built-in colour class (VTT_COLOUR_CLASSES) colours the cue in every reader with no STYLE block, so that one is the colour lost, and named.
+    // The tag names are matched with their case: ffmpeg's WebVTT decoder drops <I> or <B>, a class or not, and the style with it.
     // Over-reporting only keeps a sidecar that could have gone, so the scan is coarse - and linear, never a backtracking pattern, since a sidecar is
     // untrusted text up to SIDECAR_HASH_MAX. Returns the first loss for each target family, '' for none.
     const importLosses = (text, ext) => {
@@ -3846,7 +3853,10 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
             for (let p = text.indexOf('<'); !movText && p >= 0;) {
                 const q = text.indexOf('>', p);
                 if (q < 0) break;
-                if (!/^\/?[biu]$/i.test(text.slice(p + 1, q).trim())) movText = 'its WebVTT voice, class, ruby or timing tags';
+                const [tag, ...classes] = text.slice(p + 1, q).trim().split('.');
+                const colour = classes.find((c) => VTT_COLOUR_CLASSES.has(c.toLowerCase().replace(/^bg_/, '')));
+                if (!/^\/?[biu]$/.test(tag) || classes.some((c) => !c || /\s/.test(c))) movText = 'its WebVTT voice, class, ruby or timing tags';
+                else if (colour) movText = `the ${/^bg_/i.test(colour) ? 'background ' : ''}colour its WebVTT .${colour} class gives`;
                 p = text.indexOf('<', q + 1);
             }
         }
@@ -4189,6 +4199,43 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         const b = bundleContent(f);
         return b && b.sha1 ? new Set(hashes).has(b.sha1) : null;
     };
+    // Each attachment in file p, in stream order (the order ffmpeg's -map N:t:i counts), as { hash, name }: the hash ffprobe gives its data - an
+    // attachment's bytes, which a bundle extracted from a file carries unchanged (measured on 8.1.2: one hash in the video and in its bundle, for a font
+    // under font/ttf, which ffmpeg names no codec, and under application/x-truetype-font alike) - and its file name, for a line. An attachment with no
+    // data has no hash. Memoised per path; null when the probe could not run.
+    const attachmentHashMemo = new Map();
+    const attachmentHashes = (p) => {
+        if (attachmentHashMemo.has(p)) return attachmentHashMemo.get(p);
+        const probeBin = deriveFfprobePath(ffmpegPathOf(otherArguments));
+        const r = probeBin && p ? spawnSync(probeBin, ['-v', 'error', '-select_streams', 't', '-show_data_hash', 'sha256', '-show_entries',
+            'stream=extradata_hash:stream_tags=filename', '-of', 'json', p], { encoding: 'utf8', timeout: SUB_EXTRACT_TIMEOUT_MS,
+            maxBuffer: SPAWN_MAX_OUTPUT_BYTES, killSignal: 'SIGKILL' }) : null;
+        let out = null;
+        try {
+            if (r && !r.error && r.status === 0) {
+                out = (JSON.parse(r.stdout).streams || []).map((s) => ({ hash: s.extradata_hash || '', name: getTagCI(s.tags, 'filename') || '' }));
+            }
+        } catch (e) { out = null; }
+        attachmentHashMemo.set(p, out);
+        return out;
+    };
+    // The attachments bundle f carries - its fonts - that the file being judged does not hold byte for byte, each with its place among the bundle's
+    // attachments (i): [] when it holds them all or the bundle carries none (one with no data loses nothing), null when they cannot be compared - either
+    // side unread, or ffprobe hashing another number of attachments than the bundle's read listed.
+    const fontsLacking = (f) => {
+        const fonts = bundleContent(f)?.fonts;
+        if (!fonts) return null;
+        if (!fonts.length) return [];
+        const own = attachmentHashes(libPathOf(f.rel)); const held = attachmentHashes(String(file._id || file.file || libFilePath || ''));
+        if (!own || !held || own.length !== fonts.length) return null;
+        return own.map((a, i) => ({ ...a, i })).filter((a) => a.hash && !held.some((x) => x.hash === a.hash));
+    };
+    // Whether the file holds every font the bundle carries (fontsLacking): extracted with remove_source=true, a bundle is the only copy of its fonts, so its
+    // subtitle alone never makes it a copy of what the file holds, nor lets post-processing delete it.
+    const bundleFontsInFile = (f) => fontsLacking(f)?.length === 0;
+    // How a line names fonts: by their file names, else by how many.
+    const fontWords = (list) => (list.every((a) => a.name) ? `font${list.length > 1 ? 's' : ''} ${list.map((a) => logSafe(a.name)).join(', ')}`
+        : `${list.length} font${list.length > 1 ? 's' : ''}`);
     // Which of a sidecar's two identities one of these embedded hashes carries: 'text' (its own text - the file holds it whole) or 'roundtrip' (what the
     // import stores - the file holds what ffmpeg KEPT of it), else null. The own-text test runs first and costs nothing; the round trip only on a miss.
     const sidecarMatch = (f, mp4, hashes) => {
@@ -4254,6 +4301,24 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         const ass = !mp4 && sidecarContent(f)?.kind === 'ass';
         return shift === 0 || audioDelaysMs(streamList).some((d) => (ass ? shift === Math.floor((5 - d) / 10) * 10 : Math.abs(shift + d) <= SHIFT_ROUNDING_MS));
     };
+    // The track of `indices` that holds bundle f's subtitle with every cue earlier by the start ffmpeg reads off the bundle (bundleStart), to the
+    // centisecond ASS stores: what an import that did not add that start back left, the bundle's first cue at 0 (measured on 8.1.2: 1.8 s early). A
+    // bundle ffmpeg reads no start off went in where it stores its cues, so a track holding one at other times - an audio delay's, read so - is not this,
+    // nor is any other offset. { index, shift } - the shift in ms, the track's cue time less the bundle's - or null.
+    const earlyImportOf = (f, indices) => {
+        const t = bundleContent(f)?.timing; const start = Math.round((bundleStart(f) || 0) * 1000);
+        if (!t || !t.times.length || start <= 0) return null;
+        for (const index of indices) {
+            const e = embeddedTiming.get(index);
+            if (!e || e.key !== t.key || e.times.length !== t.times.length) continue;
+            let lo = Infinity; let hi = -Infinity;
+            t.times.forEach(([a, b], i) => { for (const d of [e.times[i][0] - a, e.times[i][1] - b]) { lo = Math.min(lo, d); hi = Math.max(hi, d); } });
+            if (hi - lo <= 10 && lo < 0 && Math.abs(lo + start) <= 10) return { index, shift: lo };
+        }
+        return null;
+    };
+    // How a line names that offset, in seconds.
+    const earlyWords = (early) => `${+(Math.abs(early.shift) / 1000).toFixed(3)} s`;
     // remove_source deletes a sidecar only when nothing is lost by it. A 'text' match proves the file holds the whole subtitle; a 'roundtrip' match only
     // that it holds what the import kept, so a sidecar the import strips stays, and this names what deleting it would cost ('' = safe to delete). The
     // round trip reads the sidecar as the import does, so a cue ffmpeg cannot read is missing from both sides of that match - the count of text-bearing
@@ -5018,10 +5083,11 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         const embedded = streamList.filter((s) => codecTypeOf(s) === 'subtitle');
         const anyFont = streamList.some((s) => codecTypeOf(s) === 'attachment' && isFontAttachment(s));
         // Language + title is a proxy for "this is in the file"; the TEXT is the fact itself, and only the fact may authorise an unlink. So the content test
-        // is the ONLY one for an ordinary sidecar; a bundle is proved by the subtitle inside it plus, when it carries fonts, fonts in the file - the metadata
-        // match serves only a bundle that cannot be read out. That is also what lets a copy the user named themselves be cleaned up: its title matches no
-        // track by construction, yet its content is provably one of them. The hashes cost one pass over the accepted library file on every successful round
-        // trip - the price of never unlinking a sidecar on a resemblance. `confirmedWhy` returns the REASON it may go, for the deletion line to report.
+        // is the ONLY one for an ordinary sidecar; a bundle is proved by the subtitle inside it plus every font it carries in the file, byte for byte
+        // (bundleFontsInFile) - the metadata match serves only a bundle that cannot be read out. That is also what lets a copy the user named themselves be
+        // cleaned up: its title matches no track by construction, yet its content is provably one of them. The hashes cost one pass over the accepted library
+        // file on every successful round trip - the price of never unlinking a sidecar on a resemblance. `confirmedWhy` returns the REASON it may go, for the
+        // deletion line to report.
         let hashes;
         // 'text' / 'roundtrip' / null - which identity proved it (sidecarMatch); the loop below keeps a round-trip match the import stripped.
         const contentConfirms = (f) => {
@@ -5058,12 +5124,29 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
             const b = bundleContent(f);
             // A bundle whose subtitle WAS read out fails closed the same way: with the file's probe failed (hashes null) its content cannot be compared, and
             // the resemblance is exactly what that forced failure would hand the unlink to. Only a bundle that cannot be read out falls back to metadata.
-            if (b && b.sha1) return hashes && bundleInFile(f, hashes.values()) && (!b.fonts.length || anyFont) ? 'its subtitle is in the file' : '';
+            if (b && b.sha1) return hashes && bundleInFile(f, hashes.values()) && bundleFontsInFile(f) ? 'its subtitle is in the file' : '';
             return metadataMatchesEmbedded(f, embedded, anyFont, mp4Target) ? 'the file carries a matching subtitle' : '';
         };
         let deleted = 0; let log = '';
         for (const f of scan.rels.map(parseSidecarRel).filter(Boolean).filter((x) => marked.has(x.rel))) {
             const why = confirmedWhy(f);
+            // A bundle an earlier version imported early (earlyImportOf) is the correctly timed copy of that track's subtitle, and stays, said so.
+            const early = !why && f.bundle && hashes ? earlyImportOf(f, [...hashes.keys()]) : null;
+            if (early) {
+                log += `☒${streamTag(early.index)}[${delReason}] Keeping ${logSafe(f.rel)}: this track holds its subtitle with every cue ${earlyWords(early)}`
+                    + " before the bundle's (imported early by an earlier sub_worker version), so the bundle is the correctly timed copy - the import's line"
+                    + ' says how to repair the track\n';
+                continue;
+            }
+            // A bundle whose subtitle is in the file but not every font it carries stays, naming them: they may exist nowhere else - an import that could not
+            // compare them, or one an earlier version made, left a file holding fonts of its own without them.
+            if (!why && f.bundle && hashes && bundleInFile(f, hashes.values())) {
+                const lacking = fontsLacking(f);
+                log += `☒[${delReason}] Keeping ${logSafe(f.rel)}: its subtitle is in the file, but ${lacking
+                    ? `the file does not hold its ${fontWords(lacking)} - deleting the bundle would lose ${lacking.length > 1 ? 'them' : 'it'}`
+                    : "its fonts could not be compared with the file's - it stays rather than risk them"}\n`;
+                continue;
+            }
             if (!why) {
                 log += `☒[${delReason}] Marker lists ${logSafe(f.rel)} but nothing in the file is confirmed to be it${
                     hashes === null ? " (the file's subtitle text could not be read)" : ''} - not deleting (unverified)\n`;
@@ -6983,11 +7066,11 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
 
         // The CONTENT half of the same rule (the marker is not cleared by anything but an extract - see metadataMatchesEmbedded). Specific to THIS site:
         // a sidecar the user EDITED keeps its name, so metadata still matches while the text no longer does - a group is settled only once its own bytes
-        // are one of the surviving tracks, or that edit would be skipped as "already embedded". A bundle (archive, not comparable text) and a probe that
-        // could not run fall back to the marker's metadata match. Group-level by construction: every member's text is identical. A sidecar with no CUES
-        // can never be confirmed by content - importing it produces a track that decodes to nothing and gets no hash, so the marker skip could never
-        // fire and the same empty subtitle would be muxed in again every cycle, one more dead track each time; the marker's metadata match decides there
-        // too. An unreadable or oversized sidecar answers false and takes the ordinary content route, which imports - the recoverable direction.
+        // are one of the surviving tracks, or that edit would be skipped as "already embedded". A bundle, already judged by the subtitle inside it
+        // (bundleConfirmed), and a probe that could not run defer to the marker. Group-level by construction: every member's text is identical. A sidecar
+        // with no CUES can never be confirmed by content - importing it produces a track that decodes to nothing and gets no hash, so the marker skip could
+        // never fire and the same empty subtitle would be muxed in again every cycle, one more dead track each time; the marker's metadata match decides
+        // there too. An unreadable or oversized sidecar answers false and takes the ordinary content route, which imports - the recoverable direction.
         const groupHasNoCues = (f) => sidecarContent(f)?.noCues === true;
         // The counterpart of contentConfirms above, and DELIBERATELY the opposite polarity - hence the different verb. contentConfirms guards an UNLINK, so
         // "cannot prove it" must mean "do not delete on content grounds" and it fails CLOSED. This one guards a SKIP, so "cannot prove it" must mean "defer to
@@ -7016,8 +7099,8 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         // leaves the file carrying the same subtitle twice - the state remove_source=false sets up, since the track stayed behind and the sidecar was
         // written from it. No metadata test can see this (see embeddedTextHashes), so the content decides - the same surviving-track hashes the marker skip
         // above reads, from the same single ffmpeg pass. The sidecar still counts as consumed: its content is demonstrably in the file, and preserving the
-        // information is the test, not which container it ends up living in.
-        const embeddedHashes = (dedupeSidecars && merged.some((f) => !f.bundle)) ? survivingTextHashes() : new Map();
+        // information is the test, not which container it ends up living in. A styled bundle is held to the subtitle read out of it (holdingOf).
+        const embeddedHashes = (dedupeSidecars && merged.length) ? survivingTextHashes() : new Map();
         // Whether track s carries member m's title, as m's name gives it or cut to fit the name (titleCutFrom).
         const carries = (s, m) => !!s && !!nameTextOf(m.title) && (titleAgrees(s, m.title) || titleCutFrom(s, m));
         // What the names that speak for track cur (`said`, below) ask of it under method_import_metadata=sidecar: the title, language and flags they want,
@@ -7081,11 +7164,18 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         };
         // The name extract gives the track at source index idx now, null where no text track is.
         const currentName = (idx) => { const s = keptSubs.find((x) => x.index === idx); return s && isTextSub(s) ? sidecarBasename(s, false) : null; };
-        // The tracks holding group f's text, null where none can be told. A bundle is an archive, not comparable text, so it is never matched this way; a
-        // null map means the probe could not run (see embeddedTextHashes). f.matchedBy records which identity matched (sidecarMatch), so the deletion below
-        // can keep a sidecar the import stripped.
+        // The tracks holding group f's text, null where none can be told; a null map means the probe could not run (see embeddedTextHashes). f.matchedBy
+        // records which identity matched (sidecarMatch), so the deletion below can keep a sidecar the import stripped. A styled bundle's is the subtitle
+        // read out of it at the times it stores (bundleContent), a 'text' match - and only while the file also holds every font it carries
+        // (bundleFontsInFile): extracted with remove_source=true, a bundle is the only copy of them, and one whose fonts the file lacks goes in as before.
         const holdingOf = (f) => {
-            if (f.bundle || !embeddedHashes || !embeddedHashes.size || !groupHash.has(f.members)) return null;
+            if (!embeddedHashes || !embeddedHashes.size || !groupHash.has(f.members)) return null;
+            if (f.bundle) {
+                const sha = bundleContent(f)?.sha1;
+                if (!sha || !bundleInFile(f, embeddedHashes.values()) || !bundleFontsInFile(f)) return null;
+                f.matchedBy = 'text';
+                return keptSubs.filter((s) => embeddedHashes.get(s.index) === sha);
+            }
             f.matchedBy = sidecarMatch(f, isMp4, embeddedHashes.values());
             if (!f.matchedBy) return null;
             const h = f.matchedBy === 'text' ? sidecarContent(f)?.sha1 : sidecarRoundTripHash(f, isMp4);
@@ -7215,7 +7305,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         // The tracks holding a group's text: the one it was found at and every surviving track whose text hash is its - as post-processing reads them - not
         // only embeddedAt's (measured: a plain track ahead of a same-text SDH one kept a .sdh sidecar forever, its role said to live only in the name).
         const holdersOf = (f) => {
-            const held = f.matchedBy === 'text' ? sidecarContent(f)?.sha1 : sidecarRoundTripHash(f, isMp4);
+            const held = f.bundle ? bundleContent(f)?.sha1 : f.matchedBy === 'text' ? sidecarContent(f)?.sha1 : sidecarRoundTripHash(f, isMp4);
             return keptSubs.filter((s) => s.index === f.embeddedAt || (!!held && embeddedHashes.get(s.index) === held));
         };
         // Whether a merged group's covering title, the one the import writes for every member (writtenAs), holds member title t: its words and every role it
@@ -7345,22 +7435,36 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         // <i.loud>, whose italic 8.1.2's conversion keeps and 7.1.4's dropped, or a bundle an earlier import placed at other times. A track the marker's
         // entry names by metadata (importedTracks) holds its round trip's cue texts without their tags (untaggedCueKey), or a track holds the bundle's
         // subtitle apart from its timing (timingApart). Such a group is settled as any the file holds: called removed, its remedy (a rename) imported a
-        // second copy. Post-processing keeps the sidecar, since no track is its text as this ffmpeg reads it.
+        // second copy. Post-processing keeps the sidecar, since no track is its text as this ffmpeg reads it. A bundle whose track holds it early by the
+        // start ffmpeg reads off it (earlyImportOf) went in without that start, and is said so on every pass: the bundle is the correctly timed copy, and
+        // the line names the repair, which is the user's to make - nothing is written, and its marker entry is carried. With an entry that recorded no hash
+        // deleting the track is the whole repair: goneSinceImport holds back only an entry with one, so the next pass imports the bundle.
         const readOtherwise = (f) => {
+            // A bundle whose every entry recorded no hash - one a version that recorded none imported, early as well - cannot be held to its import, but the
+            // track sitting exactly its start early is that import's signature, and only that is taken: any other goes on as before.
+            if (f.bundle && f.members.every((m) => importedSet.has(m.rel) && !markerSha.get(m.rel))) {
+                const all = survivingTextHashes(); const early = all && earlyImportOf(f, [...all.keys()]);
+                if (early) return { ...early, hashless: true };
+            }
             const surviving = f.members.every(unchangedSinceImport) && survivingTextHashes();
             if (!surviving) return false;
             if (f.bundle) {
                 const t = bundleContent(f)?.timing;
-                return !!t && [...surviving.keys()].some((idx) => embeddedTiming.get(idx)?.key === t.key);
+                if (!t || ![...surviving.keys()].some((idx) => embeddedTiming.get(idx)?.key === t.key)) return false;
+                return earlyImportOf(f, [...surviving.keys()]) || true;
             }
             sidecarRoundTripHash(f, isMp4);
             const key = roundTripUntagged.get(`${isMp4 ? 'mp4' : 'mkv'}|${f.rel}`);
             return !!key && !!importedTracks(f)?.some((x) => surviving.has(x.index) && embeddedUntagged.get(x.index) === key);
         };
-        withdraw(readOtherwise, (f) => {
+        withdraw(readOtherwise, (f, early) => {
             carriedRels.push(...f.members.map((m) => m.rel));
             const names = f.members.length > 1 ? `${f.members.length} copies of it (${f.members.map((m) => m.rel).join(', ')})` : f.rel;
-            response.infoLog += `☑Skipping ${names} - already embedded by an earlier pass\n`;
+            response.infoLog += early === true ? `☑Skipping ${names} - already embedded by an earlier pass\n`
+                : `☒${streamTag(early.index)} ${logSafe(f.rel)} was imported ${earlyWords(early)} early by an earlier sub_worker version: this track`
+                    + ` holds its subtitle with every cue ${earlyWords(early)} before the bundle's - not importing it again, and the bundle stays on disk as`
+                    + ` the correctly timed copy; to repair it, delete this track from the file${early.hashless ? ', and the next pass imports the bundle'
+                        : ' and rename the bundle, which then imports'} at its own times\n`;
         });
         // Identical-text sidecars went in as ONE track carrying every member's flags (the merge, above), so a plain sidecar's text left with an SDH twin's
         // flag: remove_sub_sdh=all took the merged track and no subtitle of the text was left (measured). The line names them all, and where some give the
@@ -7548,8 +7652,8 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
             }
             // The marker is written whole, so anything left out of it is erased. Carry forward every sidecar still on disk that an earlier pass already
             // settled (alreadyEmbedded), exactly as the mux path below does for the same reason: dropped from the marker, it is no longer skipped and the
-            // next pass imports it again as a duplicate track. A .mks bundle has no other way back - an archive is not comparable text, so its content can
-            // never re-settle it and the marker entry is the whole record. Nothing is unlinked in this branch, so every entry added here still exists.
+            // next pass imports it again as a duplicate track. Under deduplicate=disabled, or for a bundle whose fonts the file does not hold, no content test
+            // re-settles it, and the marker entry is the whole record. Nothing is unlinked in this branch, so every entry added here still exists.
             const markList = [...new Set([...stranded, ...found.filter(alreadyEmbedded).map((f) => f.rel), ...carriedRels])];
             // The only route left, so it is taken rather than offered: a lossless copy of the whole file is emitted purely to reach the post-processing stage
             // above. Making this a setting would only work for someone who already knew the trap existed, and by then they have been caught by it: asking for
@@ -7625,21 +7729,27 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
                 }
             }
             // Mux one track per group. Extra -i inputs go on the OUTPUT side of the preset, so the video being transcoded stays input 0.
-            let inputSide = ''; let extraMaps = ''; let meta = retuneMeta; let fontsFrom = null;   // fontsFrom: the bundle whose fonts this import restores
+            let inputSide = ''; let extraMaps = ''; let meta = retuneMeta; let fontsFrom = null;   // fontsFrom: the bundle whose whole font set goes back
+            const restored = new Set(); const fontsBackList = [];   // the font hashes this mux adds, and their codecs for Expected results
             toMux.forEach((f, k) => {
                 const outIdx = keptSubs.length + k;
                 // A bundle is a container, not raw text, so it takes no -sub_charenc and its subtitle is selected by type (:s:0) rather than by index.
                 // ffmpeg moves every input back by the start it reads, a bundle's first cue's time wherever it reads one (readBundleSubtitle), so
                 // -itsoffset adds back the start the bundle's read printed (bundleStart): without it every cue went in that much early (measured on 7.1.4
                 // and 8.1.2: 1.8 s -> 0.0 s). Where it prints none ffmpeg moves nothing, and none is added (2 s there put the first cue at 4 s).
-                // Its fonts come back only when the file has none of its own - every bundle carries the full font set, so one restore is always complete
-                // and a second bundle (or a re-import into a file that kept its fonts) can never duplicate them.
-                const restoreFonts = f.bundle && !hasFontAttachment && !fontsFrom;
+                // Every font it carries that the file does not hold byte for byte (fontsLacking) goes in with it, once however many bundles of this mux
+                // carry it: a file holding fonts of its own - a release that replaced the video, a font of the same name subset another way - needs them as
+                // much as a fontless one, and post-processing deletes the bundle only once the file holds them all. Where they cannot be compared, the whole
+                // set goes back into a file with no font of its own, once.
+                const lacking = f.bundle ? fontsLacking(f) : null;
+                const adds = lacking ? lacking.filter((a) => !restored.has(a.hash)) : [];
+                const wholeSet = f.bundle && !lacking && !hasFontAttachment && !fontsFrom;
                 if (f.bundle) {
                     const start = bundleStart(f);
                     inputSide += `${start ? ` -itsoffset ${start}` : ''} -i "${libPathOf(f.rel)}"`;
                     extraMaps += ` -map ${k + 1}:s:0`;
-                    if (restoreFonts) { extraMaps += ` -map ${k + 1}:t?`; fontsFrom = f; }
+                    for (const a of adds) { extraMaps += ` -map ${k + 1}:t:${a.i}`; restored.add(a.hash); fontsBackList.push(bundleContent(f).fonts[a.i]); }
+                    if (wholeSet) { extraMaps += ` -map ${k + 1}:t?`; fontsFrom = f; }
                 } else {
                     inputSide += ` -sub_charenc UTF-8 -i "${libPathOf(f.rel)}"`;
                     extraMaps += ` -map ${k + 1}:0`;
@@ -7665,13 +7775,25 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
                 const flagsBack = storedTokens(tokensOf(f));
                 const flagsLost = tokensOf(f).filter((t) => !flagsBack.includes(t));
                 const flagText = flagsBack.length ? ` ${flagsBack.join('+')}` : '';
-                const origin = f.members.find(stillEmbedded);
-                if (origin) response.infoLog += `☒${streamTag(origin.index)} Importing ${f.rel} as a SECOND copy - the stream it was extracted from is still `
-                    + `in the file${embeddedHashes && embeddedHashes.size ? ' and its text differs' : ''}, so both will be present\n`;
+                // A bundle whose subtitle a track holds goes in only because the file is not shown to hold every font it carries (holdingOf): the subtitle
+                // goes in again with them. One whose subtitle could not be read out is not said to differ.
+                const compared = !!embeddedHashes && embeddedHashes.size > 0;
+                const subHeld = f.bundle && compared ? bundleInFile(f, embeddedHashes.values()) : null;
+                const twin = subHeld ? keptSubs.find((s) => embeddedHashes.get(s.index) === bundleContent(f).sha1) : null;
+                const origin = twin || f.members.find(stillEmbedded);
+                if (origin) {
+                    response.infoLog += `☒${streamTag(origin.index)} Importing ${f.rel} as a SECOND copy - ${twin
+                        ? `its subtitle is already in the file, but ${lacking?.length
+                            ? `not its ${fontWords(lacking)}, which go${lacking.length > 1 ? '' : 'es'} in with this second copy of the subtitle`
+                            : "its fonts could not be compared with the file's"}`
+                        : `the stream it was extracted from is still in the file${compared && (!f.bundle || subHeld === false) ? ' and its text differs' : ''}`
+                    }, so both will be present\n`;
+                }
                 if (f.members.length > 1) response.infoLog += `☑[deduplicate=${dedupeMode}] Deduplicated ${f.members.length} identical-text sidecars -> ${
                     f.rel} (${f.lang}${flagText})\n`;
                 response.infoLog += `☐Import ${f.rel} -> subtitle ${outIdx} (${langWritten(f.lang)}${flagText})`
-                    + `${restoreFonts ? ' and its bundled font attachments' : ''}\n`;
+                    + `${wholeSet || (adds.length && adds.length === bundleContent(f).fonts.length) ? ' and its bundled font attachments'
+                        : adds.length ? ` and its ${fontWords(adds)} the file lacks` : ''}\n`;
                 if (flagsLost.length) {
                     response.infoLog += `☒The ${flagsLost.join(' and ')} flag${flagsLost.length > 1 ? 's' : ''} ${logSafe(f.rel)} names ${
                         flagsLost.length > 1 ? 'are' : 'is'} lost in this import - ${unstoredText(flagsLost)}\n`;
@@ -7738,7 +7860,8 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
             meta += retagArgs(folds, keptSubs);
             const out = `${inputSide} -map 0${extraMaps} -c copy${meta}${globalMetaArg(SUB_MARKER_TAG, encodeMarkerEntries(markerFor(markList, consumed)))}`;
             // The fonts a bundle restores, as the next pass reads them: each by the codec ffmpeg names it, after every track (outputView).
-            const fontsBack = ((fontsFrom && bundleContent(fontsFrom)?.fonts) || []).map((c) => ({ codec_type: 'attachment', codec_name: c, index: -1 }));
+            const fontsBack = [...((fontsFrom && bundleContent(fontsFrom)?.fonts) || []), ...fontsBackList]
+                .map((c) => ({ codec_type: 'attachment', codec_name: c, index: -1 }));
             // The arrow is required, not stylistic: a bare .map(sidecarToStream) would hand Array.map's INDEX over as the mp4 flag.
             return commitWithExpected(out, streams.filter((s) => !removedIndices.has(s.index)).concat(toMux.map((f) => sidecarToStream(f, isMp4)), fontsBack),
                 (s) => foldedView([...folds, ...retunes], s));
