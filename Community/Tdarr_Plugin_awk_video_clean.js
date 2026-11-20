@@ -14,7 +14,7 @@ const details = () => ({
                      -Stack order: clean_and_remux first; video_clean / audio_clean / sub_worker in any order (sub_worker before video_clean when the video
                      carries closed captions); stream_ordering last. Embedded closed captions are why sub_worker goes first: re-encoding is the one thing that
                      can destroy them (see guard_captions).\n\n`,
-    Version: '3.999.102',
+    Version: '3.999.103',
     Tags: 'pre-processing,ffmpeg,video only,hevc,h265,h264,av1,configurable',
     Inputs: [
         {
@@ -318,9 +318,10 @@ const details = () => ({
                 type: 'dropdown',
                 options: ['enabled', 'disabled'],
             },
-            tooltip: `Protect a LOSSLESS or mastering-grade video source from being re-encoded: ProRes, DNxHD, CineForm, JPEG 2000, JPEG-LS, FFV1, HuffYUV,
-                    FFVHuff, MagicYUV, UtVideo, Lagarith, SheerVideo, Canopus Lossless, LCL (zlib/mszh), QuickTime/Microsoft RLE, the lossless screen- and
-                    game-capture codecs (Flash Screen Video, TechSmith TSCC, ZMBV, Fraps), and uncompressed video (raw, v210/v410/v408/v308, y41p, r210/r10k).
+            tooltip: `Protect a LOSSLESS or mastering-grade video source from being re-encoded: ProRes, ProRes RAW, APV, DNxHD, CineForm, JPEG 2000,
+                    JPEG-LS, FFV1, HuffYUV, FFVHuff, MagicYUV, UtVideo, Lagarith, SheerVideo, Canopus Lossless, LCL (zlib/mszh), QuickTime/Microsoft RLE, the
+                    lossless screen- and game-capture codecs (Flash Screen Video, TechSmith TSCC, ZMBV, Fraps), and uncompressed video (raw,
+                    v210/v410/v408/v308, y41p, r210/r10k).
                 \\n=====
                 \\nActions
                 \\n=====
@@ -2490,9 +2491,9 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     // ffmpeg encoder name per (target codec, family). null = this plugin encodes that codec on no encoder of that family (AV1: none on videotoolbox).
     // av1_vaapi and av1_amf (Linux and Windows builds) stay unused until their quality mapping is measured, as the shared AV1 emit (nativeQuality) does
     // not fit them: av1_vaapi defines no qp, so -qp is ignored and the encode runs at the encoder's default, qindex 25 of 255 - a very large file; av1_amf's
-    // qp_i/qp_p run 0-255 and it has no qp_b (FFmpeg release/7.1 vaapi_encode_av1.c and amfenc_av1.c, read 2026-11-09; jellyfin 7.1.4-3's amf patch leaves
-    // the AV1 qp options alone). An option another encoder in the build defines is a warning, not an error (jellyfin 7.1.4: hevc_videotoolbox -qp 31 exits
-    // 0), so the test encode could not catch either.
+    // qp_i/qp_p/qp_b run 0-255, not the 0-63 scale the AV1 emit writes (FFmpeg release/8.1 vaapi_encode_av1.c and jellyfin-ffmpeg 8.1.2-5's amfenc_av1.c,
+    // read 2026-11-19). An option another encoder in the build defines is a warning, not an error (jellyfin 7.1.4: hevc_videotoolbox -qp 31 exits 0), so
+    // the test encode could not catch either.
     const ENCODER_NAME = {
         hevc: { nvenc: 'hevc_nvenc', qsv: 'hevc_qsv', vaapi: 'hevc_vaapi', videotoolbox: 'hevc_videotoolbox', amf: 'hevc_amf', cpu: 'libx265' },
         h264: { nvenc: 'h264_nvenc', qsv: 'h264_qsv', vaapi: 'h264_vaapi', videotoolbox: 'h264_videotoolbox', amf: 'h264_amf', cpu: 'libx264' },
@@ -2754,11 +2755,15 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     };
 
     // Route the HDR->SDR tonemap to the GPU filter that rides the chosen encoder's device stack, keeping every node's output in the ONE consistent tonemap_*
-    // family (cuda ~= opencl ~= videotoolbox, SSIM ~0.9997 - validated on real NVIDIA/Intel/Mac hardware). CPU 'tonemapx' scores SSIM 0.976 against that family
-    // on real content (the deficit all in the V plane) and sits 0.42% behind a colourist's grade (0.9755 vs 0.9796, measured 2026-08-21 - awk-ffmpeg-test's
-    // build-facts.md); it is used only as a fallback when no GPU tonemap initialises or the encoder is software. nvenc->cuda (native, shares nvenc's driver);
-    // qsv/vaapi/amf->opencl (Intel/AMD); videotoolbox->itself. The GPU choice is probe-confirmed per node (falls back to tonemapx if e.g. the OpenCL ICD is
-    // absent). Tests inject __awkCap.tonemap.<backend>=false to force the fallback without spawning ffmpeg.
+    // family (cuda ~= opencl ~= videotoolbox, SSIM ~0.9997 - validated on real NVIDIA/Intel/Mac hardware). CPU 'tonemapx' scores SSIM 0.977 against that family
+    // on real PQ content and sits 0.49% behind a colourist's grade, the deficit mostly in the V plane (0.9748 vs 0.9796, Sol Levante, re-measured on
+    // jellyfin-ffmpeg 8.1.2 2026-11-19 by awk-ffmpeg-test's tonemap ground truth); it is used only as a fallback when no GPU tonemap initialises or the encoder
+    // is software. HLG input takes BT.2446 Method B in every one of these filters on 8.1.2 (measured on tonemapx, videotoolbox and opencl; no option turns it
+    // off): about 15% lower mean luma than jellyfin-ffmpeg 7.1.4 gave the same real HLG frames, accepted as production with no HLG grade to score it against,
+    // and tonemapx lands at SSIM 0.996 against the GPU filter there. A Dolby Vision stream over an HLG base stays in the family only because the GPU filter
+    // skips its RPU (tonemapNoRpu). nvenc->cuda (native, shares nvenc's driver); qsv/vaapi/amf->opencl (Intel/AMD); videotoolbox->itself. The GPU choice is
+    // probe-confirmed per node (falls back to tonemapx if e.g. the OpenCL ICD is absent). Tests inject __awkCap.tonemap.<backend>=false to force the fallback
+    // without spawning ffmpeg.
     const TONEMAP_BACKEND = { videotoolbox: 'videotoolbox', nvenc: 'cuda', qsv: 'opencl', vaapi: 'opencl', amf: 'opencl', cpu: 'cpu' };
     const resolveTonemapBackend = ({ family, otherArguments }) => {
         const base = TONEMAP_BACKEND[family] || 'cpu';
@@ -3567,7 +3572,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     // so one CPU scale filter and -pix_fmt path work uniformly across families; VAAPI is the exception - it needs its frames uploaded, so it carries an
     // explicit device (the candidate's render node) + format,hwupload filter.
     const buildVideoArgs = ({ family, encoderName, device, targetCodec, qNorm, speed, want10Bit, willDownscale, outHeight, dstContainer, file, srcCodec,
-        tonemap, tonemapBackend, tonemapSetparams, preserveDv, preserveDvNoBase, deintFilter, dropCaptions, sliceDecode, oddSize }) => {
+        tonemap, tonemapBackend, tonemapSetparams, tonemapNoRpu, preserveDv, preserveDvNoBase, deintFilter, dropCaptions, sliceDecode, oddSize }) => {
         const vaDevice = device || VAAPI_DEVICE;
         const { getNvenc10BitFormatArg } = require('../methods/nvdecPreset');
         const qualityArg = nativeQuality(targetCodec, family, qNorm);
@@ -3582,7 +3587,8 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         const outFmt = want10Bit ? 'p010le' : 'nv12';
         const useGpuTm = tonemap && tonemapBackend !== 'cpu';
         const cpuTonemap = 'tonemapx=tonemap=bt2390:transfer=bt709:matrix=bt709:primaries=bt709:range=tv';
-        const gpuIsland = `format=p010le,hwupload,tonemap_${tonemapBackend}=${GPU_TONEMAP_OPTS}${outFmt},hwdownload,format=${outFmt}`;
+        const gpuTmOpts = `${tonemapNoRpu ? 'apply_dovi=0:' : ''}${GPU_TONEMAP_OPTS}`;   // tonemapNoRpu: see where the caller sets it
+        const gpuIsland = `format=p010le,hwupload,tonemap_${tonemapBackend}=${gpuTmOpts}${outFmt},hwdownload,format=${outFmt}`;
         const tmDevice = `-init_hw_device ${tonemapBackend}=tm -filter_hw_device tm`;   // single-device families: the island replaces any hwaccel decode
         const pushTonemap = (fmt) => {   // the tonemap island (GPU) or tonemapx (CPU), then an optional trailing format filter; the downscale is NOT here
             if (tonemap) vf.push(tonemapSetparams + (useGpuTm ? gpuIsland : cpuTonemap));
@@ -3617,7 +3623,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         } else if (family === 'vaapi') {
             if (useGpuTm) {   // two devices: opencl tonemaps, frames download to software, then re-upload to vaapi for the encoder (proven on Intel)
                 inputSide = `-init_hw_device opencl=ocl -init_hw_device vaapi=va:${vaDevice}`;
-                vf.push(`${tonemapSetparams}format=p010le,hwupload=derive_device=opencl,tonemap_opencl=${GPU_TONEMAP_OPTS}${outFmt}`
+                vf.push(`${tonemapSetparams}format=p010le,hwupload=derive_device=opencl,tonemap_opencl=${gpuTmOpts}${outFmt}`
                     + `,hwdownload,format=${outFmt},hwupload=derive_device=vaapi`);
             } else {
                 inputSide = `-vaapi_device ${vaDevice}`;
@@ -3941,8 +3947,10 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     // LOSSY second generation, and the remote-desktop family (rscc, mwsc, rasc, srgc, scpr, vmnc, mss1/mss2/msa1) is recorder-internal rather than a library
     // file, several of them lossy hybrids in any case.
     // The uncompressed rows include the Avid Media Composer (avui, avrp), QuickTime (012v, yuv4) and capture-card (m101, frwu, targa_y216) layouts.
-    const LOSSLESS_VIDEO_CODECS = ['ffv1', 'huffyuv', 'ffvhuff', 'hymt', 'magicyuv', 'utvideo', 'lagarith', 'sheervideo', 'prores', 'dnxhd', 'cfhd',
-        'cllc', 'zlib', 'mszh', 'jpeg2000', 'jpegls', 'loco', 'vble', 'ylc', 'zerocodec',
+    // prores_raw (Apple's camera RAW) and apv (Samsung's Advanced Professional Video, a mezzanine/camera intra codec) sit beside prores: jellyfin-ffmpeg
+    // 8.1.2 decodes both and names them so (ffprobe: apv for a real APV stream in .apv, mkv, mp4 and mov; prores_raw for a mov aprn track, 2026-11-19).
+    const LOSSLESS_VIDEO_CODECS = ['ffv1', 'huffyuv', 'ffvhuff', 'hymt', 'magicyuv', 'utvideo', 'lagarith', 'sheervideo', 'prores', 'prores_raw', 'apv',
+        'dnxhd', 'cfhd', 'cllc', 'zlib', 'mszh', 'jpeg2000', 'jpegls', 'loco', 'vble', 'ylc', 'zerocodec',
         'qtrle', 'msrle', 'flashsv', 'flashsv2', 'tscc', 'zmbv', 'fraps',
         'rawvideo', 'v210', 'v210x', 'v410', 'v408', 'v308', 'y41p', 'r210', 'r10k', '012v', 'avrp', 'avui', 'bitpacked', 'yuv4', 'm101', 'frwu',
         'targa_y216'];
@@ -4382,12 +4390,12 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         const vividAlsoNames = [dvSignal ? dvLabel : '', isHdr10Plus ? 'HDR10+ layer' : ''].filter(Boolean).join(' and the ');
         const vividAlso = vividAlsoNames ? `, so the ${vividAlsoNames} alongside it stays too` : '';
 
-        // Lossless dynamic-HDR strip eligibility, shared by hdr_cleanup_only and the no-real-transcode strip path: a no-base DV, any HDR
-        // Vivid, a DV signal on a codec dovi_rpu refuses, an HDR10+ layer with nothing else strippable, and a container whose muxer
-        // refuses the codec even on a copy all have no lossless path (skip); otherwise strip. The skip messages are built HERE so they
-        // cannot drift between the two callers - each passes only its own two advice fragments. Vivid is tested ahead of every strippable
-        // layer on purpose: no filter here removes a CUVA block, so stripping any other layer would leave the file still dynamic-HDR while
-        // the log reported a completed strip - the one case where a partial strip is worse than none, because nothing about it converges.
+        // Lossless dynamic-HDR strip eligibility, shared by hdr_cleanup_only and the no-real-transcode strip path: a no-base DV, any HDR Vivid, a DV signal
+        // on a codec dovi_rpu refuses, an HDR10+ layer with nothing else strippable, a container whose muxer refuses the codec even on a copy, and an in-band
+        // HEVC into Matroska all have no lossless path (skip); otherwise strip. The skip messages are built HERE so they cannot drift between the two callers -
+        // each passes only its own two advice fragments. Vivid is tested ahead of every strippable layer on purpose: no filter here removes a CUVA block, so
+        // stripping any other layer would leave the file still dynamic-HDR while the log reported a completed strip - the one case where a partial strip is
+        // worse than none, because nothing about it converges.
         const tryLosslessStrip = (tonemapAdvice, reencodeAdvice) => {
             const head = `☒${pTag}[hdr_mode=strip_dynamic] `;
             if (dvNoBaseLayer) { return skip(`${head}${dvLabel} has no HDR10 base layer - can't strip losslessly; ${tonemapAdvice}\n`); }
@@ -4422,6 +4430,17 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
             // would exit 234 on every requeue with only ffmpeg's message. A benign skip leaves the file untouched instead, as the transcode path does.
             const copyRefused = copyRefusedSkipLine(dstContainer, [primary], '[hdr_mode=strip_dynamic]');
             if (copyRefused) return skip(copyRefused);
+            // An HEVC stream whose hvcC holds no parameter sets (HVCC_HEADER_BYTES: they ride in-band, as in every mkv made from Dolby's own mp4s, which
+            // clean_and_remux's default remux writes) takes no bitstream filter into Matroska: the strip exits 183 at header write ("Could not write header
+            // ... Invalid data found") on every requeue, and so did every filter and chain tried (hevc_metadata, hevc_mp4toannexb, extract_extradata,
+            // dump_extra), while a plain copy runs (jellyfin-ffmpeg 8.1.2, 2026-11-19). Into mp4 clean_and_remux rebuilds the hvcC from the first keyframe,
+            // the strip there runs, and a later Matroska copy keeps the rebuilt hvcC, so the line names that route. An absent size is not read as in-band.
+            const hvccBytes = Number(primary.extradata_size);
+            if (isMatroskaFamily(dstContainer) && srcCodecName === 'hevc' && hvccBytes > 0 && !(hvccBytes > HVCC_HEADER_BYTES)) {
+                return skip(`${head}${dynLabel} has no lossless strip path in Matroska here: this HEVC stream carries its parameter sets in-band, and ffmpeg`
+                    + ` writes no bitstream-filtered copy of it into Matroska - left untouched; remux it to mp4 first (clean_and_remux container=mp4),`
+                    + ` where the strip runs${reencodeAdvice}\n`);
+            }
             return emitLosslessStrip();
         };
         // ====== END LOSSLESS STRIP EMIT ======
@@ -4613,6 +4632,12 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         const tonemapSetparams = (tonemap && !HDR_TRANSFERS.includes(srcXfer))
             ? `setparams=color_trc=${inferredHdrCurve}:color_primaries=bt2020:colorspace=bt2020nc,`
             : '';
+        // A Dolby Vision stream over an HLG base (DOVI compat id 4: an iPhone Profile 8.4, or an AV1 10.4) tonemaps from that base alone, so every node
+        // renders it alike: the GPU tonemap_* filters apply the RPU by default, while tonemapx renders a Profile 8.4 stream the same with and without it, and
+        // on a real iPhone 8.4 clip a CPU node came out about 23% darker in mean luma than a GPU node (SSIM 0.956), against SSIM 0.998 with apply_dovi=0 on
+        // the GPU filter (jellyfin-ffmpeg 8.1.2, 2026-11-19). Profile 5 and every PQ-base DV keep the RPU: Profile 5 has no other picture to tonemap.
+        // Reachable only with hdr_mode=tonemap_sdr and guard_dv=disabled, since guard_dv keeps a DV file's RPU through a libx265 re-encode instead.
+        const tonemapNoRpu = tonemap && !!dovi && dovi.compatId === 4;
 
         // Resolve the codec trigger + final target codec. depth is a PARAMETER (never a trigger); downscale, tonemap and interlace repair are triggers in
         // both actions.
@@ -5204,7 +5229,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
                 const tm0 = tonemap ? tonemapBackendFor(c.family) : null;
                 const build = (tonemapBackend) => buildVideoArgs({ family: c.family, encoderName: c.encoderName, device: c.device, targetCodec: targetCodecName,
                     qNorm, speed, want10Bit, willDownscale, outHeight, dstContainer, file, srcCodec: srcCodecName, tonemap, tonemapBackend, tonemapSetparams,
-                    preserveDv, preserveDvNoBase, deintFilter: resolveDeintFilter(), dropCaptions: ccExported, sliceDecode,
+                    tonemapNoRpu, preserveDv, preserveDvNoBase, deintFilter: resolveDeintFilter(), dropCaptions: ccExported, sliceDecode,
                     oddSize: srcWidth % 2 === 1 || srcHeight % 2 === 1 });
                 let enc = build(tm0);
                 if (!canTest) return { ok: true, enc, tm: tm0, tmWhy: '', mem };
@@ -5658,10 +5683,11 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
                 if (fixed) return fixed;
                 // ffmpeg rebases each input on its OWN format start, so once the job has dropped the original's earliest-starting stream (audio_clean first,
                 // a timed poster track) this file was re-zeroed and the original was not, and the restored video lands off this file's other streams by
-                // exactly that rebasing. Read on a stream both files share (sharedAudio), it leaves the encode's own start delay out, and anything past
+                // exactly that rebasing. Read on a stream both files share (sharedAudio), it leaves the video's own start out, and anything past
                 // ANCHOR_TOLERANCE_S is refused: an mkv whose dropped audio led the kept streams by 70 ms restored 70 ms out of step at 24 fps - inside two
                 // frames, so a tolerance of two frames of the video's own delta would have passed it. With no stream to share, the video's delta stands in,
-                // within one frame (an encode's own reorder delay measured ~21 ms at 24 fps).
+                // within one frame of margin: no encoder measured delays its own start in Matroska (libx265, libx264 with B-frames, hevc_videotoolbox and
+                // libsvtav1 all start at 0 on jellyfin-ffmpeg 8.1.2, 2026-11-19).
                 const startOf = (v) => (v === undefined || v === null || String(v).trim() === '' ? NaN : Number(v));
                 const sinceStart = (s, format) => startOf(s.start_time) - startOf(format?.start_time);
                 const offMs = (d) => `the video would land ${Math.round(Math.abs(d) * 1000)} ms off the other streams' timing`;
