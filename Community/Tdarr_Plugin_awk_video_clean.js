@@ -14,7 +14,7 @@ const details = () => ({
                      -Stack order: clean_and_remux first; video_clean / audio_clean / sub_worker in any order (sub_worker before video_clean when the video
                      carries closed captions); stream_ordering last. Embedded closed captions are why sub_worker goes first: re-encoding is the one thing that
                      can destroy them (see guard_captions).\n\n`,
-    Version: '3.999.106',
+    Version: '3.999.107',
     Tags: 'pre-processing,ffmpeg,video only,hevc,h265,h264,av1,configurable',
     Inputs: [
         {
@@ -5302,8 +5302,8 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
                 const cc = detectCaptions();
                 if (cc.unknown) {
                     captionGate = 'off';
-                    captionLines.push(`☒${pTag}[guard_captions=enabled] Could not check for closed captions on this node (no ffprobe`
-                        + ` beside ffmpeg) - continuing without the protection\n`);
+                    captionLines.push(`☒${pTag}[guard_captions=enabled] Could not check for closed captions (the caption probe gave no answer)`
+                        + ' - continuing without the protection\n');
                 } else if (cc.present && targetCodecName === 'av1') {
                     captionGate = 'off';
                     captionLines.push(`☒${pTag}[codec=${codec}][guard_captions=enabled] Closed captions found by ${cc.via}, and no AV1`
@@ -5350,12 +5350,16 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
                 let tmWhy = '';
                 // A GPU tonemap island is a second device the one-frame tonemap probe cannot fully prove (vaapi's two-device chain, say), so before an encoder
                 // is dropped for it, the same encoder is tried once with the CPU tonemap - about 0.8x the speed, against an order of magnitude for libx265.
+                // The file can be the cause: a Dolby Vision on its IPT-C2 matrix (Profile 20) fails the GPU chain in every mid-file window, since the
+                // accurate seek's trim heads the filter graph and ffmpeg converts to the island's p010le ahead of the colour stamp, where swscale cannot read
+                // ipt-c2 (exit 178 on jellyfin-ffmpeg 8.1.2, videotoolbox and OpenCL). The chain runs from the start, as the encode does, and under
+                // -noaccurate_seek, which no window takes: every encoder's windows are measured on the accurate seek.
                 if ((t.outcome === 'fail' || t.outcome === 'stall') && t.why !== 'killed' && tonemap && tm0 !== 'cpu' && !logOnly) {
                     const enc2 = build('cpu');
                     const t2 = runOne(enc2);
                     if (t2.outcome === 'pass' || t2.outcome === 'slow' || t2.outcome === 'source') {
                         notes.push(testLine(c, t, isCpu, ' - retrying it with the CPU tonemap'));
-                        enc = enc2; t = t2; tm = 'cpu'; tmWhy = 'the GPU tonemap failed in a test encode on this node';
+                        enc = enc2; t = t2; tm = 'cpu'; tmWhy = 'the GPU tonemap failed in a test encode';
                     }
                 }
                 if (t.outcome === 'source') {
@@ -5520,8 +5524,8 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
             response.infoLog += pick.captionLines.join('') + ccDropLine() + pick.notes.join('') + pick.memLines.join('');
             if (tonemap && tonemapBackend === 'cpu') {
                 // A CPU encode never asks for the node's GPU tonemap (the backend follows the encoder family), so only a hardware encode whose tonemap probe
-                // or test encode failed may blame the node; otherwise name what put the encode on the CPU. guard_dv needs no arm: it suppresses tonemap_sdr
-                // outright.
+                // failed blames the node, and one whose GPU tonemap failed a test encode names the test (judgeCandidate: the file can be the cause); otherwise
+                // name what put the encode on the CPU. guard_dv needs no arm: it suppresses tonemap_sdr outright.
                 const [why, tag] = sel.family !== 'cpu' ? [pick.tmWhy || 'no GPU tonemap available on this node', '']
                     : pick.captionForced ? ['the encode was forced onto the CPU to keep the closed captions', '[guard_captions=enabled]']
                         : encoderOpt === 'cpu' ? ['the encode is pinned to the CPU encoder', '[method_encoder=cpu]']
@@ -5746,7 +5750,8 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         const emitSavingsVerdict = () => {
             // The original's own mediaInfo, joined by mediaInfoFor's rule (StreamOrder = the stream's index, never Menu): mediaInfoFor reads THIS file's.
             const origTracks = Array.isArray(origLib.mediaInfo?.track) ? origLib.mediaInfo.track : [];
-            const origMi = origPrimary && origTracks.find((t) => t['@type'] !== 'Menu' && Number(t.StreamOrder) === origPrimary.index);
+            // {} where the original's has no such track, never undefined, which the colour helpers would default to this file's track.
+            const origMi = (origPrimary && origTracks.find((t) => t['@type'] !== 'Menu' && Number(t.StreamOrder) === origPrimary.index)) || {};
             const origFps = origPrimary ? fracOf(origPrimary.avg_frame_rate) : 0;
             // The first audio stream of this file with a counterpart in the original - the same codec, language and channel count - as { cache, origs },
             // origs being EVERY original stream with that key, or null. The job may have dropped one of several same-key tracks, and which one survived
@@ -5930,7 +5935,9 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
             const carried = carriedFor(restored);
             const writtenTag = plan ? plan.args && (plan.keep || plan.want) : qtFourcc(origCodec);
             const restoredRead = { ...origCopied, codec_tag_string: writtenTag || origPrimary.codec_tag_string, index: -1 };
-            response.infoLog += dvCopyLossLine(dstContainer, [{ ...restoredRead, index: primary.index }]);
+            // Its loss line is judged detached as well - at the primary's index, the colour helpers would fill what the original lacks from THIS file's
+            // track - and carries the primary's tag.
+            response.infoLog += dvCopyLossLine(dstContainer, [restoredRead]).replace(streamTag(restoredRead.index), streamTag(primary.index));
             response.infoLog += `☑Expected results: ${summariseStream(dvCopyReadBack(dstContainer, restoredRead))}${mappedFor(restored)
                 .filter((s) => !isPrimary(s)).map((s) => summariseStream(movLangReadBack(dstContainer, dvCopyReadBack(dstContainer, enrichStream(carried(s))))))
                 .join('')}\n`;

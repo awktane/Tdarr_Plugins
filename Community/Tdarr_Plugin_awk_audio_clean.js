@@ -15,7 +15,7 @@ const details = () => ({
                   closed captions); stream_ordering last.\n\n
                   Because it can delete and re-encode audio, set the options deliberately - this can be destructive, especially with incorrectly
                   tagged audio tracks`,
-    Version: '4.999.111',
+    Version: '4.999.112',
     Tags: 'pre-processing,ffmpeg,audio_only,configurable',
     Inputs: [
         {
@@ -362,9 +362,10 @@ const details = () => ({
                 \\ndialogue - the same fold as an explicit Lo/Ro matrix, identical to default on 5.1, 7.1 and every layout without a front
                 left/right-of-centre pair or top back, top side or top centre speakers. Where a layout has them, dialogue brings that pair in at -3 dB
                 where default keeps it at full level, and those top speakers 3 dB louder than default, which sends them through the speaker beneath.
-                \\nA track whose speakers dialogue cannot name - no stored layout, an aac layout only MediaInfo reads, or a downmix (DL/DR) pair - takes
-                the default fold. Either fold ends in a peak limiter at -2 dBFS, so a hot surround mix cannot clip on the way down; it acts only on the
-                peaks, costing under 1 LU of loudness on the hottest mixes.`,
+                \\nA track whose speakers dialogue cannot name takes the default fold: one with no stored layout, an aac layout only MediaInfo reads, or a
+                speaker the Lo/Ro matrix has no gain for, such as a downmix (DL/DR), surround-direct, side-surround or top-surround pair. Either fold ends
+                in a peak limiter at -2 dBFS, so a hot surround mix cannot clip on the way down; it acts only on the peaks, costing under 1 LU of loudness
+                on the hottest mixes.`,
         },
         {
             name: 'guard_lossless',
@@ -3449,7 +3450,8 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     const containerRefusesAudio = (codec) => Object.prototype.hasOwnProperty.call(AUDIO_CONTAINER_REFUSES, dstContainer)
         && AUDIO_CONTAINER_REFUSES[dstContainer].includes(aacFamily(codec));
     // The words every wall line shares: what this container refuses, and the ways out - a codec it holds, where one is left (.mxf holds none of them). An
-    // `adds` operation on a .flv has the remux alone: in any codec the track it adds meets the second-track wall (secondTrackWalled).
+    // `adds` operation on a .flv - an add, or a replace a guard turns into one - has the remux alone: in any codec the track it adds meets the
+    // second-track wall (secondTrackWalled).
     const wallText = (codec) => `a .${dstContainer} file cannot hold ${aacFamily(codec)} audio`;
     const REMUX_WAY = 'remux it to mkv or mp4 first (clean_and_remux does that)';
     const wallRemedy = (setting, adds = false) => {
@@ -4395,7 +4397,11 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         // How far under the preset's TP an upward trim may lift the peak, and where its limiter holds it (dB). A limiter at TP itself packs the peaks at the
         // ceiling, and the encoders then overshoot it further than they overshoot the untrimmed correction: measured on jellyfin-ffmpeg 7.1.4 on a 160 s
         // pink-noise clip whose trial landed at -16.95 LUFS / -1.46 dBTP, at TP ac3 224k wrote +0.02 dBTP (untrimmed -0.53) and native aac 256k -0.49 (-0.90);
-        // 0.5 dB under, every encoder wrote a lower peak than untrimmed (ac3 224k -0.72, 320k -1.18, aac -1.25, aac_at -1.69).
+        // 0.5 dB under, every encoder wrote a lower peak than untrimmed (ac3 224k -0.72, 320k -1.18, aac -1.25, aac_at -1.69). libopus on jellyfin-ffmpeg
+        // 8.1.2, over 90 corrections of six real tracks at two rates each: every limited trim decoded under full scale (at most -0.49 dBFS), 43 of 46 at or
+        // under the untrimmed peak (3 up to 0.29 dB over it). A 3 s hot fold decoded over full scale either way: trimmed +0.30 dBFS, which a 1.0 dB margin
+        // would hold (-0.17), and untrimmed +0.32, which no trim margin reaches - libopus overshoots the correction's own TP there (its corpus overshoot of
+        // the PCM peak was -0.25 to +1.50 dB).
         const LOUDNORM_TRIM_PEAK_MARGIN_DB = 0.5;
         // Shape of a measured value: minus/digits/dot only, the %.2f form the real binary emits ('-21.75', '0.00', '-70.00'). Tested on String(val).
         const LOUDNORM_MEASURED_SHAPE = /^-?\d+(?:\.\d+)?$/;
@@ -4647,8 +4653,9 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
             // What is written still differs from target by the limiter's own cost (0.17-0.24 LU on synthetic edge and dense tracks, at most 0.02 on real
             // film) and encoder drift, whose sign depends on the track: on jellyfin-ffmpeg 8.1.2, native aac wrote a 180 s stereo film track 0.13 LU louder
             // and 0.5 LU wider than its trial at 256k (0.29 / 1.4 at 128k) and aac_at 0.07 quieter, but the 5.1 film above 0.33 LU quieter at 512k with its
-            // range unchanged; ac3 stayed within 0.1 LU of its trial on five real tracks and 0.34 on a 16 s clip, eac3 and libopus within 0.05. Native aac
-            // 5.1 at 96k-256k lands 0.4 to 1.1 LU over target (worst 1.10, at 96k).
+            // range unchanged; libopus within 0.03 LU of its trial over 90 corrections of six real tracks, bar a 5.1 at 131k (0.44 LU quieter at worst). On
+            // 7.1.4 ac3 stayed within 0.1 LU of its trial on five real tracks and 0.34 on a 16 s clip, and eac3 within 0.05. Native aac 5.1 at 96k-256k lands
+            // 0.4 to 1.1 LU over target (worst 1.10, at 96k).
             return { filter: best.filter, changed: true, measured: true };
         };
 
@@ -5263,21 +5270,23 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
                 // One 6ch per language, from its best >6ch source. A guarded source (guardBlocks) is never replaced in place, so 'replace' becomes 'add'
                 // for it.
                 const sixWanted = downmixToSix !== 'disabled' && ffstreamChannels > 6 && !hasSixForLang(ffstreamRegionKey);
+                // A .flv holds one audio track, so where downmix_to_stereo replaces this source the stereo is the track that stays and no 5.1 is made in
+                // place: unguarded, the stereo is folded straight from the source below - one lossy generation in one pass, not a 5.1 written here and
+                // replaced the next pass - and the 5.1's walls name the remux alone.
+                const stereoTakesFlv = dstContainer === 'flv' && downmixToStereo === 'replace' && !hasStereoForLang(ffstreamRegionKey)
+                    && !containerRefusesAudio(codecStereo);
                 if (sixWanted && containerRefusesAudio(codecSurround)) {
                     skipDone += `☒${streamTag(ffstream.index)}[downmix_to_six=${downmixToSix}][codec_surround=${codecSurround}] Not making a 5.1 - `
-                        + `${wallText(codecSurround)}; ${wallRemedy('codec_surround', downmixToSix === 'add')}\n`;
+                        + `${wallText(codecSurround)}; ${wallRemedy('codec_surround', downmixToSix === 'add' || stereoTakesFlv
+                            || guardBlocks(ffstream, codecSurround, 6, ffstreamChannels))}\n`;
                     walledOps += 1;
                 } else if (sixWanted && layoutUnplaceable(ffstream)) {
                     skipDone += unplaceableSkip(ffstream, `downmix_to_six=${downmixToSix}`, 'Not making a 5.1');
                 } else if (sixWanted) {
                     const sixMode = (downmixToSix === 'replace' && guardBlocks(ffstream, codecSurround, 6, ffstreamChannels)) ? 'add' : downmixToSix;
-                    // A .flv holds one audio track, so where downmix_to_stereo replaces this source as well the stereo is the track that stays: it is folded
-                    // straight from the source below, one lossy generation in one pass, rather than from a 5.1 written here and replaced the next pass.
-                    const stereoTakesIt = dstContainer === 'flv' && sixMode === 'replace' && downmixToStereo === 'replace'
-                        && !hasStereoForLang(ffstreamRegionKey) && !containerRefusesAudio(codecStereo)
-                        && !guardBlocks(ffstream, codecStereo, 2, ffstreamChannels);
 
-                    if (stereoTakesIt) {
+                    // An unguarded 5.1 replace leaves the stereo replace unguarded too: the guards judge every downmix of a track alike (guardBlocks).
+                    if (sixMode === 'replace' && stereoTakesFlv) {
                         skipDone += `☒${streamTag(ffstream.index)}[downmix_to_six=replace][downmix_to_stereo=replace] Not making a 5.1 - a .flv file holds `
                             + 'one audio track, and downmix_to_stereo replaces this one with a stereo\n';
                     } else if (sixMode === 'replace' && !modifiedAudioIdx.has(outputAudioIdx)) {
@@ -5291,7 +5300,8 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
                         convert = true;
                     } else if (sixMode === 'add') {
                         appendSix(ffstream, srcAudioIdx, ffstreamCodec, srcRateStr, ffstreamRegionKey,
-                            downmixToSix === 'replace' ? ` (the source is kept - ${guardTriple()})` : '', { guarded: downmixToSix === 'replace' });
+                            downmixToSix === 'replace' ? ` (the source is kept - ${guardTriple()})` : '',
+                            { guarded: downmixToSix === 'replace' && !stereoTakesFlv });
                     }
                 }
                 // ====== END DOWNMIX TO 6 CHANNELS ======
@@ -5306,7 +5316,8 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
                 const stereoWanted = downmixToStereo !== 'disabled' && ffstreamChannels > 2 && !hasStereoForLang(ffstreamRegionKey);
                 if (stereoWanted && containerRefusesAudio(codecStereo)) {
                     skipDone += `☒${streamTag(ffstream.index)}[downmix_to_stereo=${downmixToStereo}][codec_stereo=${codecStereo}] Not making a stereo - `
-                        + `${wallText(codecStereo)}; ${wallRemedy('codec_stereo', downmixToStereo === 'add')}\n`;
+                        + `${wallText(codecStereo)}; ${wallRemedy('codec_stereo', downmixToStereo === 'add'
+                            || guardBlocks(ffstream, codecStereo, 2, ffstreamChannels))}\n`;
                     walledOps += 1;
                 } else if (stereoWanted && layoutUnplaceable(ffstream)) {
                     skipDone += unplaceableSkip(ffstream, `downmix_to_stereo=${downmixToStereo}`, 'Not making a stereo');

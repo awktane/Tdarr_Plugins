@@ -32,7 +32,7 @@ const details = () => ({
                      -Includes option to attempt to recover damaged or corrupted files by removing corrupt frames and fixing timestamps\n\n
                      -Embedded fonts are kept while a styled subtitle that uses them (ASS/SSA) survives, and removed once orphaned. Unidentifiable
                          attachments are left untouched on mkv, and dropped for an mp4 target (which cannot carry any attachment).\n\n`,
-    Version: '4.999.103',
+    Version: '4.999.104',
     Tags: 'pre-processing,ffmpeg,configurable',
     Inputs: [
         {
@@ -4464,6 +4464,9 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
 
                 // mkv: mov_text is a QuickTime-only format that most players won't render in mkv — convert to srt. The LEGACY_TEXT_SUBS formats have NO
                 //      Matroska CodecID either, so a bare -c copy would fail the whole remux — ffmpeg decodes them as text, so they convert to srt too.
+                //      An mp4 whose audio opens on its encoder priming (under the edit list) comes out with every stream later by it, the cues and the
+                //      picture alike, since Matroska holds no negative timestamp - aac 21 ms at 48 kHz and 23 ms at 44.1 kHz, ac3 5 ms; opus, no audio, or
+                //      a copy into mp4 moves nothing. Each cue keeps its place against the picture (measured on jellyfin-ffmpeg 8.1.2).
                 //      mkv keeps subrip/ass/ssa/webvtt/text + the bitmap codecs (hdmv_pgs_subtitle, dvd_subtitle, dvb_subtitle, hdmv_text_subtitle)
                 //      natively; xsub has no CodecID and is not decodable text, so it is dropped above (alwaysDropSubs).
                 // mp4: only mov_text is natively supported, so every decodable text codec converts to it — subrip/srt/ass/ssa/webvtt/text plus
