@@ -14,7 +14,7 @@ const details = () => ({
                      -Stack order: clean_and_remux first; video_clean / audio_clean / sub_worker in any order (sub_worker before video_clean when the video
                      carries closed captions); stream_ordering last. Embedded closed captions are why sub_worker goes first: re-encoding is the one thing that
                      can destroy them (see guard_captions).\n\n`,
-    Version: '3.999.105',
+    Version: '3.999.106',
     Tags: 'pre-processing,ffmpeg,video only,hevc,h265,h264,av1,configurable',
     Inputs: [
         {
@@ -2465,13 +2465,47 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     // otherArguments.__awkCap. Wherever it is present NOTHING spawns: a missing key reads as no answer, never as a reason to probe the real node.
     const injectedCap = otherArguments && otherArguments.__awkCap;
 
-    // #region SHARED helpers (3 sections: ffmpeg path … preset path safety)
+    // #region SHARED helpers (4 sections: ffmpeg path … preset path safety)
     // ===== SHARED [audio_clean, clean_and_remux, stream_ordering, sub_worker, video_clean]: ffmpeg path =====
     // -=-=-= ffmpegPathOf [all five] =-=-=-
     // The node's ffmpeg: Tdarr hands a classic plugin otherArguments.ffmpegPath, and the bare name - a PATH lookup - stands in when it supplied none. Every
     // ffmpeg spawn in the five plugins resolves the binary here, so a change to how it is found reaches all of them at once.
     const ffmpegPathOf = (otherArgs) => String(otherArgs?.ffmpegPath || 'ffmpeg');
     // ===== END SHARED: ffmpeg path =====
+
+    // ===== SHARED [clean_and_remux, sub_worker, video_clean]: ffprobe path =====
+    // -=-=-= deriveFfprobePath  [clean_and_remux, sub_worker, video_clean] =-=-=-
+    // The node's ffprobe. Tdarr hands a plugin otherArguments.ffmpegPath and nothing else, and it is not always a path to a file named ffmpeg: Tdarr's Linux
+    // Docker image hands the bare command 'tdarr-ffmpeg', a PATH link into the jellyfin-ffmpeg install, whose ffprobe sits beside the REAL binary - a name test
+    // accepting only 'ffmpeg' leaves every Docker node without an ffprobe read (guard_captions never protects there). It is the ffmpeg name with 'ffmpeg' in
+    // the FINAL component swapped for 'ffprobe' (ffmpeg -> ffprobe, tdarr-ffmpeg -> tdarr-ffprobe, ffmpeg.exe -> ffprobe.exe), looked for beside the path as
+    // given (a bare command resolved through PATH first) and then beside the target it links to. Only the final component: the production path carries 'ffmpeg'
+    // as a DIRECTORY too (.../assets/app/ffmpeg/darwin_arm64/ffmpeg). A name with no 'ffmpeg' in it, or a derived file that is not there, gives '' - never
+    // ffmpeg itself, which run with ffprobe's arguments would misreport the failure as an unreadable file. Every caller reads '' as "unknown".
+    const deriveFfprobePath = (ffmpegPath) => {
+        const given = String(ffmpegPath || '').trim();
+        if (!given) return '';
+        const pathMod = require('path');
+        const isFile = (p) => { try { return fs.statSync(p).isFile(); } catch (e) { return false; } };
+        const token = 'ffmpeg';   // the part of the final component swapped for 'ffprobe'
+        const swap = (p) => {
+            const cut = Math.max(p.lastIndexOf('/'), p.lastIndexOf('\\'));
+            const base = p.slice(cut + 1);
+            const at = base.toLowerCase().lastIndexOf(token);
+            return at < 0 ? '' : `${p.slice(0, cut + 1)}${base.slice(0, at)}ffprobe${base.slice(at + token.length)}`;
+        };
+        let resolved = given;
+        if (!/[\\/]/.test(given)) {   // a bare command is a PATH lookup, so resolve it the way the OS would
+            const exts = process.platform === 'win32' ? ['', ...String(process.env.PATHEXT || '.EXE').split(';').filter(Boolean)] : [''];
+            const dirs = String(process.env.PATH || '').split(pathMod.delimiter).filter(Boolean);
+            resolved = dirs.flatMap((d) => exts.map((x) => pathMod.join(d, given + x))).find(isFile) || '';
+            if (!resolved) return '';
+        }
+        const candidates = [swap(resolved)];
+        try { candidates.push(swap(fs.realpathSync(resolved))); } catch (e) { /* an unresolvable link leaves the first candidate only */ }
+        return candidates.find((c) => c && isFile(c)) || '';
+    };
+    // ===== END SHARED: ffprobe path =====
 
     // ===== SHARED [clean_and_remux, stream_ordering, video_clean]: recovered marker vocabulary =====
     // -=-=-= RECOVERED_TAG  [clean_and_remux, stream_ordering, video_clean] =-=-=-
@@ -3811,7 +3845,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
 
     // #region SHARED helpers (3 sections: closed-caption probe … video fingerprint)
     // ===== SHARED [sub_worker, video_clean]: closed-caption probe =====
-    // -=-=-= A53 probe constants / deriveFfprobePath / probeA53Captions  [sub_worker, video_clean] =-=-=-
+    // -=-=-= A53 probe constants / probeA53Captions  [sub_worker, video_clean] =-=-=-
     // Closed captions are not a stream. They ride INSIDE the video bitstream as A53/EIA-608 SEI, so no stream list mentions them and nothing
     // short of a decode-side probe can see them - which is also why a re-encode is the one operation that can destroy them. ffprobe's
     // -analyze_frames decodes a BOUNDED window of frames and sets the stream's closed_captions field from the caption side data it meets, at
@@ -3820,37 +3854,6 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     // caption-FREE file the subtitle output never ends, so ffmpeg decodes the whole file hunting packets that never arrive.
     const A53_PROBE_TIMEOUT_MS = 120000;
     const A53_PROBE_FRAMES = 400;   // captions are sparse, and a programme's opening is often silent; 400 frames spans enough to decide
-
-    // Tdarr hands a plugin otherArguments.ffmpegPath and nothing else, and it is not always a path to a file named ffmpeg: Tdarr's Linux Docker image hands
-    // the bare command 'tdarr-ffmpeg', a PATH link into the jellyfin-ffmpeg install, whose ffprobe sits beside the REAL binary - a name test accepting only
-    // 'ffmpeg' leaves every Docker node without a caption probe, so guard_captions never protects there. The probe is the ffmpeg name with 'ffmpeg' in the
-    // FINAL component swapped for 'ffprobe' (ffmpeg -> ffprobe, tdarr-ffmpeg -> tdarr-ffprobe, ffmpeg.exe -> ffprobe.exe), looked for beside the path as
-    // given (a bare command resolved through PATH first) and then beside the target it links to. Only the final component: the production path carries
-    // 'ffmpeg' as a DIRECTORY too (.../assets/app/ffmpeg/darwin_arm64/ffmpeg). A name with no 'ffmpeg' in it, or a derived file that is not there, gives ''
-    // - never ffmpeg itself, which run with ffprobe's arguments would misreport the failure as an unreadable file. Every caller reads '' as "unknown".
-    const deriveFfprobePath = (ffmpegPath) => {
-        const given = String(ffmpegPath || '').trim();
-        if (!given) return '';
-        const pathMod = require('path');
-        const isFile = (p) => { try { return fs.statSync(p).isFile(); } catch (e) { return false; } };
-        const token = 'ffmpeg';   // the part of the final component swapped for 'ffprobe'
-        const swap = (p) => {
-            const cut = Math.max(p.lastIndexOf('/'), p.lastIndexOf('\\'));
-            const base = p.slice(cut + 1);
-            const at = base.toLowerCase().lastIndexOf(token);
-            return at < 0 ? '' : `${p.slice(0, cut + 1)}${base.slice(0, at)}ffprobe${base.slice(at + token.length)}`;
-        };
-        let resolved = given;
-        if (!/[\\/]/.test(given)) {   // a bare command is a PATH lookup, so resolve it the way the OS would
-            const exts = process.platform === 'win32' ? ['', ...String(process.env.PATHEXT || '.EXE').split(';').filter(Boolean)] : [''];
-            const dirs = String(process.env.PATH || '').split(pathMod.delimiter).filter(Boolean);
-            resolved = dirs.flatMap((d) => exts.map((x) => pathMod.join(d, given + x))).find(isFile) || '';
-            if (!resolved) return '';
-        }
-        const candidates = [swap(resolved)];
-        try { candidates.push(swap(fs.realpathSync(resolved))); } catch (e) { /* an unresolvable link leaves the first candidate only */ }
-        return candidates.find((c) => c && isFile(c)) || '';
-    };
 
     // Does the primary video stream carry A53 captions? Returns true / false / 'unknown' - and 'unknown' is NOT 'no': it means the probe could not
     // run, so a caller stays fail-safe rather than concluding the file is caption-free. absIndex is the primary's ABSOLUTE index, never v:0: Matroska

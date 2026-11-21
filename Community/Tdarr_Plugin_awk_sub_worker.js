@@ -46,7 +46,7 @@ const details = () => ({
                 Embedded closed captions are why this plugin goes before video_clean: re-encoding the video is the one thing that can destroy them. Extract
                 with remove_source stops the file in a library that writes its output to another folder (folder-to-folder), since the sidecars would land
                 beside the source, where the output never sees them.`,
-    Version: '3.999.133',
+    Version: '3.999.134',
     Tags: 'pre-processing,post-processing,ffmpeg,subtitle only,configurable',
     Inputs: [
         {
@@ -961,10 +961,12 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     // does not read as an image, or Matroska stores no track of its codec (see stageMatroskaCovers) - and every cover on .webm, which stores neither.
     const COVER_EXT_BY_CODEC = { mjpeg: 'jpg', png: 'png', gif: 'gif', tiff: 'tiff', webp: 'webp' };
     const COVER_MIME_BY_CODEC = { mjpeg: 'image/jpeg', png: 'image/png', gif: 'image/gif', tiff: 'image/tiff', webp: 'image/webp' };
+    // Whether codec is a key of those two tables: a codec name is the file's own text, and an object lookup alone reads 'constructor' as one.
+    const isCoverCodec = (codec) => Object.prototype.hasOwnProperty.call(COVER_EXT_BY_CODEC, codec);
     // The cover codecs Matroska writes as a video track (above).
     const COVER_TRACK_CODECS = ['mjpeg', 'png', 'gif', 'tiff'];
     const matroskaCovers = (container, streams) => (isMatroskaFamily(container) ? (streams || []).filter((s) => codecTypeOf(s) === 'video'
-        && (s.disposition?.attached_pic === 1 || (!!COVER_EXT_BY_CODEC[codecNameOf(s)] && /^image\//i.test(getTagCI(s.tags, 'mimetype'))))) : []);
+        && (s.disposition?.attached_pic === 1 || (isCoverCodec(codecNameOf(s)) && /^image\//i.test(getTagCI(s.tags, 'mimetype'))))) : []);
     // This job's work directory. Tdarr hands a classic plugin a cacheFilePath inside its tdarr-workDir2-<jobId> folder (a Flow, inside a per-run
     // subfolder of it), creates the folder before any plugin runs, and deletes it recursively once no job holds the id - the server's cache cleaner every
     // 60 s, an unmapped node's own every 20 s, on the third sighting - or on a skip or reset verdict. A staged retry or review resumes the SAME folder,
@@ -1037,11 +1039,11 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         const stageDir = dir ? `${dir}/awk_cover` : '';
         const todo = covers.map((s) => {
             const codec = codecNameOf(s);
-            const ext = COVER_EXT_BY_CODEC[codec] || 'img';
+            const ext = isCoverCodec(codec) ? COVER_EXT_BY_CODEC[codec] : 'img';
             const base = `awk_cover_s${s.index}.${ext}`;
             const mime = String(getTagCI(s.tags, 'mimetype') || '');
             return { s, base, track: s.disposition?.attached_pic !== 1, file: stageDir ? `${stageDir}/${base}` : '',
-                mime: /^image\/[\w.+-]+$/i.test(mime) ? mime : (COVER_MIME_BY_CODEC[codec] || 'image/jpeg'),
+                mime: /^image\/[\w.+-]+$/i.test(mime) ? mime : (isCoverCodec(codec) ? COVER_MIME_BY_CODEC[codec] : 'image/jpeg'),
                 name: String(getTagCI(s.tags, 'filename') || '') || `cover.${ext}`, title: String(getTagCI(s.tags, 'title') || '') };
         }).filter((it) => {
             const why = String(container).toLowerCase() === 'webm' ? 'webm' : (!dir ? 'nowork' : (!pathIsPresetSafe(it.file) ? 'unsafe'
@@ -1736,13 +1738,47 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     // ===== END SHARED: ffmpeg metadata escaping =====
     // #endregion
 
-    // #region SHARED helpers (1 section: ffmpeg path)
+    // #region SHARED helpers (2 sections: ffmpeg path … ffprobe path)
     // ===== SHARED [audio_clean, clean_and_remux, stream_ordering, sub_worker, video_clean]: ffmpeg path =====
     // -=-=-= ffmpegPathOf [all five] =-=-=-
     // The node's ffmpeg: Tdarr hands a classic plugin otherArguments.ffmpegPath, and the bare name - a PATH lookup - stands in when it supplied none. Every
     // ffmpeg spawn in the five plugins resolves the binary here, so a change to how it is found reaches all of them at once.
     const ffmpegPathOf = (otherArgs) => String(otherArgs?.ffmpegPath || 'ffmpeg');
     // ===== END SHARED: ffmpeg path =====
+
+    // ===== SHARED [clean_and_remux, sub_worker, video_clean]: ffprobe path =====
+    // -=-=-= deriveFfprobePath  [clean_and_remux, sub_worker, video_clean] =-=-=-
+    // The node's ffprobe. Tdarr hands a plugin otherArguments.ffmpegPath and nothing else, and it is not always a path to a file named ffmpeg: Tdarr's Linux
+    // Docker image hands the bare command 'tdarr-ffmpeg', a PATH link into the jellyfin-ffmpeg install, whose ffprobe sits beside the REAL binary - a name test
+    // accepting only 'ffmpeg' leaves every Docker node without an ffprobe read (guard_captions never protects there). It is the ffmpeg name with 'ffmpeg' in
+    // the FINAL component swapped for 'ffprobe' (ffmpeg -> ffprobe, tdarr-ffmpeg -> tdarr-ffprobe, ffmpeg.exe -> ffprobe.exe), looked for beside the path as
+    // given (a bare command resolved through PATH first) and then beside the target it links to. Only the final component: the production path carries 'ffmpeg'
+    // as a DIRECTORY too (.../assets/app/ffmpeg/darwin_arm64/ffmpeg). A name with no 'ffmpeg' in it, or a derived file that is not there, gives '' - never
+    // ffmpeg itself, which run with ffprobe's arguments would misreport the failure as an unreadable file. Every caller reads '' as "unknown".
+    const deriveFfprobePath = (ffmpegPath) => {
+        const given = String(ffmpegPath || '').trim();
+        if (!given) return '';
+        const pathMod = require('path');
+        const isFile = (p) => { try { return fs.statSync(p).isFile(); } catch (e) { return false; } };
+        const token = 'ffmpeg';   // the part of the final component swapped for 'ffprobe'
+        const swap = (p) => {
+            const cut = Math.max(p.lastIndexOf('/'), p.lastIndexOf('\\'));
+            const base = p.slice(cut + 1);
+            const at = base.toLowerCase().lastIndexOf(token);
+            return at < 0 ? '' : `${p.slice(0, cut + 1)}${base.slice(0, at)}ffprobe${base.slice(at + token.length)}`;
+        };
+        let resolved = given;
+        if (!/[\\/]/.test(given)) {   // a bare command is a PATH lookup, so resolve it the way the OS would
+            const exts = process.platform === 'win32' ? ['', ...String(process.env.PATHEXT || '.EXE').split(';').filter(Boolean)] : [''];
+            const dirs = String(process.env.PATH || '').split(pathMod.delimiter).filter(Boolean);
+            resolved = dirs.flatMap((d) => exts.map((x) => pathMod.join(d, given + x))).find(isFile) || '';
+            if (!resolved) return '';
+        }
+        const candidates = [swap(resolved)];
+        try { candidates.push(swap(fs.realpathSync(resolved))); } catch (e) { /* an unresolvable link leaves the first candidate only */ }
+        return candidates.find((c) => c && isFile(c)) || '';
+    };
+    // ===== END SHARED: ffprobe path =====
     // #endregion
 
     // #region SHARED helpers (1 section: decodable text subtitle vocabulary)
@@ -1992,37 +2028,47 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     // ===== SHARED [clean_and_remux, sub_worker]: subtitle cue span =====
     // -=-=-= SIDECAR_HASH_MAX / CUE_SPAN_SLACK_S  [clean_and_remux, sub_worker] =-=-=-
     // The ceiling on subtitle text read whole into memory - a sidecar, an embedded track decoded to a temp file, a bundle's subtitle; why 64 MiB and why
-    // each write-time -fs sits one byte above it is explained at sub_worker's embeddedTextHashes. CUE_SPAN_SLACK_S is how far short of the subtitle's
-    // own end a copy's last cue may stop and still count as the whole of it: a complete export ends where the stream does, to the centisecond.
+    // each write-time -fs sits one byte above it is explained at sub_worker's embeddedTextHashes. CUE_SPAN_SLACK_S is how far before the subtitle's own
+    // last cue a copy's last cue may start and still count as the whole of it: a copy re-timed up to 1 s earlier is a deliberate edit, never an error, and
+    // a complete export's last cue starts where the stream's does, to ASS's centisecond (measured on 8.1.2: 0 to 0.005 s after it).
     const SIDECAR_HASH_MAX = 64 * 1024 * 1024;
     const CUE_SPAN_SLACK_S = 1;
     // -=-=-= hmsSeconds  [clean_and_remux, sub_worker] =-=-=-
-    // A [H:]MM:SS[.,]fff stamp in seconds - a cue's timing (srt's decimal comma folded to a point) or a Matroska DURATION statistics tag, a missing one
-    // reading 0. clean_and_remux reads a subtitle's DURATION with it too, so a bundle's last cue and the stream's own end are parsed by one rule.
+    // A [H:]MM:SS[.,]fff stamp in seconds - a cue's timing (srt's decimal comma folded to a point) or a Matroska DURATION statistics tag (clean_and_remux's
+    // test for a track with no event), a missing one reading 0.
     const hmsSeconds = (stamp) => String(stamp || '').trim().replace(',', '.').split(':').reduce((acc, part) => acc * 60 + Number(part), 0);
     // -=-=-= cueSpan  [clean_and_remux, sub_worker] =-=-=-
-    // How many cues decoded subtitle text holds and where the LAST one ends, in seconds: { cues, end }. Whether a sidecar already on disk is the whole
-    // subtitle or only its start - a run that FAILS partway (an ffmpeg error, not a kill) still finalises every output, so its sidecar is well-formed and
-    // simply stops early, which no size or parse test can see, while a user's edit keeps the timeline. srt/vtt cues are their '-->' timing lines; ass/ssa cues
-    // their Dialogue lines, whose End is the third field in both formats. Untrusted text up to SIDECAR_HASH_MAX, so it is cut into lines first and each line
-    // tested with an anchored or literal-led pattern - nothing here can backtrack across lines (sub_worker's hasNoCues says what an unanchored ^\s* costs).
+    // How many cues decoded subtitle text holds, where the LAST one ends, and where the last to START starts, in seconds: { cues, end, last }. Whether a
+    // copy already on disk is the whole subtitle or only its start - a run that FAILS partway (an ffmpeg error, not a kill) still finalises every output,
+    // so its copy is well-formed and simply stops early, which no size or parse test can see, while a user's edit keeps the timeline. Both plugins hold a
+    // copy to `last`, never `end`: a cue held past the cut (a sign to the end) leaves the end where it was (measured on 8.1.2: a failed extract kept 359 of
+    // 401 cues and the stream's end), and ffmpeg decodes an ASS in script order, so the last line need not be the last cue (a sign typeset after the
+    // dialogue). srt/vtt cues are their '-->' timing lines, the start the token ahead of the arrow; ass/ssa cues their Dialogue lines, whose Start and End
+    // are the second and third fields in both formats. Untrusted text up to SIDECAR_HASH_MAX, so it is cut into lines first and each piece tested with an
+    // anchored or literal-led pattern - nothing here can backtrack across lines (sub_worker's hasNoCues says what an unanchored ^\s* costs).
     const cueSpan = (text, ext) => {
         const ass = ext === 'ass' || ext === 'ssa';
-        let cues = 0; let end = 0;
+        let cues = 0; let end = 0; let last = 0;
         for (const line of String(text).split(/\r\n|[\n\r\u2028\u2029]/)) {
-            const m = ass ? /^[^\S\r\n\u2028\u2029]*Dialogue\s*:[^,]*,[^,]*,([^,]*),/i.exec(line) : /-->[ \t]*((?:\d+:)?\d{1,2}:\d{1,2}[.,]\d{1,3})/.exec(line);
+            const m = ass ? /^[^\S\r\n\u2028\u2029]*Dialogue\s*:[^,]*,([^,]*),([^,]*),/i.exec(line)
+                : /-->[ \t]*((?:\d+:)?\d{1,2}:\d{1,2}[.,]\d{1,3})/.exec(line);
             if (!m) continue;
-            const t = hmsSeconds(m[1]);
+            const t = hmsSeconds(ass ? m[2] : m[1]);
             if (!Number.isFinite(t)) continue;
             cues += 1;
             if (t > end) end = t;
+            // The start: Dialogue's second field, or the whitespace-free token ahead of the arrow, held to a stamp's shape before it is read.
+            const ahead = ass ? m[1] : line.slice(0, m.index).trimEnd();
+            const from = ass ? ahead : ahead.slice(Math.max(ahead.lastIndexOf(' '), ahead.lastIndexOf('\t')) + 1);
+            const s = ass || /^(?:\d+:)?\d{1,2}:\d{1,2}[.,]\d{1,3}$/.test(from) ? hmsSeconds(from) : NaN;
+            if (s > last) last = s;
         }
-        return { cues, end };
+        return { cues, end, last };
     };
     // -=-=-= readBundleSubtitle  [clean_and_remux, sub_worker] =-=-=-
     // The subtitle inside a styled .mks bundle, decoded to ASS by ffmpeg into a private temp dir at the times the bundle stores (-copyts: ffmpeg otherwise
-    // moves an input back by the start it reads, a bundle's first cue's time wherever it reads one - read so, a complete bundle whose first cue is past
-    // CUE_SPAN_SLACK_S ended that much short of its stream), and the codec of each font attachment ffmpeg's input listing names ("Stream #0:1:
+    // moves an input back by the start it reads, a bundle's first cue's time wherever it reads one - read so, a complete bundle whose first cue is late
+    // reads as ending that much short of its stream), and the codec of each font attachment ffmpeg's input listing names ("Stream #0:1:
     // Attachment: ttf", measured on 7.1.4; 8.x appends ", start S" on a stream that starts after 0). { state: 'ok', buf, fonts }, or { state:
     // 'unreadable', opened } when ffmpeg RAN and could not decode it - opened when it got as far as listing the input ("Input #0"), as a bundle does
     // whose subtitle is not UTF-8 (decode exit 69), and not for what an interrupted export leaves: killed mid-write it ends "File ended prematurely",
@@ -2055,6 +2101,60 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         } catch (e) { /* not judged - the caller keeps its old answer */ }
         try { fs.rmSync(dir, { recursive: true, force: true }); } catch (e) { /* best effort - a temp dir left behind is harmless */ }
         return res;
+    };
+    // -=-=-= SUBTITLE_LEAD_MAX_S / subtitleLead  [clean_and_remux, sub_worker] =-=-=-
+    // How far an export of subtitle s lands out of time against its video and audio, from the start_time values ffprobe gives the streams and the file:
+    // { lead, beforeFile, av, own, file, holder } in seconds. ffmpeg starts a file at its earliest timed stream - video, audio, a cover-art video track - or
+    // at its earliest subtitle, text or image, when that is less than 1 s ahead of them, and every remux takes that start off each packet; a subtitle
+    // further ahead goes negative, and the Matroska muxer moves its whole export forward to 0. A sidecar or a bundle so carries its cues from the earlier of
+    // the file's start and the subtitle's own, while the file, once whatever started it ahead of the picture is fixed or gone, starts with its video and
+    // audio (`av`, cover art left out). `lead` is the gap. Measured on 8.1.2 through both plugins' round trips: leads of 2.5 and 0.3 s landed 2.5 and
+    // 0.3 s late in srt, WebVTT, ASS and bundles alike and 2.5 and 0.28 s late in image sidecars (.sup), as did a track starting after the picture beside
+    // a subtitle 0.3 s ahead, and one beside a cover-art track 1 s ahead (1 s late). Sidecars taken while a track ahead of the picture stayed in the file
+    // and held its start - its own, under remove_source=false, or a PGS beside it - kept in time only until that track was fixed as its refusal asks,
+    // then landed 0.3 s late; so the lead counts from the picture whatever the file keeps. `beforeFile` is how far it starts ahead of the file's own start, 1 s
+    // or more where it is not 0; an mp4 conversion or copy of such a track goes wrong in the file itself (measured: a converted srt's cues 1.0 s early
+    // and stretched at leads of 1.2 and 2.5 s, in time at 0.3 and 0.9 s; a VobSub or mov_text copied 2.5 s ahead lost 2 of 6 display sets or 1 of 5
+    // cues and the rest moved, in time at 0.3 s). `holder` names what sets the export's start, for the refusal's words. A missing value reads as no lead.
+    // SUBTITLE_LEAD_MAX_S is the lead an export may carry: above every lead ordinary files showed by this formula - in 2539 files, 35 of 1434 text subtitle
+    // streams led at all, by 0.017-0.023 s, where mp4 audio priming or a Matroska cover-art track or other subtitle starts the file that little ahead, and
+    // broadcast DVB and teletext subtitles by 0.085-0.208 s - and below the least measured to land late (0.3 s).
+    const SUBTITLE_LEAD_MAX_S = 0.25;
+    const subtitleLead = (s, streams, format) => {
+        const startOf = (x) => Number.parseFloat(x?.start_time);
+        const file = startOf(format);
+        // ffprobe fills an unprobed Matroska track's start_time and duration with the file's - its probe read no packet of the track, which so starts past
+        // the probe window - so such a start is read as unknown: it neither leads, nor holds the file's start, nor stands for the picture's.
+        const filled = (x) => /matroska/i.test(String(format?.format_name || '')) && Number.isFinite(Number.parseFloat(x?.duration)) && startOf(x) === file;
+        const isAv = (x) => ['video', 'audio'].includes(codecTypeOf(x)) && !isCoverArt(x);
+        const avs = streams.filter((x) => isAv(x) && !filled(x)).map(startOf).filter(Number.isFinite);
+        const own = filled(s) ? NaN : startOf(s);
+        if (!avs.length) return { lead: 0, beforeFile: 0, av: 0, own, file, holder: null };
+        const av = Math.min(...avs);
+        const from = Math.min(...[file, own].filter(Number.isFinite), av);
+        // 'self' where the subtitle's own start is where its export starts; otherwise the stream holding the file's start ahead of the picture, or null.
+        const self = Number.isFinite(own) && !(file < own);
+        const ahead = streams.filter((x) => !isAv(x) && ['video', 'subtitle'].includes(codecTypeOf(x)) && !filled(x) && startOf(x) >= file && startOf(x) < av);
+        const holder = self ? 'self' : ahead.sort((a, b) => startOf(a) - startOf(b))[0] || null;
+        return { lead: Math.max(0, av - from), beforeFile: Number.isFinite(file) && Number.isFinite(own) ? Math.max(0, file - own) : 0, av, own, file, holder };
+    };
+    // -=-=-= leadWords / leadRemedy  [clean_and_remux, sub_worker] =-=-=-
+    // The refusal's opening, worded once for both plugins: the subtitle's own start ahead of the picture, or the file's, naming the stream that holds it - a
+    // cover-art track as one.
+    const leadWords = (what, l) => {
+        if (l.holder === 'self') return `This ${what} starts ${(l.av - l.own).toFixed(2)} s ahead of the video and audio, which start at ${l.av.toFixed(2)} s`;
+        const by = !l.holder ? '' : isCoverArt(l.holder) ? `, at its cover-art track (stream ${l.holder.index})`
+            : `, at the first cue of subtitle stream ${l.holder.index}`;
+        return `This file starts ${(l.av - l.file).toFixed(2)} s ahead of its video and audio, which start at ${l.av.toFixed(2)} s${by}`;
+    };
+    // The refusal's remedy. Measured on 8.1.2: with the refused track's cues ahead of the picture deleted, or moved to start with it, its own export kept
+    // each cue in time on every route measured (srt, WebVTT, ASS, bundle, .sup), and a file whose cover art is an attachment rather than a track starts
+    // with its video and audio. Either moves the file's start, which is why the lead counts from the picture (subtitleLead).
+    const leadRemedy = (l) => {
+        if (l.holder === 'self') return `delete or move its cues before ${l.av.toFixed(2)} s and remux`;
+        if (!l.holder) return `remux it so nothing starts before ${l.av.toFixed(2)} s`;
+        return isCoverArt(l.holder) ? 'remux it with its cover art as an attachment rather than a track'
+            : `delete or move the cues of subtitle stream ${l.holder.index} before ${l.av.toFixed(2)} s and remux`;
     };
     // ===== END SHARED: subtitle cue span =====
 
@@ -3798,15 +3898,43 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     // The cue texts with their tags taken out (untagged), as one sha1: what is left the same when two ffmpeg builds read a tag differently - 8.1.2 keeps
     // the <i> of a WebVTT <i.loud> in mov_text, where 7.1.4 dropped it (goneSinceImport).
     const untaggedCueKey = (text, ext) => crypto.createHash('sha1').update(cueTexts(text, ext).map((t) => untagged(t).trim()).join('\n\n')).digest('hex');
-    // How many cues of WebVTT text ffmpeg's reader turns into a zero-byte packet, the ones VTT_EMPTY_CUE_DROP leaves out: a timing line with no text line
-    // after it - the next line empty or the end of the file, a line ending at CR, LF or CRLF. Measured on 7.1.4 with LF and CRLF, with and without a cue
-    // id or settings; a cue of spaces or &nbsp; is text to it and stays. On text whose lines end at CR alone that reader ends no cue at a blank line, so it
-    // merges each empty cue into the one before (losing the first), and only a timing line followed by nothing but the end of the file is empty (measured
-    // on 7.1.4: an empty cue mid-file makes no zero-byte packet, one at the end makes one).
+    // The blocks ffmpeg's subtitle text reader cuts text into (ff_subtitles_read_text_chunk): line breaks ahead of a block are skipped, and one ends at a
+    // second line break in a row - a CR counting only after the block's first, so where lines end at CR alone a block runs on past its first blank line -
+    // or at a fourth line-break character in a row.
+    const vttBlocks = (text) => {
+        const blocks = []; let block = ''; let eols = ''; let breaks = 0; let afterCr = false;
+        const cut = () => { if (block) blocks.push(block); block = ''; eols = ''; breaks = 0; afterCr = false; };
+        for (const c of String(text)) {
+            if (c !== '\r' && c !== '\n') { block += eols + c; eols = ''; breaks = 0; continue; }
+            if (!block) continue;
+            breaks += c === '\n' || afterCr ? 1 : 0;
+            eols += c; afterCr = c === '\r';
+            if (breaks === 2 || eols.length === 4) cut();
+        }
+        cut();
+        return blocks;
+    };
+    // A WebVTT timing stamp as ffmpeg's reader parses one (read_ts): [h:]m:s.ms, each number after optional white space and sign, as sscanf's %u takes it -
+    // C's white space (space, \t, \n, \v, \f, \r), not \s, which also takes a no-break space that stops ffmpeg's read (measured on 8.1.2).
+    const VTT_STAMP = /^[ \t\n\v\f\r]*[+-]?\d+:[ \t\n\v\f\r]*[+-]?\d+(?::[ \t\n\v\f\r]*[+-]?\d+)?\.[ \t\n\v\f\r]*[+-]?\d+/;
+    // How many cues of WebVTT text ffmpeg's reader turns into a zero-byte packet, the ones VTT_EMPTY_CUE_DROP leaves out, read block by block as it reads
+    // them (webvttdec.c): a block opening with WEBVTT, STYLE, REGION or NOTE is skipped whole, a cue glued to it included; in any other the timing is the
+    // first line, or what follows a cue id (a first line holding no -->) and one line break; a timing whose start or end stamp ffmpeg cannot read ends the
+    // read; and a cue is empty when nothing follows its end stamp, its settings and one line break. A cue of spaces or &nbsp; is text to it and stays.
+    // Measured against 8.1.2's zero-byte packets on 3,000 generated texts - LF, CRLF and CR alone; glued, id'd, empty and space-only cues; NOTE blocks;
+    // unreadable stamps, a missing arrow, two id lines, an id and a blank line - all equal.
     const emptyVttCueCount = (text) => {
-        const lines = String(text).split(/\r\n|\r|\n/);
-        if (!String(text).includes('\n')) return lines.filter((line) => line).pop()?.includes('-->') ? 1 : 0;
-        return lines.filter((line, i) => line.includes('-->') && !lines[i + 1]).length;
+        let empty = 0;
+        for (const block of vttBlocks(text)) {
+            if (/^\uFEFF?(WEBVTT|STYLE|REGION|NOTE)/.test(block)) continue;
+            const id = block.slice(0, block.search(/[\r\n]|$/));
+            const timing = id.includes('-->') ? block : block.slice(id.length).replace(/^\r?\n?/, '');
+            const arrow = timing.indexOf('-->');
+            const end = arrow < 0 ? '' : timing.slice(arrow + 3).replace(/^[ \t]*/, '');
+            if (!VTT_STAMP.test(timing) || !VTT_STAMP.test(end)) break;
+            if (!end.replace(/^[^\n\r\t ]*[ \t]*[^\r\n]*\r?\n?/, '')) empty += 1;
+        }
+        return empty;
     };
 
     // Does decoded subtitle text contain any actual CUES? Only srt writes a genuinely 0-byte file when it has nothing to say - webvtt still writes its WEBVTT
@@ -3865,18 +3993,18 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         const body = nul >= 0 && /[\r\n]/.test(tail.slice(0, nul)) ? text.slice(0, b) : text;
         return body.includes('\0') && /[^\0\s]/.test(body);
     };
-    // Whether any two cues of srt or vtt text overlap in time: each timing line's two stamps, sorted by start, every start tested against the latest end
-    // before it. One anchored pattern per line (CUE_TIMING), on the text as ffmpeg decodes it: timingApart's stamps come from the raw bytes, which hold
-    // none on a UTF-16 sidecar.
-    const cuesOverlap = (text) => {
+    // How many cues of srt or vtt text mov_text cuts short: it shows one cue at a time, so a cue that runs past the next one's start ends there (measured
+    // on 8.1.2: of 1-5, 2-3, 4-6, 4.5-7, 8-9, 8-9.5 and 10-11 s, the first, third and fifth came back ending at 2, 4.5 and 8 s, the rest whole and the
+    // count unchanged). Each timing line's two stamps, in order of start, by one anchored pattern per line (CUE_TIMING), on the text as ffmpeg decodes
+    // it: timingApart's stamps come from the raw bytes, which hold none on a UTF-16 sidecar.
+    const cuesCutByOverlap = (text) => {
         const cues = [];
         for (const line of String(text).split(/\r\n|\r|\n/)) {
             const m = CUE_TIMING.exec(line);
             if (m) cues.push([hmsSeconds(m[2]), hmsSeconds(m[4])]);
         }
         cues.sort((a, b) => a[0] - b[0]);
-        let end = -Infinity;
-        return cues.some(([start, stop]) => { const over = start < end; end = Math.max(end, stop); return over; });
+        return cues.filter(([, stop], i) => i + 1 < cues.length && stop > cues[i + 1][0]).length;
     };
     // WebVTT's built-in colour classes (the spec's default classes): a cue's text colour, and with bg_ its background. Matched without case, which can
     // only over-report.
@@ -3913,9 +4041,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         }
         let mp4 = any || movText;
         if (!mp4) mp4 = ext === 'ass' ? 'its ASS styling' : ((/<font\b/i.test(text) || text.includes('{\\')) ? 'its font and positioning overrides' : '');
-        // mov_text shows one cue at a time, so each cue ends where the next one starts (measured on 7.1.4: a sign held from 0.5 to 4.0 s over two lines of
-        // speech came back ending at 1.0 s, its text and the cue count unchanged).
-        if (!mp4 && cuesOverlap(text)) mp4 = 'the timing of its overlapping cues';
+        if (!mp4 && cuesCutByOverlap(text)) mp4 = 'the timing of its overlapping cues';
         return { any, mp4 };
     };
 
@@ -3988,6 +4114,10 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
                     cues,
                     kind,
                     emptyVttCues: kind === 'vtt' ? emptyVttCueCount(read.text) : 0,
+                    // The cues an import into mp4 cuts short (cuesCutByOverlap) - none for an ass/ssa, which has no --> line.
+                    cutByOverlap: f.bundle ? 0 : cuesCutByOverlap(read.text),
+                    // A WebVTT <b>, <i> or <u> carrying a class: 7.1.4 took one out of a cue bound for mov_text, style and all (post-processing's keep).
+                    classed: kind === 'vtt' && /<[biu]\.[^<>]*>/.test(read.text),
                     unreadable,
                     // What an mp4-family import refuses: the whole file must be UTF-8 there (the import's refusal has the why).
                     unreadableMp4: unreadable || (read.whole ? '' : legacy),
@@ -4016,7 +4146,8 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     // reads back fine. It goes on every text sidecar, not only a .vtt, because ffmpeg reads a file as WebVTT by its content (sidecarContent), whatever
     // it is called; the srt and ass readers make no zero-byte packet, so on them it changes nothing (byte-identical tracks, measured). Every Matroska
     // write also copies each webvtt track already in the file through it (commitPreset), which takes out a block an earlier import left - losslessly,
-    // measured on 8.1.2 - and so keeps a track imported beside it readable to those readers. mp4 converts to mov_text and needs nothing.
+    // measured on 8.1.2 - and so keeps a track imported beside it readable to those readers; an extract copies a webvtt track out through it, so its
+    // sidecar holds no such block either. mp4 converts to mov_text and needs nothing.
     const VTT_EMPTY_CUE_DROP = 'noise=drop=not(size)';
 
     // Source indices whose text decoded to no cues at all, filled in by embeddedTextHashes on the one pass it already makes. Only meaningful
@@ -4250,21 +4381,22 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         const b = bundleContent(f);
         return b && b.sha1 ? new Set(hashes).has(b.sha1) : null;
     };
-    // Each attachment in file p, in stream order (the order ffmpeg's -map N:t:i counts), as { hash, name }: the hash ffprobe gives its data - an
-    // attachment's bytes, which a bundle extracted from a file carries unchanged (measured on 8.1.2: one hash in the video and in its bundle, for a font
-    // under font/ttf, which ffmpeg names no codec, and under application/x-truetype-font alike) - and its file name, for a line. An attachment with no
-    // data has no hash. Memoised per path; null when the probe could not run.
+    // Each attachment in file p, in stream order (the order ffmpeg's -map N:t:i counts), as { hash, name, codec, mime }: the hash ffprobe gives its data -
+    // an attachment's bytes, which a bundle extracted from a file carries unchanged (measured on 8.1.2: one hash in the video and in its bundle, for a
+    // font under font/ttf, which ffmpeg names no codec, and under application/x-truetype-font alike) - its file name, for a line, and the codec and
+    // mimetype ffprobe reads, which a copy keeps. An attachment with no data has no hash. Memoised per path; null when the probe could not run.
     const attachmentHashMemo = new Map();
     const attachmentHashes = (p) => {
         if (attachmentHashMemo.has(p)) return attachmentHashMemo.get(p);
         const probeBin = deriveFfprobePath(ffmpegPathOf(otherArguments));
         const r = probeBin && p ? spawnSync(probeBin, ['-v', 'error', '-select_streams', 't', '-show_data_hash', 'sha256', '-show_entries',
-            'stream=extradata_hash:stream_tags=filename', '-of', 'json', p], { encoding: 'utf8', timeout: SUB_EXTRACT_TIMEOUT_MS,
+            'stream=codec_name,extradata_hash:stream_tags=filename,mimetype', '-of', 'json', p], { encoding: 'utf8', timeout: SUB_EXTRACT_TIMEOUT_MS,
             maxBuffer: SPAWN_MAX_OUTPUT_BYTES, killSignal: 'SIGKILL' }) : null;
         let out = null;
         try {
             if (r && !r.error && r.status === 0) {
-                out = (JSON.parse(r.stdout).streams || []).map((s) => ({ hash: s.extradata_hash || '', name: getTagCI(s.tags, 'filename') || '' }));
+                out = (JSON.parse(r.stdout).streams || []).map((s) => ({ hash: s.extradata_hash || '', name: getTagCI(s.tags, 'filename') || '',
+                    codec: s.codec_name || '', mime: getTagCI(s.tags, 'mimetype') || '' }));
             }
         } catch (e) { out = null; }
         attachmentHashMemo.set(p, out);
@@ -4521,10 +4653,11 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         ? `☒[remove_source=true] The original-language role ${logSafe(f.rel)} named is lost with it - ${isMp4Family(dstContainer)
             ? `${dstContainer} stores no original flag` : 'no track holding its text has the flag'}\n` : '');
     // What a sidecar already at an extract's name is worth when remove_source is about to strip the stream it copies - an earlier run's file there would
-    // otherwise become the ONLY copy, unexamined. { state }: 'whole' when it holds this stream's text exactly, or when its cues reach the stream's own end
-    // (an edit that kept the timeline - trusted, as it always was); 'aborted' when it is empty, cue-less, or a bundle ffmpeg cannot decode while the stream
-    // has cues - what an interrupted run leaves (readBundleSubtitle); 'short' (+ end, streamEnd) when its cues stop more than CUE_SPAN_SLACK_S before the
-    // stream's own - a run that failed partway still finalises its outputs, and an edit can cut the tail, so neither may take the only copy; 'unreadable'
+    // otherwise become the ONLY copy, unexamined. { state }: 'whole' when it holds this stream's text exactly, or when its last cue starts no more than
+    // CUE_SPAN_SLACK_S before the stream's own (an edit that kept the timeline - trusted, as it always was); 'aborted' when it is empty, cue-less, or a
+    // bundle ffmpeg cannot decode while the stream has cues - what an interrupted run leaves (readBundleSubtitle); 'short' (+ last, streamLast) when its
+    // last cue starts earlier than that - a run that failed partway still finalises its outputs, and an edit can cut the tail, so neither may take the
+    // only copy, and a cue held past the cut leaves the end where it was (cueSpan); 'unreadable'
     // when its text holds a NUL beside other text (unreadableText); 'unknown' when either side could not be read, and the caller keeps its old answer. p is
     // the file read: the library's, or a copy the file API route downloaded (existingSidecarVerdictRemote); rel names it, for its extension.
     const existingSidecarVerdict = (s, rel, bundle, subs, p = libPathOf(rel)) => {
@@ -4543,9 +4676,9 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         }
         const own = hashes.get(s.index);
         if (buf && own && subTextHash(buf, `.${ext}`) === own) return { state: 'whole' };
-        const copy = buf ? cueSpan(buf.toString('utf8'), ext) : { cues: 0, end: 0 };
+        const copy = buf ? cueSpan(buf.toString('utf8'), ext) : { cues: 0, end: 0, last: 0 };
         if (!copy.cues) return { state: span.cues ? 'aborted' : 'whole' };   // an empty copy of an empty stream is a copy
-        return copy.end < span.end - CUE_SPAN_SLACK_S ? { state: 'short', end: copy.end, streamEnd: span.end } : { state: 'whole' };
+        return copy.last < span.last - CUE_SPAN_SLACK_S ? { state: 'short', last: copy.last, streamLast: span.last } : { state: 'whole' };
     };
     // Whether that verdict says an interrupted run left the file: nothing decodable where the stream has cues, or unreadable and empty.
     const leftIncomplete = (verdict, rel) => verdict.state === 'aborted' || (verdict.state === 'unknown' && !fileHasBytes(libPathOf(rel)));
@@ -4773,7 +4906,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
 
     // #region SHARED helpers (3 sections: closed-caption probe … video fingerprint)
     // ===== SHARED [sub_worker, video_clean]: closed-caption probe =====
-    // -=-=-= A53 probe constants / deriveFfprobePath / probeA53Captions  [sub_worker, video_clean] =-=-=-
+    // -=-=-= A53 probe constants / probeA53Captions  [sub_worker, video_clean] =-=-=-
     // Closed captions are not a stream. They ride INSIDE the video bitstream as A53/EIA-608 SEI, so no stream list mentions them and nothing
     // short of a decode-side probe can see them - which is also why a re-encode is the one operation that can destroy them. ffprobe's
     // -analyze_frames decodes a BOUNDED window of frames and sets the stream's closed_captions field from the caption side data it meets, at
@@ -4782,37 +4915,6 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     // caption-FREE file the subtitle output never ends, so ffmpeg decodes the whole file hunting packets that never arrive.
     const A53_PROBE_TIMEOUT_MS = 120000;
     const A53_PROBE_FRAMES = 400;   // captions are sparse, and a programme's opening is often silent; 400 frames spans enough to decide
-
-    // Tdarr hands a plugin otherArguments.ffmpegPath and nothing else, and it is not always a path to a file named ffmpeg: Tdarr's Linux Docker image hands
-    // the bare command 'tdarr-ffmpeg', a PATH link into the jellyfin-ffmpeg install, whose ffprobe sits beside the REAL binary - a name test accepting only
-    // 'ffmpeg' leaves every Docker node without a caption probe, so guard_captions never protects there. The probe is the ffmpeg name with 'ffmpeg' in the
-    // FINAL component swapped for 'ffprobe' (ffmpeg -> ffprobe, tdarr-ffmpeg -> tdarr-ffprobe, ffmpeg.exe -> ffprobe.exe), looked for beside the path as
-    // given (a bare command resolved through PATH first) and then beside the target it links to. Only the final component: the production path carries
-    // 'ffmpeg' as a DIRECTORY too (.../assets/app/ffmpeg/darwin_arm64/ffmpeg). A name with no 'ffmpeg' in it, or a derived file that is not there, gives ''
-    // - never ffmpeg itself, which run with ffprobe's arguments would misreport the failure as an unreadable file. Every caller reads '' as "unknown".
-    const deriveFfprobePath = (ffmpegPath) => {
-        const given = String(ffmpegPath || '').trim();
-        if (!given) return '';
-        const pathMod = require('path');
-        const isFile = (p) => { try { return fs.statSync(p).isFile(); } catch (e) { return false; } };
-        const token = 'ffmpeg';   // the part of the final component swapped for 'ffprobe'
-        const swap = (p) => {
-            const cut = Math.max(p.lastIndexOf('/'), p.lastIndexOf('\\'));
-            const base = p.slice(cut + 1);
-            const at = base.toLowerCase().lastIndexOf(token);
-            return at < 0 ? '' : `${p.slice(0, cut + 1)}${base.slice(0, at)}ffprobe${base.slice(at + token.length)}`;
-        };
-        let resolved = given;
-        if (!/[\\/]/.test(given)) {   // a bare command is a PATH lookup, so resolve it the way the OS would
-            const exts = process.platform === 'win32' ? ['', ...String(process.env.PATHEXT || '.EXE').split(';').filter(Boolean)] : [''];
-            const dirs = String(process.env.PATH || '').split(pathMod.delimiter).filter(Boolean);
-            resolved = dirs.flatMap((d) => exts.map((x) => pathMod.join(d, given + x))).find(isFile) || '';
-            if (!resolved) return '';
-        }
-        const candidates = [swap(resolved)];
-        try { candidates.push(swap(fs.realpathSync(resolved))); } catch (e) { /* an unresolvable link leaves the first candidate only */ }
-        return candidates.find((c) => c && isFile(c)) || '';
-    };
 
     // Does the primary video stream carry A53 captions? Returns true / false / 'unknown' - and 'unknown' is NOT 'no': it means the probe could not
     // run, so a caller stays fail-safe rather than concluding the file is caption-free. absIndex is the primary's ABSOLUTE index, never v:0: Matroska
@@ -5167,6 +5269,13 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
             const moved = shiftedTrack(f, mp4Target, hashes);
             return moved && delayMoved(f, moved.shift, streamList, mp4Target) ? moved : null;
         };
+        // Whether a track holds sidecar f's round trip at its own times with every tag taken out (untaggedCueKey, timingApart): the two differ in tags alone.
+        const untaggedHeld = (f) => {
+            sidecarRoundTripHash(f, mp4Target);
+            const rt = `${mp4Target ? 'mp4' : 'mkv'}|${f.rel}`;
+            const key = roundTripUntagged.get(rt); const times = String(roundTripTiming.get(rt)?.times);
+            return !!key && [...hashes.keys()].some((i) => embeddedUntagged.get(i) === key && String(embeddedTiming.get(i)?.times) === times);
+        };
         const confirmedWhy = (f) => {
             if (!f.bundle && contentConfirms(f)) return 'its text is in the file';
             const moved = shiftedConfirms(f);
@@ -5200,6 +5309,14 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
                 log += `☒[${delReason}] Keeping ${logSafe(f.rel)}: its subtitle is in the file, but ${lacking
                     ? `the file does not hold its ${fontWords(lacking)} - deleting the bundle would lose ${lacking.length > 1 ? 'them' : 'it'}`
                     : "its fonts could not be compared with the file's - it stays rather than risk them"}\n`;
+                continue;
+            }
+            // A WebVTT imported unchanged whose <b>, <i> or <u> carries a class, and whose text a track holds at its own times with only its tags taken out,
+            // went in through an ffmpeg that dropped them: 7.1.4 took such a tag out of a cue bound for mov_text, style and all, which this one keeps, so its
+            // round trip is not that track's text (the import settles it - readOtherwise). It stays, naming what deleting it would lose. Any other shape -
+            // a re-time, a conversion that moved the cues - stays unverified.
+            if (!why && sidecarContent(f)?.classed && hashes && unchangedImport(f) && untaggedHeld(f)) {
+                log += keepForLossLine(f.rel, sidecarContent(f).loss[mp4Target ? 'mp4' : 'any'] || 'its WebVTT class tags, style and all');
                 continue;
             }
             if (!why) {
@@ -6226,7 +6343,23 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
             // stream - which is why the placement decision is made HERE: Tdarr runs the preset only after the plugin returns, so a preset output that
             // fails against a read-only mount cannot be caught and rerouted, only quarantined.
             let sidecarOut = ''; const removedIndices = new Set(dupes.dropIdx); let wrote = 0; let skipped = 0; let refused = 0; let bundled = 0;
-            let deferred = 0; let held = 0; let unread = 0; let titleTruncated = false; let blank = 0; let unsure = 0;
+            let deferred = 0; let held = 0; let unread = 0; let titleTruncated = false; let blank = 0; let unsure = 0; let ahead = 0;
+            // A subtitle whose sidecar would land more than SUBTITLE_LEAD_MAX_S out of time once the file is remuxed, by the import or any later pass
+            // (subtitleLead), is not extracted, whatever it is written as - srt, WebVTT, ASS or a bundle - and stays embedded, said, before anything is
+            // renamed or replaced for it. That holds under remove_source=false too, though the track stays: whatever starts the file ahead of the picture is
+            // what a refusal asks to be fixed, and the fix moves the file's start (measured on 8.1.2: sidecars taken beside a track 0.3 s ahead landed
+            // 0.3 s late once it was fixed, and a cue the fix deleted came back on the import). Where the track starting the file is one this pass removes (an
+            // empty or duplicate track) the line asks for no edit, and promises nothing: another may start the file once it is gone.
+            const refuseAhead = (s) => {
+                const l = subtitleLead(s, streams, file.ffProbeData.format);
+                if (l.lead <= SUBTITLE_LEAD_MAX_S) return false;
+                ahead += 1;
+                const gone = l.holder && l.holder !== 'self' && dupes.dropIdx.includes(l.holder.index);
+                const next = gone ? `this pass removes subtitle stream ${l.holder.index}; requeue to check again` : `${leadRemedy(l)}, then requeue`;
+                response.infoLog += `${gone ? '☑' : '☒'}${streamTag(s.index)} ${leadWords('subtitle', l)} - a sidecar of it would land every cue`
+                    + ` ${l.lead.toFixed(2)} s late once the file is remuxed, so not extracting it, keeping the embedded subtitle - ${next}\n`;
+                return true;
+            };
             // A stream ffmpeg cannot read whole (cueLoss) is neither written to a sidecar nor taken out of the file, and a styled one's
             // fonts stay with it. A bundle copies the packets as they are, but the import reads its subtitle out and refuses one it cannot
             // decode, so a bundle is no exception (measured on 7.1.4: a Windows-1252 ASS bundled and stripped with its font was refused on
@@ -6319,7 +6452,10 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
             }
             for (const s of eligible) {
                 const { enc } = TEXT_SUB[codecNameOf(s)];
+                // A WebVTT copies out through VTT_EMPTY_CUE_DROP, as every write of one does.
+                const encArgs = ['-c:s', enc, ...(codecNameOf(s) === 'webvtt' ? ['-bsf:s:0', VTT_EMPTY_CUE_DROP] : [])];
                 const bundle = fontIndices.length > 0 && isStyledSub(s.codec_name);
+                if (refuseAhead(s)) continue;
                 if (removeSource && refuseUnreadable(s)) continue;
                 if (removeSource && bundle && refuseCueless(s)) continue;
                 // Spelled from sidecarView's stream (sidecarTitleOf); a track named only by its handler takes that name as a title token. Its cut is reported
@@ -6476,9 +6612,10 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
                         : remoteVerdict && remoteVerdict.name === name ? remoteVerdict.verdict : existingSidecarVerdictRemote(s, name, bundle, streams);
                     if (verdict.state === 'short') {
                         held += 1;
-                        response.infoLog += `☒${streamTag(s.index)}[remove_source=true] ${onDiskName(name)} already on disk stops at`
-                            + ` ${verdict.end.toFixed(1)} s but this subtitle runs to ${verdict.streamEnd.toFixed(1)} s - a run that failed partway, or an edit`
-                            + ' that cut the end; keeping the embedded subtitle (delete the sidecar to extract it again)\n';
+                        response.infoLog += `☒${streamTag(s.index)}[remove_source=true] ${onDiskName(name)} already on disk has its last cue at`
+                            + ` ${verdict.last.toFixed(2)} s but this subtitle's is at ${verdict.streamLast.toFixed(2)} s - a run that failed partway, or an`
+                            + ' edit that cut the end, so it cannot be trusted with the only copy; keeping the embedded subtitle - delete it, or move it out of'
+                            + ' the library if the cut is your own edit, and requeue to extract the whole subtitle\n';
                         continue;
                     }
                     if (verdict.state === 'unreadable') {
@@ -6507,7 +6644,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
                 // wait for the server's answer - nothing may be stripped until the sidecar is confirmed in the library.
                 else if (placeViaApi()) {
                     const ffArgs = bundle ? ['-map', `0:${s.index}`, ...fontIndices.flatMap((i) => ['-map', `0:${i}`]), '-c', 'copy', '-f', STYLED_BUNDLE.fmt]
-                        : ['-map', `0:${s.index}`, '-c:s', enc];
+                        : ['-map', `0:${s.index}`, ...encArgs];
                     placeJobs.push({ name, dest: remoteDest, args: ffArgs, index: s.index, bundle, keep: keepStream });
                     continue;
                 }
@@ -6518,7 +6655,8 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
                         fontIndices.length === 1 ? '' : 's'})\n`;
                 }
                 else {
-                    sidecarOut += ` -map 0:${s.index} -c:s ${enc} "${full}"`; wrote += 1; response.infoLog += `☐${streamTag(s.index)} Extract -> ${name}\n`;
+                    sidecarOut += ` -map 0:${s.index} ${encArgs.join(' ')} "${full}"`; wrote += 1;
+                    response.infoLog += `☐${streamTag(s.index)} Extract -> ${name}\n`;
                 }
                 if (bundle) bundled += 1;
                 if (removeSource && !keepStream) {
@@ -6620,9 +6758,9 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
                 // The tag reports the value IN EFFECT, which is not always false here: a caption read never enters removedIndices, so a run that placed only
                 // captions and could neither strip them nor record the request reaches this line with removal ON - one line under the ☒ that says why.
                 if (wrote) return skip(`☑[remove_source=${removeSource}] Sidecars placed in the library - nothing left to remux\n`);
-                if (held || unread || unsure) {
+                if (held || unread || unsure || ahead) {
                     const why = held ? 'a subtitle was held back' : unread ? 'ffmpeg cannot read every cue of a subtitle'
-                        : 'whether a styled subtitle holds any text could not be read';
+                        : unsure ? 'whether a styled subtitle holds any text could not be read' : 'a subtitle starts ahead of the video and audio';
                     return skip(`☒Nothing extracted this pass - ${why}, see the reasons above\n`);
                 }
                 return skip(blank ? '☑Nothing left to extract - see the lines above\n' : '☑All eligible subtitles already extracted\n');
@@ -7139,6 +7277,16 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
             if (!surviving.size) return false; // the probe RAN and no surviving track holds text, so this sidecar is demonstrably not in the file - import it
             return !!sidecarMatch(f, isMp4, surviving.values());
         };
+        // A bundle that settles against a track holding its subtitle at its own times can also have a copy beside it that an earlier sub_worker version
+        // imported early (earlyImportOf): its extract with remove_source=false kept the original, and its import added a second copy, every cue the
+        // bundle's start early. The settle stands, and the line names that copy, which nothing reads again once the bundle is deleted.
+        const earlyTwinLine = (f) => {
+            const surviving = survivingTextHashes(); const early = surviving && earlyImportOf(f, [...surviving.keys()]);
+            if (!early) return '';
+            return `☒${streamTag(early.index)} ${logSafe(f.rel)} was also imported ${earlyWords(early)} early by an earlier sub_worker version: this`
+                + ` track holds its subtitle with every cue ${earlyWords(early)} before the bundle's, beside the track holding it at its own times - delete`
+                + ' this track from the file\n';
+        };
         // The marker skip, now that a group has ONE identity. A group is done only when EVERY member is confirmed embedded (a merged group's by the one
         // track written for it, writtenAs) AND the group's text is really there: a partly-confirmed group still has something to say (its merged title or
         // flags may not be on the track yet), and processing it is harmless because its content is then found already embedded below. The test runs on a
@@ -7147,6 +7295,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         for (const f of settled) {
             const names = f.members.length > 1 ? `${f.members.length} copies of it (${f.members.map((m) => m.rel).join(', ')})` : f.rel;
             response.infoLog += `☑Skipping ${names} - already embedded by an earlier pass\n`;
+            if (f.bundle) response.infoLog += earlyTwinLine(f);
         }
         merged = merged.filter((f) => !settled.has(f));
 
@@ -7409,6 +7558,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
             const inFile = `${said.map((m) => logSafe(m.rel)).join(', ')} ${said.length > 1 ? 'are' : 'is'} already in the file`;
             response.infoLog += `☑${streamTag(at)}[deduplicate=${dedupeMode}] ${inFile}${shiftWords(f.shift)} - not importing a second copy${
                 taken ? '' : `; the sidecar${said.length > 1 ? 's stay' : ' stays'} on disk`}\n`;
+            if (f.bundle) response.infoLog += earlyTwinLine(f);
             // Who speaks for the track once the sidecars in `said` are deleted - the other heard members, picked as `said` picks, else the silenced ones,
             // each of which speaks for the track its own pick names (`toOf`, aimedAt; the plain/SDH/plain fold put the SDH name here, a twin away) - and
             // what they write on each such track (`land.each`, retagOf, for landWords). The lines' remedies say that, track by track: read off the first
@@ -7785,7 +7935,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
             }
             // Mux one track per group. Extra -i inputs go on the OUTPUT side of the preset, so the video being transcoded stays input 0.
             let inputSide = ''; let extraMaps = ''; let meta = retuneMeta; let fontsFrom = null;   // fontsFrom: the bundle whose whole font set goes back
-            const restored = new Set(); const fontsBackList = [];   // the font hashes this mux adds, and their codecs for Expected results
+            const restored = new Set(); const fontsBackList = [];   // the font hashes this mux adds, and the fonts for Expected results
             toMux.forEach((f, k) => {
                 const outIdx = keptSubs.length + k;
                 // A bundle is a container, not raw text, so it takes no -sub_charenc and its subtitle is selected by type (:s:0) rather than by index.
@@ -7803,7 +7953,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
                     const start = bundleStart(f);
                     inputSide += `${start ? ` -itsoffset ${start}` : ''} -i "${libPathOf(f.rel)}"`;
                     extraMaps += ` -map ${k + 1}:s:0`;
-                    for (const a of adds) { extraMaps += ` -map ${k + 1}:t:${a.i}`; restored.add(a.hash); fontsBackList.push(bundleContent(f).fonts[a.i]); }
+                    for (const a of adds) { extraMaps += ` -map ${k + 1}:t:${a.i}`; restored.add(a.hash); fontsBackList.push(a); }
                     if (wholeSet) { extraMaps += ` -map ${k + 1}:t?`; fontsFrom = f; }
                 } else {
                     inputSide += ` -sub_charenc UTF-8 -i "${libPathOf(f.rel)}"`;
@@ -7852,6 +8002,20 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
                 if (flagsLost.length) {
                     response.infoLog += `☒The ${flagsLost.join(' and ')} flag${flagsLost.length > 1 ? 's' : ''} ${logSafe(f.rel)} names ${
                         flagsLost.length > 1 ? 'are' : 'is'} lost in this import - ${unstoredText(flagsLost)}\n`;
+                }
+                // A WebVTT cue ffmpeg's reader takes as part of the block above it, or never reaches, is not imported: one with no blank line between it and
+                // the header, a NOTE or another cue - and where lines end at CR alone the first cue, as the header's first blank line ends no block (vttBlocks)
+                // - or one past a timing it cannot read (measured on 8.1.2). Counted by the round trip post-processing names the loss by (deletionLoss).
+                const own = sidecarContent(f); const lost = own?.kind === 'vtt' && sidecarRoundTripHash(f, isMp4)
+                    ? own.cues - roundTripCues.get(`${isMp4 ? 'mp4' : 'mkv'}|${f.rel}`) : 0;
+                if (lost > 0) {
+                    response.infoLog += `☒Importing ${logSafe(f.rel)} drops ${lost} of its ${own.cues} cues - ffmpeg's WebVTT reader takes a cue only after a`
+                        + ' blank line (two after the header where lines end at CR alone) and stops at a timing it cannot read; the sidecar keeps them\n';
+                }
+                const cut = isMp4 ? own?.cutByOverlap : 0;
+                if (cut) {
+                    response.infoLog += `☒Importing ${logSafe(f.rel)} into ${dstContainer} cuts short ${cut} cue${cut === 1 ? '' : 's'} - mov_text shows one`
+                        + ' cue at a time, so a cue ends where the next one starts; the sidecar keeps their timing\n';
                 }
                 const emptyCues = dropsEmptyCues ? sidecarContent(f)?.emptyVttCues : 0;
                 if (emptyCues) {
@@ -7914,9 +8078,12 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
             const folds = (dupes.retag || []).filter((r) => !retunes.some((t) => t.index === r.index));
             meta += retagArgs(folds, keptSubs);
             const out = `${inputSide} -map 0${extraMaps} -c copy${meta}${globalMetaArg(SUB_MARKER_TAG, encodeMarkerEntries(markerFor(markList, consumed)))}`;
-            // The fonts a bundle restores, as the next pass reads them: each by the codec ffmpeg names it, after every track (outputView).
-            const fontsBack = [...((fontsFrom && bundleContent(fontsFrom)?.fonts) || []), ...fontsBackList]
-                .map((c) => ({ codec_type: 'attachment', codec_name: c, index: -1 }));
+            // The fonts a bundle restores, as the next pass reads them, after every track (outputView): each as ffprobe reads it in the bundle
+            // (attachmentHashes) - a copy keeps its codec, file name and mimetype, so the summary names it as it will the copy (a font/ttf one, which
+            // ffprobe names no codec, by its file name's extension). Where ffprobe could not read the bundle, by the codec ffmpeg's read of it names.
+            const fontView = (a) => ({ codec_type: 'attachment', codec_name: a.codec, index: -1, tags: { filename: a.name, mimetype: a.mime } });
+            const fontsBack = [...(fontsFrom ? attachmentHashes(libPathOf(fontsFrom.rel)) || (bundleContent(fontsFrom)?.fonts || []).map((codec) => ({ codec }))
+                : []), ...fontsBackList].map(fontView);
             // The arrow is required, not stylistic: a bare .map(sidecarToStream) would hand Array.map's INDEX over as the mp4 flag.
             return commitWithExpected(out, streams.filter((s) => !removedIndices.has(s.index)).concat(toMux.map((f) => sidecarToStream(f, isMp4)), fontsBack),
                 (s) => foldedView([...folds, ...retunes], s));

@@ -15,7 +15,7 @@ const details = () => ({
                   closed captions); stream_ordering last.\n\n
                   Because it can delete and re-encode audio, set the options deliberately - this can be destructive, especially with incorrectly
                   tagged audio tracks`,
-    Version: '4.999.110',
+    Version: '4.999.111',
     Tags: 'pre-processing,ffmpeg,audio_only,configurable',
     Inputs: [
         {
@@ -1194,10 +1194,12 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     // does not read as an image, or Matroska stores no track of its codec (see stageMatroskaCovers) - and every cover on .webm, which stores neither.
     const COVER_EXT_BY_CODEC = { mjpeg: 'jpg', png: 'png', gif: 'gif', tiff: 'tiff', webp: 'webp' };
     const COVER_MIME_BY_CODEC = { mjpeg: 'image/jpeg', png: 'image/png', gif: 'image/gif', tiff: 'image/tiff', webp: 'image/webp' };
+    // Whether codec is a key of those two tables: a codec name is the file's own text, and an object lookup alone reads 'constructor' as one.
+    const isCoverCodec = (codec) => Object.prototype.hasOwnProperty.call(COVER_EXT_BY_CODEC, codec);
     // The cover codecs Matroska writes as a video track (above).
     const COVER_TRACK_CODECS = ['mjpeg', 'png', 'gif', 'tiff'];
     const matroskaCovers = (container, streams) => (isMatroskaFamily(container) ? (streams || []).filter((s) => codecTypeOf(s) === 'video'
-        && (s.disposition?.attached_pic === 1 || (!!COVER_EXT_BY_CODEC[codecNameOf(s)] && /^image\//i.test(getTagCI(s.tags, 'mimetype'))))) : []);
+        && (s.disposition?.attached_pic === 1 || (isCoverCodec(codecNameOf(s)) && /^image\//i.test(getTagCI(s.tags, 'mimetype'))))) : []);
     // This job's work directory. Tdarr hands a classic plugin a cacheFilePath inside its tdarr-workDir2-<jobId> folder (a Flow, inside a per-run
     // subfolder of it), creates the folder before any plugin runs, and deletes it recursively once no job holds the id - the server's cache cleaner every
     // 60 s, an unmapped node's own every 20 s, on the third sighting - or on a skip or reset verdict. A staged retry or review resumes the SAME folder,
@@ -1270,11 +1272,11 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         const stageDir = dir ? `${dir}/awk_cover` : '';
         const todo = covers.map((s) => {
             const codec = codecNameOf(s);
-            const ext = COVER_EXT_BY_CODEC[codec] || 'img';
+            const ext = isCoverCodec(codec) ? COVER_EXT_BY_CODEC[codec] : 'img';
             const base = `awk_cover_s${s.index}.${ext}`;
             const mime = String(getTagCI(s.tags, 'mimetype') || '');
             return { s, base, track: s.disposition?.attached_pic !== 1, file: stageDir ? `${stageDir}/${base}` : '',
-                mime: /^image\/[\w.+-]+$/i.test(mime) ? mime : (COVER_MIME_BY_CODEC[codec] || 'image/jpeg'),
+                mime: /^image\/[\w.+-]+$/i.test(mime) ? mime : (isCoverCodec(codec) ? COVER_MIME_BY_CODEC[codec] : 'image/jpeg'),
                 name: String(getTagCI(s.tags, 'filename') || '') || `cover.${ext}`, title: String(getTagCI(s.tags, 'title') || '') };
         }).filter((it) => {
             const why = String(container).toLowerCase() === 'webm' ? 'webm' : (!dir ? 'nowork' : (!pathIsPresetSafe(it.file) ? 'unsafe'

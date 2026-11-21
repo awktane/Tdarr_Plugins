@@ -32,7 +32,7 @@ const details = () => ({
                      -Includes option to attempt to recover damaged or corrupted files by removing corrupt frames and fixing timestamps\n\n
                      -Embedded fonts are kept while a styled subtitle that uses them (ASS/SSA) survives, and removed once orphaned. Unidentifiable
                          attachments are left untouched on mkv, and dropped for an mp4 target (which cannot carry any attachment).\n\n`,
-    Version: '4.999.102',
+    Version: '4.999.103',
     Tags: 'pre-processing,ffmpeg,configurable',
     Inputs: [
         {
@@ -1639,13 +1639,47 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     // ===== END SHARED: ffmpeg metadata escaping =====
     // #endregion
 
-    // #region SHARED helpers (1 section: ffmpeg path)
+    // #region SHARED helpers (2 sections: ffmpeg path … ffprobe path)
     // ===== SHARED [audio_clean, clean_and_remux, stream_ordering, sub_worker, video_clean]: ffmpeg path =====
     // -=-=-= ffmpegPathOf [all five] =-=-=-
     // The node's ffmpeg: Tdarr hands a classic plugin otherArguments.ffmpegPath, and the bare name - a PATH lookup - stands in when it supplied none. Every
     // ffmpeg spawn in the five plugins resolves the binary here, so a change to how it is found reaches all of them at once.
     const ffmpegPathOf = (otherArgs) => String(otherArgs?.ffmpegPath || 'ffmpeg');
     // ===== END SHARED: ffmpeg path =====
+
+    // ===== SHARED [clean_and_remux, sub_worker, video_clean]: ffprobe path =====
+    // -=-=-= deriveFfprobePath  [clean_and_remux, sub_worker, video_clean] =-=-=-
+    // The node's ffprobe. Tdarr hands a plugin otherArguments.ffmpegPath and nothing else, and it is not always a path to a file named ffmpeg: Tdarr's Linux
+    // Docker image hands the bare command 'tdarr-ffmpeg', a PATH link into the jellyfin-ffmpeg install, whose ffprobe sits beside the REAL binary - a name test
+    // accepting only 'ffmpeg' leaves every Docker node without an ffprobe read (guard_captions never protects there). It is the ffmpeg name with 'ffmpeg' in
+    // the FINAL component swapped for 'ffprobe' (ffmpeg -> ffprobe, tdarr-ffmpeg -> tdarr-ffprobe, ffmpeg.exe -> ffprobe.exe), looked for beside the path as
+    // given (a bare command resolved through PATH first) and then beside the target it links to. Only the final component: the production path carries 'ffmpeg'
+    // as a DIRECTORY too (.../assets/app/ffmpeg/darwin_arm64/ffmpeg). A name with no 'ffmpeg' in it, or a derived file that is not there, gives '' - never
+    // ffmpeg itself, which run with ffprobe's arguments would misreport the failure as an unreadable file. Every caller reads '' as "unknown".
+    const deriveFfprobePath = (ffmpegPath) => {
+        const given = String(ffmpegPath || '').trim();
+        if (!given) return '';
+        const pathMod = require('path');
+        const isFile = (p) => { try { return fs.statSync(p).isFile(); } catch (e) { return false; } };
+        const token = 'ffmpeg';   // the part of the final component swapped for 'ffprobe'
+        const swap = (p) => {
+            const cut = Math.max(p.lastIndexOf('/'), p.lastIndexOf('\\'));
+            const base = p.slice(cut + 1);
+            const at = base.toLowerCase().lastIndexOf(token);
+            return at < 0 ? '' : `${p.slice(0, cut + 1)}${base.slice(0, at)}ffprobe${base.slice(at + token.length)}`;
+        };
+        let resolved = given;
+        if (!/[\\/]/.test(given)) {   // a bare command is a PATH lookup, so resolve it the way the OS would
+            const exts = process.platform === 'win32' ? ['', ...String(process.env.PATHEXT || '.EXE').split(';').filter(Boolean)] : [''];
+            const dirs = String(process.env.PATH || '').split(pathMod.delimiter).filter(Boolean);
+            resolved = dirs.flatMap((d) => exts.map((x) => pathMod.join(d, given + x))).find(isFile) || '';
+            if (!resolved) return '';
+        }
+        const candidates = [swap(resolved)];
+        try { candidates.push(swap(fs.realpathSync(resolved))); } catch (e) { /* an unresolvable link leaves the first candidate only */ }
+        return candidates.find((c) => c && isFile(c)) || '';
+    };
+    // ===== END SHARED: ffprobe path =====
     // #endregion
 
     // Missing/partial probe data fails the file with a clear reason, rather than an uncaught TypeError on the first file.ffProbeData.streams access below.
@@ -2020,6 +2054,15 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     const alwaysDropSubs  = ['xsub', 'dvb_teletext'];
     const mkvOnlyDropSubs = ['ttml'];
     const mp4OnlyDropSubs = ['hdmv_pgs_subtitle', 'dvb_subtitle', 'arib_caption', 'hdmv_text_subtitle'];
+    // A VobSub copied into mp4 keeps its last display set only if that packet carries a duration: the mov muxer writes a duration-less last sample 0
+    // long and ends the track's edit list on it, so every reader honouring edit lists (ffmpeg, ffprobe, Jellyfin) skips it and the next mp4 remux
+    // deletes it - measured on 8.1.2, 5 of 6 sets from an mkv that ffmpeg (this plugin's own container=mkv remux of a DVD .mpg) or mkvmerge wrote
+    // without block durations. Each copied dvd_subtitle passes through setts, which gives a packet with no duration 1 tick and keeps one it has (a
+    // rip's 73 of 73 sets kept): 6 of 6, through a later mp4 remux too. One tick rather than a span: ffmpeg's decoder ends a set at the SPU's own stop
+    // time either way (the last set still rendered 0.66 s past its start), and a 5 s span ran the subtitle track 3.2 s past the file's end. DURATION +
+    // not(DURATION) is if(DURATION,DURATION,1) without a comma: Tdarr splits a preset with an argument splitter of its own, so the filter carries no
+    // comma, space or quote whose escaping it would depend on.
+    const VOBSUB_MP4_DURATION_BSF = 'setts=duration=DURATION+not(DURATION)';
 
     // #region SHARED helpers (1 section: decodable text subtitle vocabulary)
     // ===== SHARED [clean_and_remux, sub_worker]: decodable text subtitle vocabulary =====
@@ -2323,37 +2366,47 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     // ===== SHARED [clean_and_remux, sub_worker]: subtitle cue span =====
     // -=-=-= SIDECAR_HASH_MAX / CUE_SPAN_SLACK_S  [clean_and_remux, sub_worker] =-=-=-
     // The ceiling on subtitle text read whole into memory - a sidecar, an embedded track decoded to a temp file, a bundle's subtitle; why 64 MiB and why
-    // each write-time -fs sits one byte above it is explained at sub_worker's embeddedTextHashes. CUE_SPAN_SLACK_S is how far short of the subtitle's
-    // own end a copy's last cue may stop and still count as the whole of it: a complete export ends where the stream does, to the centisecond.
+    // each write-time -fs sits one byte above it is explained at sub_worker's embeddedTextHashes. CUE_SPAN_SLACK_S is how far before the subtitle's own
+    // last cue a copy's last cue may start and still count as the whole of it: a copy re-timed up to 1 s earlier is a deliberate edit, never an error, and
+    // a complete export's last cue starts where the stream's does, to ASS's centisecond (measured on 8.1.2: 0 to 0.005 s after it).
     const SIDECAR_HASH_MAX = 64 * 1024 * 1024;
     const CUE_SPAN_SLACK_S = 1;
     // -=-=-= hmsSeconds  [clean_and_remux, sub_worker] =-=-=-
-    // A [H:]MM:SS[.,]fff stamp in seconds - a cue's timing (srt's decimal comma folded to a point) or a Matroska DURATION statistics tag, a missing one
-    // reading 0. clean_and_remux reads a subtitle's DURATION with it too, so a bundle's last cue and the stream's own end are parsed by one rule.
+    // A [H:]MM:SS[.,]fff stamp in seconds - a cue's timing (srt's decimal comma folded to a point) or a Matroska DURATION statistics tag (clean_and_remux's
+    // test for a track with no event), a missing one reading 0.
     const hmsSeconds = (stamp) => String(stamp || '').trim().replace(',', '.').split(':').reduce((acc, part) => acc * 60 + Number(part), 0);
     // -=-=-= cueSpan  [clean_and_remux, sub_worker] =-=-=-
-    // How many cues decoded subtitle text holds and where the LAST one ends, in seconds: { cues, end }. Whether a sidecar already on disk is the whole
-    // subtitle or only its start - a run that FAILS partway (an ffmpeg error, not a kill) still finalises every output, so its sidecar is well-formed and
-    // simply stops early, which no size or parse test can see, while a user's edit keeps the timeline. srt/vtt cues are their '-->' timing lines; ass/ssa cues
-    // their Dialogue lines, whose End is the third field in both formats. Untrusted text up to SIDECAR_HASH_MAX, so it is cut into lines first and each line
-    // tested with an anchored or literal-led pattern - nothing here can backtrack across lines (sub_worker's hasNoCues says what an unanchored ^\s* costs).
+    // How many cues decoded subtitle text holds, where the LAST one ends, and where the last to START starts, in seconds: { cues, end, last }. Whether a
+    // copy already on disk is the whole subtitle or only its start - a run that FAILS partway (an ffmpeg error, not a kill) still finalises every output,
+    // so its copy is well-formed and simply stops early, which no size or parse test can see, while a user's edit keeps the timeline. Both plugins hold a
+    // copy to `last`, never `end`: a cue held past the cut (a sign to the end) leaves the end where it was (measured on 8.1.2: a failed extract kept 359 of
+    // 401 cues and the stream's end), and ffmpeg decodes an ASS in script order, so the last line need not be the last cue (a sign typeset after the
+    // dialogue). srt/vtt cues are their '-->' timing lines, the start the token ahead of the arrow; ass/ssa cues their Dialogue lines, whose Start and End
+    // are the second and third fields in both formats. Untrusted text up to SIDECAR_HASH_MAX, so it is cut into lines first and each piece tested with an
+    // anchored or literal-led pattern - nothing here can backtrack across lines (sub_worker's hasNoCues says what an unanchored ^\s* costs).
     const cueSpan = (text, ext) => {
         const ass = ext === 'ass' || ext === 'ssa';
-        let cues = 0; let end = 0;
+        let cues = 0; let end = 0; let last = 0;
         for (const line of String(text).split(/\r\n|[\n\r\u2028\u2029]/)) {
-            const m = ass ? /^[^\S\r\n\u2028\u2029]*Dialogue\s*:[^,]*,[^,]*,([^,]*),/i.exec(line) : /-->[ \t]*((?:\d+:)?\d{1,2}:\d{1,2}[.,]\d{1,3})/.exec(line);
+            const m = ass ? /^[^\S\r\n\u2028\u2029]*Dialogue\s*:[^,]*,([^,]*),([^,]*),/i.exec(line)
+                : /-->[ \t]*((?:\d+:)?\d{1,2}:\d{1,2}[.,]\d{1,3})/.exec(line);
             if (!m) continue;
-            const t = hmsSeconds(m[1]);
+            const t = hmsSeconds(ass ? m[2] : m[1]);
             if (!Number.isFinite(t)) continue;
             cues += 1;
             if (t > end) end = t;
+            // The start: Dialogue's second field, or the whitespace-free token ahead of the arrow, held to a stamp's shape before it is read.
+            const ahead = ass ? m[1] : line.slice(0, m.index).trimEnd();
+            const from = ass ? ahead : ahead.slice(Math.max(ahead.lastIndexOf(' '), ahead.lastIndexOf('\t')) + 1);
+            const s = ass || /^(?:\d+:)?\d{1,2}:\d{1,2}[.,]\d{1,3}$/.test(from) ? hmsSeconds(from) : NaN;
+            if (s > last) last = s;
         }
-        return { cues, end };
+        return { cues, end, last };
     };
     // -=-=-= readBundleSubtitle  [clean_and_remux, sub_worker] =-=-=-
     // The subtitle inside a styled .mks bundle, decoded to ASS by ffmpeg into a private temp dir at the times the bundle stores (-copyts: ffmpeg otherwise
-    // moves an input back by the start it reads, a bundle's first cue's time wherever it reads one - read so, a complete bundle whose first cue is past
-    // CUE_SPAN_SLACK_S ended that much short of its stream), and the codec of each font attachment ffmpeg's input listing names ("Stream #0:1:
+    // moves an input back by the start it reads, a bundle's first cue's time wherever it reads one - read so, a complete bundle whose first cue is late
+    // reads as ending that much short of its stream), and the codec of each font attachment ffmpeg's input listing names ("Stream #0:1:
     // Attachment: ttf", measured on 7.1.4; 8.x appends ", start S" on a stream that starts after 0). { state: 'ok', buf, fonts }, or { state:
     // 'unreadable', opened } when ffmpeg RAN and could not decode it - opened when it got as far as listing the input ("Input #0"), as a bundle does
     // whose subtitle is not UTF-8 (decode exit 69), and not for what an interrupted export leaves: killed mid-write it ends "File ended prematurely",
@@ -2386,6 +2439,60 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         } catch (e) { /* not judged - the caller keeps its old answer */ }
         try { fs.rmSync(dir, { recursive: true, force: true }); } catch (e) { /* best effort - a temp dir left behind is harmless */ }
         return res;
+    };
+    // -=-=-= SUBTITLE_LEAD_MAX_S / subtitleLead  [clean_and_remux, sub_worker] =-=-=-
+    // How far an export of subtitle s lands out of time against its video and audio, from the start_time values ffprobe gives the streams and the file:
+    // { lead, beforeFile, av, own, file, holder } in seconds. ffmpeg starts a file at its earliest timed stream - video, audio, a cover-art video track - or
+    // at its earliest subtitle, text or image, when that is less than 1 s ahead of them, and every remux takes that start off each packet; a subtitle
+    // further ahead goes negative, and the Matroska muxer moves its whole export forward to 0. A sidecar or a bundle so carries its cues from the earlier of
+    // the file's start and the subtitle's own, while the file, once whatever started it ahead of the picture is fixed or gone, starts with its video and
+    // audio (`av`, cover art left out). `lead` is the gap. Measured on 8.1.2 through both plugins' round trips: leads of 2.5 and 0.3 s landed 2.5 and
+    // 0.3 s late in srt, WebVTT, ASS and bundles alike and 2.5 and 0.28 s late in image sidecars (.sup), as did a track starting after the picture beside
+    // a subtitle 0.3 s ahead, and one beside a cover-art track 1 s ahead (1 s late). Sidecars taken while a track ahead of the picture stayed in the file
+    // and held its start - its own, under remove_source=false, or a PGS beside it - kept in time only until that track was fixed as its refusal asks,
+    // then landed 0.3 s late; so the lead counts from the picture whatever the file keeps. `beforeFile` is how far it starts ahead of the file's own start, 1 s
+    // or more where it is not 0; an mp4 conversion or copy of such a track goes wrong in the file itself (measured: a converted srt's cues 1.0 s early
+    // and stretched at leads of 1.2 and 2.5 s, in time at 0.3 and 0.9 s; a VobSub or mov_text copied 2.5 s ahead lost 2 of 6 display sets or 1 of 5
+    // cues and the rest moved, in time at 0.3 s). `holder` names what sets the export's start, for the refusal's words. A missing value reads as no lead.
+    // SUBTITLE_LEAD_MAX_S is the lead an export may carry: above every lead ordinary files showed by this formula - in 2539 files, 35 of 1434 text subtitle
+    // streams led at all, by 0.017-0.023 s, where mp4 audio priming or a Matroska cover-art track or other subtitle starts the file that little ahead, and
+    // broadcast DVB and teletext subtitles by 0.085-0.208 s - and below the least measured to land late (0.3 s).
+    const SUBTITLE_LEAD_MAX_S = 0.25;
+    const subtitleLead = (s, streams, format) => {
+        const startOf = (x) => Number.parseFloat(x?.start_time);
+        const file = startOf(format);
+        // ffprobe fills an unprobed Matroska track's start_time and duration with the file's - its probe read no packet of the track, which so starts past
+        // the probe window - so such a start is read as unknown: it neither leads, nor holds the file's start, nor stands for the picture's.
+        const filled = (x) => /matroska/i.test(String(format?.format_name || '')) && Number.isFinite(Number.parseFloat(x?.duration)) && startOf(x) === file;
+        const isAv = (x) => ['video', 'audio'].includes(codecTypeOf(x)) && !isCoverArt(x);
+        const avs = streams.filter((x) => isAv(x) && !filled(x)).map(startOf).filter(Number.isFinite);
+        const own = filled(s) ? NaN : startOf(s);
+        if (!avs.length) return { lead: 0, beforeFile: 0, av: 0, own, file, holder: null };
+        const av = Math.min(...avs);
+        const from = Math.min(...[file, own].filter(Number.isFinite), av);
+        // 'self' where the subtitle's own start is where its export starts; otherwise the stream holding the file's start ahead of the picture, or null.
+        const self = Number.isFinite(own) && !(file < own);
+        const ahead = streams.filter((x) => !isAv(x) && ['video', 'subtitle'].includes(codecTypeOf(x)) && !filled(x) && startOf(x) >= file && startOf(x) < av);
+        const holder = self ? 'self' : ahead.sort((a, b) => startOf(a) - startOf(b))[0] || null;
+        return { lead: Math.max(0, av - from), beforeFile: Number.isFinite(file) && Number.isFinite(own) ? Math.max(0, file - own) : 0, av, own, file, holder };
+    };
+    // -=-=-= leadWords / leadRemedy  [clean_and_remux, sub_worker] =-=-=-
+    // The refusal's opening, worded once for both plugins: the subtitle's own start ahead of the picture, or the file's, naming the stream that holds it - a
+    // cover-art track as one.
+    const leadWords = (what, l) => {
+        if (l.holder === 'self') return `This ${what} starts ${(l.av - l.own).toFixed(2)} s ahead of the video and audio, which start at ${l.av.toFixed(2)} s`;
+        const by = !l.holder ? '' : isCoverArt(l.holder) ? `, at its cover-art track (stream ${l.holder.index})`
+            : `, at the first cue of subtitle stream ${l.holder.index}`;
+        return `This file starts ${(l.av - l.file).toFixed(2)} s ahead of its video and audio, which start at ${l.av.toFixed(2)} s${by}`;
+    };
+    // The refusal's remedy. Measured on 8.1.2: with the refused track's cues ahead of the picture deleted, or moved to start with it, its own export kept
+    // each cue in time on every route measured (srt, WebVTT, ASS, bundle, .sup), and a file whose cover art is an attachment rather than a track starts
+    // with its video and audio. Either moves the file's start, which is why the lead counts from the picture (subtitleLead).
+    const leadRemedy = (l) => {
+        if (l.holder === 'self') return `delete or move its cues before ${l.av.toFixed(2)} s and remux`;
+        if (!l.holder) return `remux it so nothing starts before ${l.av.toFixed(2)} s`;
+        return isCoverArt(l.holder) ? 'remux it with its cover art as an attachment rather than a track'
+            : `delete or move the cues of subtitle stream ${l.holder.index} before ${l.av.toFixed(2)} s and remux`;
     };
     // ===== END SHARED: subtitle cue span =====
     // #endregion
@@ -3702,6 +3809,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         // refusal in the stream loop) - so the file fails with the styled original intact rather than flattening it to mov_text for good: see the check
         // after the stream loop.
         let bundleHeldCount = 0;
+        let leadHeldCount = 0;   // subtitles an mp4 remux would land out of time - any at all fails the file after the stream loop
         // The font attachments a styled-subtitle bundle carries. Read once here: they are the same set for every styled subtitle in the file, and the
         // pre-scan below needs them before the stream loop runs.
         const styledFontIndices = streams
@@ -3710,15 +3818,6 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         const statisticsTag = (s, key) => {
             const hit = Object.keys(s.tags || {}).find((k) => new RegExp(`^${key}(-[a-z]+)?$`, 'i').test(k));
             return hit === undefined ? '' : String(s.tags[hit] ?? '').trim();
-        };
-        // Where a subtitle stream ENDS, in seconds, or 0 when no probe says: ffprobe's own duration (mp4), else Matroska's per-track DURATION statistics
-        // tag (written by both ffmpeg and mkvmerge, as H:MM:SS.nnnnnnnnn), else mediaInfo's. The yardstick an existing bundle's last cue is held to.
-        const subtitleEndSec = (ffstream) => {
-            for (const v of [ffstream.duration, hmsSeconds(statisticsTag(ffstream, 'DURATION')), mediaInfoFor(ffstream)?.Duration]) {
-                const n = Number(v);
-                if (Number.isFinite(n) && n > 0) return n;
-            }
-            return 0;
         };
         // Whether a subtitle track holds no event, by its statistics tags: a NUMBER_OF_FRAMES of 0 (mkvmerge, mkvpropedit), or where none is written a zero
         // DURATION (ffmpeg writes DURATION alone, afresh on every mux). Asked before the export because no placement answers it for a bundle: the Matroska
@@ -3733,18 +3832,64 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         };
         // A styled subtitle the mp4 export bundles: the one test the unmapped pre-scan and the stream loop share, so the two cannot pick different streams.
         const styledBundled = (s) => styledSubExported(codecNameOf(s)) && !subtitleTrackEmpty(s);
-        // What a styled bundle already in the library is worth, judged ONE way for both routes - the mapped one reads it in place, the unmapped one from a
-        // private staging copy of the server's file - so they cannot disagree about whether a sidecar holds the only copy: 'trust' (its cues reach the
-        // stream's end, or it could not be judged, which keeps the trust it had), 'short' (its cues stop more than CUE_SPAN_SLACK_S short of the stream's
-        // end - a run that failed partway still finalises it, and so does an edit that cut the tail - so it is neither trusted nor replaced), or 'replace'
-        // (ffmpeg cannot decode it, or it decodes to no cue: what an interrupted export leaves).
+        // How long the read of a subtitle's last cue may run, and how much it may print. Where the track is indexed the read costs a few blocks (Matroska
+        // indexes subtitle blocks: 20-160 ms measured on 8.1.2, files of 6 MB to 4.3 GB); where it is not, the whole file (4.9 GB in 8.2 s alone and 16.3 s
+        // beside a second whole-file read, on this Mac's SSD; a share reads about 110 MB/s). So the ceiling bounds an unindexed file at about 13 GB over a
+        // share and stays well inside the Worker Stall Detector's default 300 s - per TRACK: each styled track with a bundle on disk is read on its own, so a
+        // pass over several unindexed ones can spend that long on each. The listing is a row of about 19 bytes a packet, held to the ceiling on subtitle
+        // text read into memory.
+        const LAST_CUE_TIMEOUT_MS = 120000;
+        // Where a subtitle track's last cue starts, on a bundle's timeline, read off this pass's file: { at } in seconds, or { why } it could not be read.
+        // ffprobe seeks past the end, which lands on the track's last index point, and lists each packet from there to the end of the file - seeking to the
+        // end instead reads the same packets, indexed or not (measured on 8.1.2). The last packet's pts less the format start the same read reports is where
+        // an export puts that cue: every remux takes the file's start off each packet (measured at file starts of 0, 0.08 and 1.4 s and beside an Opus
+        // track's codec delay). Not for a track starting more than 1 s ahead of its video and audio, which the file's start leaves out and whose whole
+        // export moves forward - but no such track reaches this read: its export is refused first (subtitleLead), in the pre-scan and the stream loop.
+        const lastCueStart = (ffstream) => {
+            const ffprobe = deriveFfprobePath(ffmpegPathOf(otherArguments));
+            if (!ffprobe) return { why: 'no ffprobe beside ffmpeg' };
+            // awk-ffmpeg-test's cmdtest row lastcue:read runs this argv on every node, held to it by its mirror (render:lastcue-argv).
+            const args = ['-v', 'error', '-select_streams', String(ffstream.index), '-read_intervals', '999999%', '-show_entries',
+                'packet=pts_time:format=start_time', '-of', 'csv', String(file._id || file.file || '')];
+            let r;
+            try {
+                r = require('child_process').spawnSync(ffprobe, args, { encoding: 'utf8', timeout: LAST_CUE_TIMEOUT_MS, killSignal: 'SIGKILL',
+                    maxBuffer: SIDECAR_HASH_MAX, stdio: ['ignore', 'pipe', 'ignore'] });
+            } catch (e) { return { why: 'ffprobe could not be started' }; }
+            if (r.error) return { why: r.error.code === 'ETIMEDOUT' ? `ffprobe ran past ${LAST_CUE_TIMEOUT_MS / 1000} s` : `ffprobe failed (${r.error.code})` };
+            if (r.status !== 0) return { why: `ffprobe exited ${r.status}` };
+            let last = -Infinity; let start = 0;
+            for (const row of String(r.stdout).split('\n')) {
+                const [kind, value] = row.split(',');
+                const t = Number.parseFloat(value);
+                if (kind === 'packet' && t > last) last = t;
+                else if (kind === 'format' && Number.isFinite(t)) start = t;
+            }
+            return last > -Infinity ? { at: last - start } : { why: 'ffprobe found no packet of it' };
+        };
+        // How far ahead of its picture a subtitle's export would carry it (subtitleLead), on this file's own probe.
+        const leadOf = (s) => subtitleLead(s, streams, file.ffProbeData.format);
+        // What a styled bundle already in the library is worth, judged ONE way for both routes - the mapped one reads it in place, the unmapped one from
+        // a private staging copy of the server's file - so they cannot disagree about whether a sidecar holds the only copy: 'trust' (its last cue starts
+        // no more than CUE_SPAN_SLACK_S before the subtitle's own, or it could not be judged, which keeps the trust it had), 'hold' (earlier than that -
+        // with `last` and `streamLast` - or the subtitle's own could not be read - with `why`: neither trusted nor replaced) or 'replace' (ffmpeg cannot
+        // decode it, or it decodes to no cue: what an interrupted export leaves). Only the last cue is held to, so an edit that keeps it - a cue cut from
+        // the head or the middle - is trusted, and the hold names the way to keep one that cuts it. The export is not atomic: on a mapped node the bundle
+        // is an extra output of the remux, written at its library name, so a run of this plugin that fails partway leaves it cut short (measured on
+        // 8.1.2: a run whose mp4 output hit the file-size limit finalised 383 of the bundle's 400 cues); an unmapped node uploads only an extraction that
+        // exited 0. Either route can also find one an older version, another tool or a full disk left. The subtitle's last cue is read off the file
+        // (lastCueStart), and the two compared start to start: the cue that ends last need not be the last (measured: a fansub whose last cue starts at
+        // 80.016 s has one ending at 84.606 s). Never off its statistics tags, which can be a span, stale or absent (measured: mkvmerge's DURATION of
+        // 1305 s on a track whose last cue starts at 1397.5 s; ffmpeg rewrites DURATION and copies the rest; ffmpeg's own mux writes DURATION alone).
         const judgeBundle = (localPath, ffstream) => {
             const bundle = readBundleSubtitle(localPath);
             if (bundle.state === 'unknown') return { verdict: 'trust' };
-            const span = bundle.state === 'ok' ? cueSpan(bundle.buf.toString('utf8'), 'ass') : { cues: 0, end: 0 };
-            const streamEnd = subtitleEndSec(ffstream);
-            if (span.cues && streamEnd && span.end < streamEnd - CUE_SPAN_SLACK_S) return { verdict: 'short', end: span.end, streamEnd };
-            return { verdict: span.cues ? 'trust' : 'replace' };
+            const text = bundle.state === 'ok' ? bundle.buf.toString('utf8') : '';
+            const span = cueSpan(text, 'ass');
+            if (!span.cues) return { verdict: 'replace' };
+            const stream = lastCueStart(ffstream);
+            if (stream.why) return { verdict: 'hold', why: stream.why };
+            return span.last < stream.at - CUE_SPAN_SLACK_S ? { verdict: 'hold', last: span.last, streamLast: stream.at } : { verdict: 'trust' };
         };
         // WHAT a sidecar export is called and WHICH ffmpeg selection produces it, for the two sites that need it: the unmapped pre-scan below (which hands the
         // tokens to placeSidecars as argv) and stageSidecar, which serves both in-loop branches and owns the single sidecarOut append. A divergence between
@@ -3774,8 +3919,8 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
                 // upload refused or timed out, a staging or extraction fault). A styled export never flattens over one (see the styled refusal); only a path
                 // no translator maps, a permanent gap, does.
                 unconfirmed: new Set(),
-                // Bundles already on the server, judged: trusted ones answer 'exists', short ones are held.
-                trusted: new Set(), short: new Map(),
+                // Bundles already on the server, judged (judgeBundle): trusted ones answer 'exists', held ones keep their verdict for the hold line.
+                trusted: new Set(), held: new Map(),
             };
             if (!isUnmappedNode) return record;
             const exportJobs = [];
@@ -3787,6 +3932,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
                 const styled = styledBundled(s);
                 const image = imageSubDropped(codec) && removeImageSubs === 'export';
                 if (!styled && !image) continue;
+                if (leadOf(s).lead > SUBTITLE_LEAD_MAX_S) continue;   // refused in the loop, with nothing probed or uploaded
                 const { name, mapTokens } = sidecarPlan(s, styled);
                 if (Buffer.byteLength(name, 'utf8') > NAME_BYTE_CAP) continue;   // refused in the loop (stageSidecar), with nothing probed or uploaded
                 const dest = serverSidePath(path.join(libDir, name));
@@ -3805,12 +3951,12 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
                     const local = path.join(stageDir, 'b.mks');
                     // Fetched whole, with no byte cap, deliberately: a bundle's size is its fonts, which the Matroska muxer writes ahead of the first cue
                     // (measured: a 72 MB font at byte 97, the subtitle after it), so no text cap bounds it - and a cap whose 'over' meant trust would hand
-                    // a truncated large bundle the only copy, where judged here it is 'short' and held (measured: a killed export kept 385 of 600 cues).
+                    // a truncated large bundle the only copy, where judged here it is held (measured: a killed export kept 385 of 600 cues).
                     there = sidecarExistsRemote(dest, local);
                     if (there.state === 'present') {
                         const judged = judgeBundle(local, s);
                         if (judged.verdict === 'trust') { record.trusted.add(name); continue; }
-                        if (judged.verdict === 'short') { record.short.set(name, { end: judged.end, streamEnd: judged.streamEnd }); continue; }
+                        if (judged.verdict === 'hold') { record.held.set(name, judged); continue; }
                     }
                 } catch (e) {
                     there = { state: 'unknown', why: `could not stage it for a check (${e && e.message ? e.message : e})` };
@@ -3834,9 +3980,9 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         };
         // The mechanical half of an export, shared by the image-sub and the styled-bundle branches so the two cannot stage a file differently: the path join,
         // the unmapped-node lookups, the refusal tests, the already-exists probe, and the single sidecarOut append that rides the export on the remux.
-        // Returns { status, name, why?, bytes?, end?, streamEnd? } - status 'placed' (unmapped, already uploaded), 'empty' (unmapped, the decode produced
-        // nothing), 'exists', 'queued' or 'refused'. A refusal names only the CAUSE in `why`: 'unmapped' and 'unconfirmed' (preplaced.failed holds the
-        // detail), 'namecap' (with `bytes`), 'unsafe', 'symlink', 'leftover', and 'short' (with `end` and `streamEnd`; a styled bundle only).
+        // Returns { status, name, why?, bytes?, judged? } - status 'placed' (unmapped, already uploaded), 'empty' (unmapped, the decode produced nothing),
+        // 'exists', 'queued' or 'refused'. A refusal names only the CAUSE in `why`: 'unmapped' and 'unconfirmed' (preplaced.failed holds the detail),
+        // 'namecap' (with `bytes`), 'unsafe', 'symlink', 'leftover', and 'held' (with judgeBundle's verdict as `judged`; a styled bundle only).
         const stageSidecar = (ffstream, styled) => {
             const { name, mapTokens } = sidecarPlan(ffstream, styled);
             const sidecarPath = path.join(libDir, name);
@@ -3850,7 +3996,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
             if (isUnmappedNode) {
                 if (preplaced.placed.has(name)) return { status: 'placed', name };
                 if (preplaced.trusted.has(name)) return { status: 'exists', name };
-                if (preplaced.short.has(name)) return { status: 'refused', name, why: 'short', ...preplaced.short.get(name) };
+                if (preplaced.held.has(name)) return { status: 'refused', name, why: 'held', judged: preplaced.held.get(name) };
                 if (preplaced.empty.has(name)) return { status: 'empty', name };
                 return { status: 'refused', name, why: preplaced.unconfirmed.has(name) ? 'unconfirmed' : 'unmapped' };
             }
@@ -3861,13 +4007,13 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
             // and a completed export always drops it, so it can only be a run that died mid-write - and a raw bitmap .sup is never user-authored (any OCR
             // happens after a completed run, once the stream is already gone). A STYLED bundle may since have been edited, so one that holds the subtitle is
             // trusted and the drop goes ahead - forcing it (-y) could only destroy that work. judgeBundle tells that apart from what an interrupted export
-            // leaves: 'replace' is deleted and re-exported, 'short' fails the file with the subtitle intact. A file that cannot be deleted is refused rather
+            // leaves: 'replace' is deleted and re-exported, 'hold' fails the file with the subtitle intact. A file that cannot be deleted is refused rather
             // than trusted: each one reaching that is known bad. A symbolic link at the name is refused first (isSymlinkAt).
             if (isSymlinkAt(sidecarPath)) return { status: 'refused', name, why: 'symlink' };
             if (fs.existsSync(sidecarPath)) {
                 if (styled && fileHasBytes(sidecarPath)) {
                     const judged = judgeBundle(sidecarPath, ffstream);
-                    if (judged.verdict === 'short') return { status: 'refused', name, why: 'short', end: judged.end, streamEnd: judged.streamEnd };
+                    if (judged.verdict === 'hold') return { status: 'refused', name, why: 'held', judged };
                     if (judged.verdict === 'trust') return { status: 'exists', name };
                 }
                 try { fs.unlinkSync(sidecarPath); } catch (e) { return { status: 'refused', name, why: 'leftover' }; }
@@ -3876,7 +4022,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
             return { status: 'queued', name };
         };
         // A refusal's CAUSE, worded once for both callers with the remedy where the user has one; each appends the CONSEQUENCE its own way: an image refusal
-        // keeps the subtitle and fails the file, and so does a styled one (bundleHeldCount) unless no translator maps the library (the styled refusal). 'short'
+        // keeps the subtitle and fails the file, and so does a styled one (bundleHeldCount) unless no translator maps the library (the styled refusal). 'held'
         // is a styled bundle's alone, worded there. 'unconfirmed' reads the 'unmapped' entry: the two differ only in what follows, and preplaced.failed holds
         // the detail of both.
         const refusalCause = (why, name, bytes) => ({
@@ -3886,6 +4032,8 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
             leftover: `An incomplete ${name} from an earlier run could not be deleted to export it again - delete it and requeue`,
             symlink: `${name} in the library is a symbolic link - not exporting through it, since it could point anywhere; remove it and requeue`,
         }[why === 'unconfirmed' ? 'unmapped' : why]);
+        // A refusal of a subtitle ahead of its picture (subtitleLead), for the bundle, the image sidecar and the mp4 conversion alike.
+        const leadLine = (what, l, outcome, done) => `${leadWords(what, l)} - ${outcome}, so it is not ${done} - ${leadRemedy(l)}, then requeue`;
         const preplaced = preplaceUnmappedExports();
         // The closed-caption tracks sub_worker imported (the imported caption track section): dropping one leaves the captions at most in sub_worker's
         // hidden staging sidecar - kept while the import job is still running (sub_worker does not re-import a track removed after its import), deleted
@@ -4144,7 +4292,19 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
                 // those filters below, which log the real reason. Only the export defers this way; 'all' keeps reporting the drop as its own.
                 const exportSuppressed = removeImageSubs === 'export' && subFilterDrops(ffstream);
                 let exportRefused = false;
-                if (imageSubDrop && removeImageSubs === 'export' && !exportSuppressed) {
+                // An image subtitle whose sidecar would land more than SUBTITLE_LEAD_MAX_S out of time (subtitleLead) is not exported - measured on 8.1.2: a
+                // PGS 2.5 s ahead of its picture 2.5 s late, mp4 or mkv. On mp4, and wherever the container drops it anyway, the file is held as for any
+                // refused export, as every lead refusal here holds an mp4 conversion: mp4 drops a PGS, and a VobSub copied in 1 s or more ahead of its
+                // picture lost display sets (2 of 6 at 2.5 s, the next pass exporting the rest and dropping it; at 0.3 s it copied in time). On Matroska
+                // it stays in the file (exportKept), its timing intact through later remuxes.
+                const exportLead = imageSubDrop && removeImageSubs === 'export' && !exportSuppressed ? leadOf(ffstream) : { lead: 0 };
+                const exportKept = exportLead.lead > SUBTITLE_LEAD_MAX_S && dstContainer !== 'mp4' && !subFormatDropped(ffstreamCodec);
+                if (exportLead.lead > SUBTITLE_LEAD_MAX_S) {
+                    if (!exportKept) { exportRefused = true; exportRefusedCount += 1; }
+                    const late = `its sidecar would land every cue ${exportLead.lead.toFixed(2)} s late once the file is remuxed`;
+                    const line = leadLine('image subtitle', exportLead, late, exportKept ? 'exported and stays in the file' : 'exported');
+                    response.infoLog += `☒${streamTag(ffstream.index)}[remove_imagesubs=export] ${line}\n`;
+                } else if (imageSubDrop && removeImageSubs === 'export' && !exportSuppressed) {
                     const { status, name: sidecarName, why, bytes } = stageSidecar(ffstream, false);
                     const inputTag = `${streamTag(ffstream.index)}[remove_imagesubs=export]`;
                     if (status === 'queued') {
@@ -4165,7 +4325,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
                         response.infoLog += `☒${inputTag} ${refusalCause(why, sidecarName, bytes)}, keeping the subtitle\n`;
                     }
                 }
-                if (imageSubDrop && !exportRefused && !exportSuppressed) {
+                if (imageSubDrop && !exportRefused && !exportSuppressed && !exportKept) {
                     // A codec that is ALSO in alwaysDropSubs (xsub) is removed whatever remove_imagesubs says, so it carries no input tag even
                     // when an export ran first - the export is caused by the setting, the removal is not, and the tag names the cause.
                     const imgCause = alwaysDropSubs.includes(ffstreamCodec) ? '' : `[remove_imagesubs=${removeImageSubs}]`;
@@ -4223,8 +4383,12 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
                 // filter, so a track language_sub or remove_sub_sdh discards is never exported first. The export must SUCCEED for the drop to be safe (the
                 // bundle then holds the only styled copy), so a refusal keeps the track - see the refusal below. One holding no subtitle event is never
                 // bundled (styledBundled): it is removed as empty, its fonts left to the orphan rule, as is one whose unmapped extraction wrote nothing.
+                // A styled subtitle more than SUBTITLE_LEAD_MAX_S ahead of its picture is refused before anything else: its bundle would land every cue that
+                // much late once the file is remuxed (subtitleLead), and the refusal holds the file as every styled refusal does.
                 if (styledSubExported(ffstreamCodec)) {
-                    const staged = styledBundled(ffstream) ? stageSidecar(ffstream, true) : { status: 'empty' };
+                    const lead = styledBundled(ffstream) ? leadOf(ffstream) : { lead: 0 };
+                    const staged = !styledBundled(ffstream) ? { status: 'empty' }
+                        : lead.lead > SUBTITLE_LEAD_MAX_S ? { status: 'refused', why: 'lead', lead } : stageSidecar(ffstream, true);
                     const { status, name: sidecarName, why, bytes } = staged;
                     const inputTag = `${streamTag(ffstream.index)}[container=mp4]`;
                     const fontNote = styledFontIndices.length
@@ -4249,10 +4413,15 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
                         const flattens = why === 'unmapped';
                         const consequence = flattens ? '; converting to mov_text instead, which loses the styling' : (why === 'unconfirmed'
                             ? '; a fault a requeue can clear, so the styled subtitle is not flattened over it - requeue once it is resolved' : '');
-                        const line = why === 'short' ? `${sidecarName} already in the library stops at ${Number(staged.end).toFixed(1)} s but this subtitle `
-                            + `runs to ${Number(staged.streamEnd).toFixed(1)} s - a run that failed partway, or an edit that cut the end, so it cannot be `
-                            + 'trusted with the only copy - delete it and requeue to export the whole subtitle'
-                            : `${refusalCause(why, sidecarName, bytes)}${consequence}`;
+                        const { judged } = staged;
+                        const line = why === 'lead' ? leadLine('styled subtitle', staged.lead,
+                            `its bundle would land every cue ${staged.lead.lead.toFixed(2)} s late once the file is remuxed`, 'exported')
+                            : why !== 'held' ? `${refusalCause(why, sidecarName, bytes)}${consequence}` : (judged.why
+                            ? `${sidecarName} already in the library cannot be checked - this subtitle's last cue could not be read (${judged.why})`
+                            + ' - delete it, or move it out of the library if it is your own edit, and requeue to export the whole subtitle'
+                            : `${sidecarName} already in the library has its last cue at ${judged.last.toFixed(2)} s but this subtitle's is at`
+                            + ` ${judged.streamLast.toFixed(2)} s - a run that failed partway, or an edit that cut the end, so it cannot be trusted with the`
+                            + ' only copy - delete it, or move it out of the library if the cut is your own edit, and requeue to export the whole subtitle');
                         response.infoLog += `☒${inputTag} ${line}\n`;
                         if (!flattens) { bundleHeldCount += 1; continue; }
                     }
@@ -4305,6 +4474,31 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
                 else if (dstContainer === 'mp4'
                     && ['subrip', 'srt', 'ass', 'ssa', 'webvtt', 'text', ...CC_STREAM_SUBS, ...LEGACY_TEXT_SUBS].includes(ffstreamCodec))
                     subConvertTarget = 'mov_text';
+                // An mp4 conversion or copy of a subtitle that starts ahead of the file itself (subtitleLead's beforeFile: 1 s or more ahead of its picture)
+                // goes wrong in the file (measured on 8.1.2 - see subtitleLead), so the file is held as for a styled refusal (leadHeldCount). A refused
+                // image export is held already. A track already in an mp4-family source is no copy of this plugin's, but any remux of the file lands it
+                // out of time all the same (ffmpeg -copyts or MP4Box can write one, the mov muxer's empty leading sample reading as its start). One remux
+                // dropping every subtitle packet before the file's start, on every subtitle stream at once, kept every later cue in time through later
+                // plain remuxes (measured on 8.1.2: a mov_text 2.5 s ahead; one whose only early packet was that empty sample; two mov_text, and a
+                // mov_text beside two VobSubs). A command for one track would be a remux landing the others out of time (another mov_text 4.068 s
+                // early, a VobSub 1.101 s early and a set short), and a cue still showing at the file's start goes with its packet.
+                if (dstContainer === 'mp4' && !exportRefused && leadOf(ffstream).beforeFile > SUBTITLE_LEAD_MAX_S) {
+                    const [outcome, done] = subConvertTarget === 'mov_text'
+                        ? ['converted to mov_text, its cues would land out of time in the file', 'converted']
+                        : ['copied into mp4, its cues would land out of time in the file and some would be lost', 'copied'];
+                    const line = isMp4Family(srcContainer) && !subConvertTarget
+                        ? `${leadWords('subtitle', leadOf(ffstream))} - already in this file, where any remux would land its cues out of time, so the file is`
+                        + ' not remuxed - drop every subtitle packet before the file\'s start (a cue still showing then goes with it) and remux (in a shell:'
+                        + ' ffmpeg -i IN -map 0 -c copy -bsf:s "noise=drop=lt(pts*tb\\,0)" OUT), then requeue'
+                        : leadLine('subtitle', leadOf(ffstream), outcome, done);
+                    response.infoLog += `☒${streamTag(ffstream.index)}[container=mp4] ${line}\n`;
+                    leadHeldCount += 1;
+                    continue;
+                }
+                if (dstContainer === 'mp4' && ffstreamCodec === 'dvd_subtitle') {
+                    workDone += `☐${streamTag(ffstream.index)}[container=mp4] Timing every VobSub display set, so the mp4 keeps the last one\n`;
+                    extraArguments += ` -bsf:s:${subtitleOutOrdinal} ${VOBSUB_MP4_DURATION_BSF}`;
+                }
                 if (subConvertTarget) {
                     // The ENCODER and the codec that ends up in the container are the same everywhere except `text`, which matroska stores as subrip
                     // (S_TEXT/UTF8). Both the log and the predicted-output summary name what the file will actually carry, not the flag we passed.
@@ -4533,6 +4727,10 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         if (bundleHeldCount) {
             failWithBuffers(`[container=mp4] ${bundleHeldCount} styled subtitle${bundleHeldCount === 1 ? '' : 's'} could not be exported to a bundle, see the `
                 + 'reasons above - nothing was flattened or removed');
+        }
+        if (leadHeldCount) {
+            failWithBuffers(`[container=mp4] ${leadHeldCount} subtitle${leadHeldCount === 1 ? '' : 's'} would land out of time in an mp4 remux, see the`
+                + ' reasons above - nothing was converted or removed');
         }
         if (handlerRolesLost.length) {
             workDone += `☒[container=${dstContainer}] handler_name is being ${dstContainer === 'mkv' ? 'cleared' : 'replaced'} and was the only place these `
