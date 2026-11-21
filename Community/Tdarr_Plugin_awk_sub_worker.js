@@ -46,7 +46,7 @@ const details = () => ({
                 Embedded closed captions are why this plugin goes before video_clean: re-encoding the video is the one thing that can destroy them. Extract
                 with remove_source stops the file in a library that writes its output to another folder (folder-to-folder), since the sidecars would land
                 beside the source, where the output never sees them.`,
-    Version: '3.999.134',
+    Version: '3.999.135',
     Tags: 'pre-processing,post-processing,ffmpeg,subtitle only,configurable',
     Inputs: [
         {
@@ -884,9 +884,9 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     // ===== SHARED [audio_clean, clean_and_remux, stream_ordering, sub_worker, video_clean]: matroska-family container =====
     // -=-=-= isMatroskaFamily [all five] =-=-=-
     // The Matroska family: mkv, its audio (mka), subtitle (mks) and stereoscopic 3D (mk3d) spellings, and WebM, the Matroska subset. All of them store
-    // arbitrary tags and flags natively, so each "does this survive a remux" test starts here - and each consumer keeps its own measurement of the property
-    // it relies on. A .mk3d reads exactly as the same bytes named .mkv (every ffprobe and mediaInfo field, measured on jellyfin 7.1.4 and mediainfo.js
-    // 0.2.0); no plugin writes one, since ffmpeg picks no muxer by that extension, so only the tests that read a source meet it.
+    // arbitrary tags and flags natively, so each "does this survive a remux" test starts here - and each consumer keeps its own measurement of the property it
+    // relies on. A .mk3d reads exactly as the same bytes named .mkv (every ffprobe and mediaInfo field, measured on jellyfin 8.1.2 and mediainfo.js 0.2.0), and
+    // a plugin writing a file back into its own container writes a .mk3d through -f matroska (outputMuxerArg).
     const isMatroskaFamily = (container) => ['mkv', 'mka', 'mks', 'mk3d', 'webm'].includes(String(container || '').toLowerCase());
     // ===== END SHARED: matroska-family container =====
     // ===== SHARED [audio_clean, clean_and_remux, stream_ordering, sub_worker, video_clean]: read-back dispositions =====
@@ -900,7 +900,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     // item's stream, `withStream` makes an item of a changed copy, and `manual` is carriesDisposition's answer. Summary only - no plugin overrides these flags,
     // and only an audio or subtitle token prints a default one. ffmpeg and the mov muxer change flags no plugin asks for, each rule beside the code that
     // applies it (measured 2026-10-23 on jellyfin 7.1.4; the FFmpeg 7.1 source agrees - fftools set_dispositions, movenc enable_tracks).
-    const readBackDispositions = (container, list, manual, streamOf = (x) => x, withStream = (x, s) => s) => {
+    const readBackDispositions = (container, list, manual, streamOf = (x) => x, withStream = (x, s) => s, restated = new Set()) => {
         const mp4 = isMp4Family(container);
         if (!mp4 && !isMatroskaFamily(container)) return list;
         const flagged = (x, flags) => withStream(x, { ...streamOf(x), disposition: { ...(streamOf(x).disposition || {}), ...flags } });
@@ -930,7 +930,14 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
                 return gone.length ? flagged(x, Object.fromEntries(gone.map((k) => [k, 0]))) : x;
             });
         }
-        if (!mp4) return out;
+        // Matroska stores no captions flag: ffmpeg writes none into a .mkv, and a .webm's captions kind (D_WEBVTT/CAPTIONS) - or the same track an mkvmerge
+        // remux kept in a .mkv - copied into one becomes plain D_WEBVTT/SUBTITLES, reading back 0 (measured on jellyfin-ffmpeg 8.1.2). An mp4 SDH track carries
+        // hearing_impaired beside it, which is kept; a captions-only one the write restates (captionsRestate, its source index in `restated`) reads back
+        // hearing_impaired.
+        if (!mp4) {
+            return out.map((x) => (streamOf(x).disposition?.captions === 1
+                ? flagged(x, { captions: 0, ...(restated.has(streamOf(x).index) ? { hearing_impaired: 1 } : {}) }) : x));
+        }
         // The mov muxer writes every video stream but a cover as an ordinary track, read back with no attached_pic, still_image or timed_thumbnails flag
         // (attached_pic+default, attached_pic+timed_thumbnails - a QuickTime chapter-image track - still_image and timed_thumbnails alike, in mjpeg and png),
         // so there only an image codec still reads as cover art. It stores no original flag either: a copied one and a +original write both read back 0
@@ -946,6 +953,46 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
             if (!cover && !roles.length) return x;
             return flagged(x, { ...(cover ? Object.fromEntries(COVER_FLAGS.map((k) => [k, 0])) : {}), ...Object.fromEntries(roles.map((k) => [k, 0])) });
         });
+    };
+    // -=-=-= captionsRestate  [all five] =-=-=-
+    // A subtitle whose SDH role is the captions flag alone - a .webm's captions kind, or that track as an mkvmerge remux kept it in a .mkv - comes out of any
+    // write into Matroska plain, as Matroska stores no captions flag (readBackDispositions): a remux read back plain while Expected results said sdh, the role
+    // lost for good once remove_source took the sidecar (measured on 8.1.2). So each plugin's Matroska write restates it as hearing_impaired, the flag
+    // Matroska stores, as tag_disposition's promotion does. Only a write the plugin makes for its own reasons carries it; one it would not otherwise make
+    // keeps the file as it is, the flag still in it. `subs` are the write's subtitles in output order, `at` each one's -disposition:s: ordinal (its place in
+    // `subs` by default), `args` the write's own arguments with every -disposition it makes already in them, and `tag` the setting that names the target
+    // container, where one does. Returns those args with the restatement in, a ☐ line per track, and `restated`, the source indices readBackDispositions
+    // then reads back as hearing_impaired.
+    // ffmpeg writes only a stream's LAST -disposition, whichever specifier names it: 8.1.2 warns "Multiple -disposition options specified" and a
+    // +hearing_impaired ahead of a +comment on one subtitle read back comment alone (measured). So the restatement never adds a second option: it goes into
+    // the write's own one for the subtitle (+comment+hearing_impaired, read back as both), and is judged by the flags that option leaves the track - a
+    // whole set as written, else the track's own with its +flags and without its -flags. A whole set decides the roles: sub_worker's retag and import
+    // write one from the sidecar name, an SDH name as hearing_impaired, never captions. But its duplicate fold unions the copies' own flags, and
+    // captions+forced into Matroska read back forced alone, the SDH role lost with no line; captions+forced+hearing_impaired read back forced and
+    // hearing_impaired (measured on 8.1.2) - so a set naming captions takes hearing_impaired too. A write naming hearing_impaired is left to it. Every
+    // plugin writes a subtitle's flags as -disposition:s:N, the one form read here; stream_ordering's -disposition:0 pin is never written beside a
+    // restatement.
+    const captionsRestate = (container, subs, args = '', at = (s, k) => k, tag = '') => {
+        const out = { args: String(args || ''), log: '', restated: new Set() };
+        if (!isMatroskaFamily(container) || String(container || '').toLowerCase() === 'webm') return out;
+        subs.forEach((s, k) => {
+            const ord = at(s, k);
+            // The write's own option for this slot, outside every quoted value: the last one, the one ffmpeg writes.
+            const opt = new RegExp(`"[^"]*"|(?:^|\\s)-disposition:s:${ord}\\s+(\\S+)`, 'g');
+            let own = null;
+            for (let m = opt.exec(out.args); m; m = opt.exec(out.args)) if (m[1] !== undefined) own = m;
+            const value = own ? own[1] : '';
+            const whole = !!own && !/^[+-]/.test(value);
+            const sets = (f) => new RegExp(`(^|\\+)${f}([+-]|$)`).test(value);
+            const captions = (whole ? sets('captions') : s.disposition?.captions === 1 || sets('captions')) && !/-captions([+-]|$)/.test(value);
+            if (!captions || /(^|[+-])hearing_impaired([+-]|$)/.test(value) || (!whole && s.disposition?.hearing_impaired === 1)) return;
+            const end = own ? own.index + own[0].length : -1;
+            out.args = own ? `${out.args.slice(0, end)}+hearing_impaired${out.args.slice(end)}` : `${out.args} -disposition:s:${ord} +hearing_impaired`;
+            out.log += `☐${streamTag(s.index)}${tag} Set disposition (subtitle) hearing_impaired from the captions flag - Matroska stores no captions flag, so`
+                + ' the SDH role would be lost\n';
+            out.restated.add(s.index);
+        });
+        return out;
     };
     // ===== END SHARED: read-back dispositions =====
     // ===== SHARED [audio_clean, stream_ordering, sub_worker]: matroska cover keep =====
@@ -1162,16 +1209,18 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     // These four plugins write back into the source's own extension, and ffmpeg picks the muxer from the extension alone - which is wrong, or impossible,
     // for some extensions they accept (measured on jellyfin 7.1.4). .m4v and .m4a select the ipod muxer, which refuses HEVC, AV1, E-AC-3 and Opus, even on a
     // stream copy (exit 234); the mp4 muxer takes all of them into the same filename with identical iTunes tags and cover art, only major_brand moving to
-    // isom. .tp/.trp/.tod and .divx have no muxer by extension at all but are plain MPEG-TS and AVI. A null entry has no -f that serves it: .m2p/.vro/.mod/
-    // .evo (-f vob) and .dat (-f mpeg) take native DVD content but refuse a copied AAC track, so such a file is left for clean_and_remux to remux instead.
-    // .m2v is the raw mpeg2video muxer, which takes only MPEG-2 video (an H.264, HEVC or AV1 write-back fails), and no muxer takes .mpv at all.
-    // .rm's muxer exits 0 but writes every video as an RV20 stream (RV10 for rv10) that no longer decodes - a copy of rv10, rv20 or H.264 and an HEVC
-    // encode all decoded 0 frames - so a write-back would replace the file with one whose picture is gone (an audio-only .ra writes back whole, so it has
-    // no row); .rmvb, .ogm, .mk3d, .qt, .3gpp, .wm, .mpe and .dvr-ms have no muxer by extension (exit 234).
+    // isom. .tp/.trp/.tod and .divx have no muxer by extension at all but are plain MPEG-TS and AVI, and .mk3d is Matroska: -f matroska writes it byte for byte
+    // as the same file named .mkv (measured on jellyfin 8.1.2 under -fflags +bitexact; without it every write draws its own segment UID, .mkv or .mk3d), and
+    // its stereo mode, covers, chapters, tags and flags read back as from the .mkv. A null entry has no -f that serves it: .m2p/.vro/.mod/.evo (-f vob) and
+    // .dat (-f mpeg) take native DVD content but refuse a copied AAC track, so such a file is left for clean_and_remux to remux instead. .m2v is the raw
+    // mpeg2video muxer, which takes only MPEG-2 video (an H.264, HEVC or AV1 write-back fails), and no muxer takes .mpv at all. .rm's muxer exits 0 but writes
+    // every video as an RV20 stream (RV10 for rv10) that no longer decodes - a copy of rv10, rv20 or H.264 and an HEVC encode all decoded 0 frames - so a
+    // write-back would replace the file with one whose picture is gone (an audio-only .ra writes back whole, so it has no row); .rmvb, .ogm, .qt, .3gpp, .wm,
+    // .mpe and .dvr-ms have no muxer by extension (exit 234).
     // awk-ffmpeg-test's muxmatrix mirrors this table (guarded by selftest_mirrors) and re-measures its rows.
     const OUTPUT_MUXER_BY_EXT = {
-        m4v: 'mp4', m4a: 'mp4', tp: 'mpegts', trp: 'mpegts', tod: 'mpegts', divx: 'avi', m2p: null, vro: null, mod: null, evo: null, dat: null,
-        m2v: null, mpv: null, rm: null, rmvb: null, ogm: null, mk3d: null, qt: null, '3gpp': null, wm: null, mpe: null, 'dvr-ms': null,
+        m4v: 'mp4', m4a: 'mp4', tp: 'mpegts', trp: 'mpegts', tod: 'mpegts', divx: 'avi', mk3d: 'matroska', m2p: null, vro: null, mod: null,
+        evo: null, dat: null, m2v: null, mpv: null, rm: null, rmvb: null, ogm: null, qt: null, '3gpp': null, wm: null, mpe: null, 'dvr-ms': null,
     };
     // The output-side -f a container needs: '' where ffmpeg's own pick by extension is right, null where no muxer can write the extension back at all.
     const outputMuxerArg = (container) => {
@@ -1509,37 +1558,106 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     // -=-=-= codecIdNote  [all five] =-=-=-
     // mediaInfo still reads the CodecID ffmpeg cannot map, which tells the user which format such a subtitle is: ' (S_TEXT/USF)', or '' unread.
     const codecIdNote = (s) => { const id = mediaInfoFor(s)?.CodecID; return id ? ` (${logSafe(id)})` : ''; };
+    // -=-=-= WEBM_HOLDS  [all five] =-=-=-
+    // The codecs a .webm holds - its muxer refuses any other (exit 234) and drops an attachment - so ffmpeg's routes out of a Matroska file named .webm that
+    // holds anything else write a .mkv: written as a .webm, both routes failed (measured on jellyfin-ffmpeg 8.1.2).
+    const WEBM_HOLDS = { video: ['vp8', 'vp9', 'av1'], audio: ['vorbis', 'opus'], subtitle: ['webvtt'] };
+    // -=-=-= VTT_ROLE_FLAGS  [all five] =-=-=-
+    // The role flags a converted track takes back, by the disposition ffprobe reads on it: mkvmerge's option for each, and ffmpeg's disposition into a .mkv
+    // and into a .webm. Without them mkvmerge wrote every srt default and none of its roles, so a forced-only track came back as a default full one and an
+    // SDH track as plain; given, mkvmerge's and ffmpeg's into a .mkv each read back as the source track's (measured on jellyfin-ffmpeg 8.1.2 and mkvtoolnix
+    // 103). A .webm stores a subtitle's role only as its WebVTT kind and default and forced as flags: an SDH track goes in as the captions kind and reads
+    // back as captions, which the plugins read as SDH, not as hearing_impaired; an original or commentary role ('') is not stored. A visual-impaired or
+    // described one has no .webm form (null): the descriptions kind is a track mkvmerge and MediaInfo do not list, which a later mkvmerge mux leaves out,
+    // and it reads back as descriptions, not visual_impaired - so a .webm route converting one writes a .mkv (unnamedSubStop).
+    const VTT_ROLE_FLAGS = [['forced', 'forced-display', 'forced', 'forced'], ['hearing_impaired', 'hearing-impaired', 'hearing_impaired', 'captions'],
+        ['captions', 'hearing-impaired', 'hearing_impaired', 'captions'], ['visual_impaired', 'visual-impaired', 'visual_impaired', null],
+        ['descriptions', 'text-descriptions', 'descriptions', null], ['original', 'original', 'original', ''], ['comment', 'commentary', 'comment', '']];
     // -=-=-= unnamedSubStop  [all five] =-=-=-
-    // The line a pass that would copy the unnamed subtitles `subs` out of a `container` file stops on, after its ☒: one is named in the [s N] field,
-    // several in the text, each with the CodecID mediaInfo reads for it. setting is clean_and_remux's [input=value] tag, and remove words a plugin's own way
-    // to delete the track. Only a Matroska WebVTT track (CodecID S_TEXT/WEBVTT) has a way to keep it, so only that CodecID is offered one (measured on
-    // jellyfin-ffmpeg 7.1.4 and mkvtoolnix 103): mkvextract takes it out as a .vtt, ffmpeg makes that an srt and mkvmerge muxes the srt back, where it
-    // reads as subrip and the copy that failed runs. A .webm holds no srt, and mkvmerge writes no subtitle into WebM at all - it refuses WebVTT and srt
-    // alike, so it cannot even remove one from a .webm that holds another subtitle - so a .webm's routes are ffmpeg's: the .vtt muxed back in the track's
-    // place reads as webvtt, and the removal copies the rest whole. Nothing keeps any other kind (ffmpeg reads no USF or Kate subtitle, and mkvextract
-    // extracts no S_IMAGE/BMP), one whose CodecID went unread, or a subtitle outside Matroska (mkvextract opens no AVI or NUT, mkvmerge opens no NUT and
-    // reads an AVI without its txts stream, and no muxer but nut keeps one), so those are offered the removal alone, by default an ffmpeg copy that leaves
-    // them out (measured on an AVI, a NUT and a .webm: the rest copies whole, and the file then writes).
+    // The line a pass that would copy the unnamed subtitles `subs` out of a `container` file stops on, after its ☒: one is named in the [s N] field, several in
+    // the text, each with the CodecID mediaInfo reads for it. setting is clean_and_remux's [input=value] tag, and remove words a plugin's own way to delete the
+    // track. Only a Matroska WebVTT track (CodecID S_TEXT/WEBVTT) has a way to keep it, so only that CodecID is offered one (measured on jellyfin-ffmpeg 8.1.2
+    // and mkvtoolnix 103): mkvextract takes it out as a .vtt, ffmpeg makes that an srt and mkvmerge muxes the srt back, where it reads as subrip and the copy
+    // that failed runs. A .webm holds no srt, and mkvmerge writes no subtitle into WebM at all - it refuses WebVTT and srt alike, so it cannot even remove one
+    // from a .webm that holds another subtitle - so a .webm's routes are ffmpeg's: the .vtt muxed back after every subtitle the file keeps reads as webvtt, and
+    // the removal copies the rest whole. Each route puts back what the track carried that a .vtt or srt does not: its language, its flags (VTT_ROLE_FLAGS) and,
+    // in words, as no title goes into a command unescaped, its name. Nothing keeps any other kind (ffmpeg reads no USF or Kate subtitle, and mkvextract
+    // extracts no S_IMAGE/BMP), one whose CodecID went unread, or a subtitle outside Matroska (mkvextract opens no AVI or NUT, mkvmerge opens no NUT and reads
+    // an AVI without its txts stream, and no muxer but nut keeps one), so those are offered the removal alone, by default an ffmpeg copy that leaves them out
+    // (measured on an AVI, a NUT and a .webm: the rest copies whole, and the file then writes).
     const unnamedSubStop = (subs, container, setting = '', remove = null) => {
         const one = subs.length === 1;
         const it = one ? 'it' : 'them';
         const lead = `${one ? streamTag(subs[0].index) : ''}${setting}`;
         const webm = container === 'webm';
+        const others = (file?.ffProbeData?.streams || []).filter((s) => !subs.some((x) => x.index === s.index));
+        const keptSubs = others.filter((s) => codecTypeOf(s) === 'subtitle');
+        const unheld = webm ? others.filter((s) => !(WEBM_HOLDS[codecTypeOf(s)] || []).includes(codecNameOf(s))) : [];
+        const vtt = isMatroskaFamily(container) ? subs.filter((s) => mediaInfoFor(s)?.CodecID === 'S_TEXT/WEBVTT') : [];
+        // The .webm routes write a .mkv - the removal where the file holds a stream no .webm can, the keep route also where it converts a visual-impaired
+        // or described track, which has no .webm form (VTT_ROLE_FLAGS' null) - and the .mkv takes the .webm's place in the library.
+        const vtDesc = webm && vtt.some((s) => VTT_ROLE_FLAGS.some(([d, , , k]) => k === null && s.disposition?.[d] === 1));
+        const into = unheld.length ? ' into a .mkv' : '';
+        const keepInto = unheld.length || vtDesc ? ' into a .mkv' : '';
+        const list = (xs) => (xs.length > 1 ? `${xs.slice(0, -1).join(', ')} and ${xs[xs.length - 1]}` : xs[0]);
+        const held = !unheld.length ? '' : `this .webm also holds ${list(unheld.map((s) => `s${s.index} (${codecTypeOf(s) === 'attachment' ? 'an attachment'
+            : codecNameOf(s) || codecTypeOf(s)})`))}, which no .webm can, so ffmpeg writes a .mkv to replace the .webm in the library: `;
+        const descWhy = vtDesc && !unheld.length ? ' to replace the .webm in the library, as a .webm keeps a visual-impaired or described subtitle only as a'
+            + ' track mkvmerge and MediaInfo do not list' : '';
+        // Into a .mkv, a kept subtitle whose SDH role is a .webm's captions kind alone is restated as hearing_impaired: Matroska stores no captions flag
+        // (readBackDispositions), and copied as it was the track read back plain (measured on 8.1.2).
+        const captFix = (to) => (!to ? '' : keptSubs.map((s, k) => (s.disposition?.captions === 1 && s.disposition?.hearing_impaired !== 1
+            ? ` -disposition:s:${k} +hearing_impaired` : '')).join(''));
         const dropMaps = `-map 0${subs.map((s) => ` -map -0:${s.index}`).join('')}`;
         const removal = remove ? remove(it)
-            : isMatroskaFamily(container) && !webm ? `remove ${it} with mkvmerge` : `remove ${it} with ffmpeg (${dropMaps} -c copy)`;
-        const vtt = isMatroskaFamily(container) ? subs.filter((s) => mediaInfoFor(s)?.CodecID === 'S_TEXT/WEBVTT') : [];
+            : isMatroskaFamily(container) && !webm ? `remove ${it} with mkvmerge` : `remove ${it} with ffmpeg${into} (${dropMaps}${captFix(into)} -c copy)`;
         const left = subs.filter((s) => !vtt.includes(s)).map((s) => `s${s.index}`);
         const v = vtt.length === 1 ? 'it' : 'them';
-        const vttMaps = vtt.map((s, n) => ` -map ${n + 1}`).join('');
-        const route = webm ? ` and mux the .vtt${vtt.length > 1 ? ' files' : ''} back with ffmpeg (${dropMaps}${vttMaps} -c copy, `
-            + `${vtt.length > 1 ? 'each .vtt an input after the file' : 'the .vtt the second input'})`
-            : `, convert ${v} to srt with ffmpeg and mux the result back with mkvmerge`;
+        // Each converted track's language, from its own tag: neither a .vtt nor an srt holds one, and the track came back with none (measured on both routes).
+        // Where mediaInfo reads a region on the same language - 'pt-BR' behind the legacy 'por' ffprobe reads of an mkvmerge track - the region is named, as
+        // both routes then write it back (measured). A tag not shaped as a language code (2-3 letters, then subtags) or und gives none; a well-shaped code
+        // mkvmerge does not register ('zzz', 'jp') stops mkvmerge with its own error, writing nothing, where ffmpeg writes it as given (measured).
+        const langOf = (s) => {
+            const shaped = (l) => /^[a-z]{2,3}(?:-[a-z\d]{2,8})*$/i.test(l) && l.toLowerCase() !== 'und';
+            const base = (l) => { try { return Intl.getCanonicalLocales(l)[0].split('-')[0]; } catch (e) { return null; } };
+            const own = String(getTagCI(s.tags, 'language') || '').trim();
+            const mi = mediaInfoText(mediaInfoFor(s)?.Language).trim();
+            const l = mi.includes('-') && shaped(mi) && shaped(own) && base(mi) !== null && base(mi) === base(own) ? mi : own;
+            return shaped(l) ? logSafe(l) : '';
+        };
+        const langs = vtt.map(langOf);
+        const roles = (s) => VTT_ROLE_FLAGS.filter(([d]) => s.disposition?.[d] === 1);
+        const def = (s) => (s.disposition?.default === 1 ? 1 : 0);
+        const titles = vtt.map((s) => String(getTagCI(s.tags, 'title') || '').trim());
+        // Each name in typographic quotes, which no shell reads as quoting beside the options it follows ("Director's Commentary" in single quotes read as an
+        // unterminated one).
+        const namesOf = vtt.map((s, n) => titles[n] && `s${s.index} “${logSafe(titles[n])}”`).filter(Boolean);
+        const named = vtt.length === 1 ? (titles[0] ? `, its name “${logSafe(titles[0])}”` : '')
+            : (namesOf.length ? `, each named as it was (${namesOf.join(', ')})` : '');
+        // ffmpeg's route: each .vtt takes its language and flags at the output subtitle it becomes, after every one the file keeps, so each .vtt's input is
+        // named - given in another order, Portuguese text read French (measured).
+        const at = (n) => keptSubs.length + n;
+        const disp = (s) => [...new Set([...(def(s) ? ['default'] : []), ...roles(s).map((r) => r[keepInto ? 2 : 3]).filter(Boolean)])].join('+') || '0';
+        const ffArgs = vtt.map((s, n) => ` -map ${n + 1}`).join('')
+            + vtt.map((s, n) => `${langs[n] ? ` -metadata:s:s:${at(n)} language=${langs[n]}` : ''} -disposition:s:${at(n)} ${disp(s)}`).join('');
+        const ORD = ['second', 'third', 'fourth', 'fifth', 'sixth', 'seventh', 'eighth', 'ninth', 'tenth'];
+        const order = vtt.length === 1 ? 'the .vtt the second input'
+            : list(vtt.map((s, n) => `${n ? `s${s.index}'s` : `s${s.index}'s .vtt`} the ${ORD[n] || `${n + 2}th`}${n ? '' : ' input'}`));
+        // mkvmerge's route: the file's other subtitles are kept by name, as its track IDs (ffprobe's indices: attachments come after every track in both,
+        // measured) - left in, a WebVTT track stopped the next pass again, and every repeat added an srt (measured). Named, not excluded with '!', which an
+        // interactive shell reads as history unless quoted.
+        const keepSel = keptSubs.length ? `--subtitle-tracks ${keptSubs.map((s) => s.index).join(',')}` : '--no-subtitles';
+        const mkvOpts = (s, n) => [langs[n] && `--language 0:${langs[n]}`, `--default-track-flag 0:${def(s)}`,
+            ...new Set(roles(s).map((r) => `--${r[1]}-flag 0:1`))].filter(Boolean).join(' ');
+        const route = webm ? ` and mux the .vtt${vtt.length > 1 ? ' files' : ''} back with ffmpeg${keepInto}${descWhy}`
+            + ` (${dropMaps}${ffArgs}${captFix(keepInto)} -c copy, ${order}${named})`
+            : `, convert ${v} to srt with ffmpeg and mux the result${vtt.length > 1 ? 's' : ''} back with mkvmerge (${keepSel} ahead of the file, which leaves`
+                + ` ${it} out, then ${list(vtt.map((s, n) => `${mkvOpts(s, n)} ahead of ${vtt.length > 1 ? `s${s.index}'s srt` : 'the srt'}`))}${named})`;
         const keep = !vtt.length ? '' : `to keep ${left.length ? vtt.map((s) => `s${s.index}`).join(', ') : it}, extract ${v} with mkvextract${route}`
             + `${left.length ? `, leaving out ${left.join(', ')}` : ''}; or `;
         return `${lead}${lead ? ' ' : ''}ffmpeg names no codec for ${one ? `this subtitle${codecIdNote(subs[0])}`
             : `subtitles ${subs.map((s) => `s${s.index}${codecIdNote(s)}`).join(', ')}`} and cannot copy ${it}, so this file cannot be written back - `
-            + `${keep}${removal}; then requeue`;
+            + `${held}${keep}${removal}; then requeue`;
     };
     // ===== END SHARED: unnamed subtitle codec =====
 
@@ -3240,6 +3358,31 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         }
         return [];
     };
+    // The run of an encoded title token that decodes to characters [a, b) of its title: a literal character, or the %XX bytes of one character.
+    const rawSpan = (raw, a, b) => {
+        let out = ''; let at = 0;
+        for (let i = 0; i < raw.length;) {
+            let j = i + 1;
+            if (raw[i] === '%' && /^[0-9A-Fa-f]{2}$/.test(raw.slice(i + 1, i + 3))) {
+                const lead = parseInt(raw.slice(i + 1, i + 3), 16);
+                j = i + 3 * (lead >= 0xf0 ? 4 : lead >= 0xe0 ? 3 : lead >= 0xc0 ? 2 : 1);
+            } else if (raw.codePointAt(i) > 0xffff) j = i + 2;
+            const len = pctDecode(raw.slice(i, j)).length;
+            if (at < b && at + len > a) out += raw.slice(i, j);
+            at += len; i = j;
+        }
+        return out;
+    };
+    // roleWordsIn of sidecar m's title, each word spelled as m's name spells it: an encoded or escaped title holds no decoded word ('H%C3%B6rgesch%C3%A4digte',
+    // '%53DH'), and quoted decoded, the word a rename was to drop was not in the filename to find. A title the name does not spell (an Emby '(...)' one)
+    // is quoted as read.
+    const roleWordsNamed = (m, d) => {
+        const t = String(m.title || ''); const low = t.toLowerCase();
+        if (m.rawTitle === undefined || low.length !== t.length || pctDecode(m.rawTitle) !== t) return roleWordsIn(t, d);
+        const re = new RegExp(keywordRegex(ROLE_TITLE_WORDS.get(d)).source, 'gu');
+        const found = [...low.matchAll(re)].map((x) => rawSpan(m.rawTitle, x.index, x.index + x[0].length));
+        return found.length ? found : roleWordsIn(t, d);
+    };
     // Keeps the sidecar basename under the filesystem's 255-byte cap. A title whose encoding pushes it over is cut by cutName (track title), the
     // role-keeping cut a .mov handler takes, measured in the bytes its percent-encoding spends in the filename (measured: a cut at the last
     // character that fitted dropped a role only the name gave, and the import brought the track back without it). It is a title's cut, so
@@ -3493,7 +3636,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         const title = toks.length ? pctDecode(toks[0]) : parenTitle;
         const allRoles = [...new Set(dispTokens.concat(preRoles))];
         return {
-            name, bundle, index, lang, title, ext, dispTokens: allRoles, extraTokens,
+            name, bundle, index, lang, title, rawTitle: toks.length ? toks[0] : undefined, ext, dispTokens: allRoles, extraTokens,
             disp: [...new Set(allRoles.concat(extraTokens).map(dispFfOf).filter(Boolean))],
         };
     };
@@ -4547,8 +4690,8 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     };
     // `imported`: false for a role a sidecar already in the file names, which the track may never have had (a flag cleared after the extract, a
     // sidecar named by hand), so no import lost it.
-    const keepForLossLine = (rel, loss, imported = true) => `☒[remove_source=true] Keeping ${logSafe(rel)}: its text is in the file, but ${
-        imported ? 'importing it dropped' : 'not'} ${loss} - delete it yourself if you do not need that\n`;
+    const keepForLossLine = (rel, loss, imported = true, later = '') => `☒[remove_source=true] Keeping ${logSafe(rel)}: its text is in the file, but ${
+        imported ? 'importing it dropped' : 'not'} ${loss} - delete it yourself if you do not need that${later}\n`;
     // What a keep line names of a name the import does not apply (the import's `unapplied`): its title, its language, and the roles the title does not give.
     const unappliedWords = (u) => {
         const rest = u.roles.filter((t) => !DISPOSITIONS.some((d) => d.token === t && titleGives(u.title, d)));
@@ -4581,7 +4724,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     // on each track they would retag (each), what their retune writes - a title, roles gained, roles lost. Offered as a plain choice, it led straight to
     // the loss (measured: the plain twin of a removed SDH track flagged SDH, then removed by remove_sub_sdh=all; a .forced name's retune took an SDH
     // track's flag off).
-    const landWords = (by, land) => {
+    const landWords = (by, land, later = false) => {
         const each = land.each.filter((p) => p.title || p.gained.length || p.lost.length);
         const says = each.map((p) => {
             const gives = [p.title && `the title '${logSafe(p.title)}'`, p.gained.length && roleWords(p.gained)].filter(Boolean);
@@ -4590,13 +4733,31 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
                 p.lost.join(' and ')} role${plural(p.lost.length, '', 's')}` : ''}`;
         });
         const sdh = each.filter((p) => p.gained.includes('sdh'));
-        return `deleting ${by} instead ${says.join(', and ')}${!sdh.length ? '' : each.length === 1 ? SDH_REMOVED_WORDS
-            : `, and clean_and_remux's remove_sub_sdh=all would then remove ${sdh.map((p) => landTrack(p, 'this track')).join(' and ')}`}`;
+        return `deleting ${by} instead${later ? ', once the file is moved to Matroska,' : ''} ${says.join(', and ')}${!sdh.length ? ''
+            : `${each.length === 1 ? SDH_REMOVED_WORDS : `, and clean_and_remux's remove_sub_sdh=all would then remove ${sdh.map((p) => landTrack(p,
+                'this track')).join(' and ')}`}${later ? laterRest(land.rest) : ''}`}`;
     };
     const roleChange = (land) => !!land && land.each.some((p) => p.gained.length > 0 || p.lost.length > 0);
     // Whether the names speaking next would write anything (in the mp4 family an 'English SDH' name writes nothing on a plain track): where they would not,
     // no line offers deleting the speakers to apply or retag anything.
     const landWrites = (land) => !!land && land.each.some((p) => !p.same);
+    // In the mp4 family a name whose only role its title gives writes nothing, so a landing there can write nothing yet change a role once the file is
+    // moved to Matroska (`later`, retagOf read as Matroska): deleting the plain twin's sidecar then left an 'English CC' name to retitle that twin, and
+    // remove_sub_sdh=all took it (measured), so the mp4 lines say that move's landing where their own writes nothing and it gains the sdh role. It gains that
+    // role only by the title it writes: it reads the names as the mp4 landing does but for the title (and MP4_PAIRED_FLAGS, which only take a flag away), and
+    // where the mp4 landing writes nothing the track already has every flag they give.
+    const laterLand = (land) => (land && !landWrites(land) && land.later?.some((p) => p.gained.includes('sdh')) ? { ...land, each: land.later } : null);
+    // What the move can take after that twin: it can shift the subtitle's cues (by an mp4's audio priming), and the import, matching the name only as
+    // shifted, then records it nowhere - so it retitles each twin that moves up into the removed one's place, then imports its own copy, and
+    // remove_sub_sdh=all takes each. Measured on 8.1.2 (the ML2 shape, the plain or forced sidecar deleted, then moved): with aac or ac3 audio every track of
+    // the text went; with opus or no audio nothing shifted, the import recorded the name after the first retag and the other twins stayed. No probe tells
+    // the two apart (ffprobe reads an mp4's aac with no start or padding), so where other twins remain the tail says the move can leave no track of the text;
+    // where the twin is the text's only track, its loss leaves none. `rest`: the other tracks holding the text, each named as one the move can take.
+    const laterRest = (rest) => (rest?.length ? `, and can then take ${rest.length > 1 ? `${rest.slice(0, -1).map((i) => `s${i}`).join(', ')} and `
+        : ''}s${rest[rest.length - 1]} the same way once ${plural(rest.length, 'it moves', 'they move')} up, which can leave no track of the text`
+        : ', leaving no track of the text');
+    // A lone name's keep line (laterLoss) reads its title alone, as a token's role is the track's own in the mp4 family as in Matroska.
+    const titleSdh = (t) => !!t && DISPOSITIONS.some((d) => d.token === 'sdh' && titleGives(t, d));
     // Under method_import_metadata=sidecar, a sidecar of the track whose name does not speak for it (`speakers` do): an earlier name beside the current one,
     // one whose own track has left the file, or an apart group's other member. What its name gives lives only there, and it stays. `land`: what deleting
     // the speakers does instead, said by landWords wherever that changes a role (said only as 'lets X retag the track', a role remove_sub_sdh=all then
@@ -4605,7 +4766,9 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         const { what, lives, them } = unappliedWords(u); const by = speakers.map((x) => logSafe(x)).join(', ');
         const nextBy = land ? land.next.map((x) => logSafe(x)).join(', ') : '';
         const drop = `delete ${logSafe(rel)} to drop ${them}`;
-        const remedy = roleChange(land) ? `${drop}; ${landWords(by, land)}` : land && !landWrites(land) ? drop
+        const later = laterLand(land);
+        const remedy = roleChange(land) ? `${drop}; ${landWords(by, land)}` : later ? `${drop}; ${landWords(by, later, true)}`
+            : land && !landWrites(land) ? drop
             : land && !land.next.includes(rel) ? `${drop}; deleting ${by} instead lets ${nextBy} retag ${landTracks(land, 'the track')}`
                 : `delete ${by} to apply ${them}, or ${logSafe(rel)} to drop ${them}`;
         return `☑${streamTag(at)}[method_import_metadata=sidecar] Not retagging the track from ${logSafe(rel)}: it takes its name from ${by}, so ${what} that`
@@ -4621,18 +4784,22 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
             : `the track takes its name from ${them}, not from ${hush}`;
         const nextBy = land ? land.next.map((x) => logSafe(x)).join(', ') : '';
         const plain = landWrites(land) ? `, or ${by} to let ${nextBy} retag ${landTracks(land, 'the track')}` : '';
-        const rest = roleChange(land) ? `, but ${metadataMode === 'embedded' ? 'under method_import_metadata=sidecar ' : ''}${landWords(by, land)}`
+        const mode = metadataMode === 'embedded' ? 'under method_import_metadata=sidecar ' : ''; const later = laterLand(land);
+        const rest = roleChange(land) ? `, but ${mode}${landWords(by, land)}` : later ? `, but ${mode}${landWords(by, later, true)}`
             : metadataMode === 'embedded' ? '' : plain;
         return `☑${streamTag(at)}[remove_source=true] Keeping ${by} although ${many ? 'their' : 'its'} text is in the file - ${why}; delete ${hush} to let ${
             them} go${rest}\n`;
     };
     // Under remove_source=true, a sidecar of the text kept while names of it that say nothing for any track (`quiet`) stay on disk: a moved twin's (`moved`),
     // whose index shows the move, or any other, kept so a later shift of the tracks cannot leave them speaking. `twins`: the tracks now at the quiet names'
-    // own indices, which a moved twin's line names (with none there, it is said as any other's); `retags`: what the quiet names write on each twin once
-    // this sidecar is deleted first (the import's retagOf), the line's 'deleted first' clause said only where they write anything - in the mp4 family a
-    // name whose only role its title gives writes nothing, and said there, the clause named a retag with the sdh role, and remove_sub_sdh=all taking the
-    // twin, that followed never came (measured).
-    const showsLine = (at, rel, quiet, moved, twins, retags) => {
+    // own indices, which a moved twin's line names (with none there, it is said as any other's). `land`: what deleting this sidecar first does - `freed`,
+    // the quiet names it lets speak, none where another sidecar still shows the move (with two twins at the removed indices, deleting the forced twin's
+    // first retagged nothing, measured); `retags`, what they write on each twin at their indices (the import's retagOf; `later`, in the mp4 family where a
+    // name whose only role its title gives writes nothing, what a move to Matroska makes them write - followed there, the twin was retitled and
+    // removed once the file was mkv, measured); and `exposed`, the twin this sidecar names where the removal those retags lead to leaves it to the same
+    // names (`all`: no twin of the text left) - beside two removed SDH tracks, deleting the forced twin's sidecar lost the plain twin, then the forced one,
+    // and the file kept no subtitle of the text (measured).
+    const showsLine = (at, rel, quiet, moved, twins, land) => {
         const hush = quiet.map((x) => logSafe(x.rel)).join(', '); const many = quiet.length > 1;
         const removed = [...new Set(quiet.map((x) => x.index))].length;
         const them = plural(quiet.length, 'it', 'them');
@@ -4641,10 +4808,16 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
             : `its index shows the move: the track${plural(removed, '', 's')} ${hush} came from ${plural(removed, 'was', 'were')} removed and the twins after`
             + ` ${plural(removed, 'it', 'them')} moved up, so ${many ? 'those names do' : 'that name does'} not speak for the`
             + ` twin${plural(twins.length, '', 's')} now at ${twins.map((i) => `s${i}`).join(', ')}`;
-        const roles = [...new Set(retags.flatMap((r) => r.gained))];
-        const first = !moved || !retags.length ? '' : ` - deleted first, it lets ${many ? 'them' : 'that name'} retag ${
-            plural(twins.length, 'that twin', 'those twins')}${metadataMode === 'embedded' ? ' under method_import_metadata=sidecar' : ''}${roles.length
-            ? ` with ${roleWords(roles)}${roles.includes('sdh') ? SDH_REMOVED_WORDS : ''}` : ''}`;
+        const { freed, retags, later, exposed, all } = land;
+        const list = retags.length ? retags : later;
+        const roles = [...new Set(list.flatMap((r) => r.gained))]; const lost = list.filter((r) => r.gained.includes('sdh'));
+        const who = freed.length === quiet.length ? (many ? 'them' : 'that name') : freed.map((x) => logSafe(x.rel)).join(', ');
+        const tail = !lost.length ? '' : `, and clean_and_remux's remove_sub_sdh=all would then remove ${lost.length < list.length
+            ? lost.map((r) => `s${r.i}`).join(' and ') : plural(lost.length, 'it', 'them')}${!retags.length ? laterRest(land.rest) : exposed === null ? ''
+            : `, then s${exposed}, the twin this sidecar names, once it moves up${all ? ', leaving no track of the text' : ''}`}`;
+        const first = !moved || !list.length ? '' : ` - deleted first${retags.length ? '' : ', once the file is moved to Matroska'}, it lets ${who} retag ${
+            plural(list.length, 'that twin', 'those twins')}${metadataMode === 'embedded' ? ' under method_import_metadata=sidecar' : ''}${roles.length
+            ? ` with ${roleWords(roles)}` : ''}${tail}`;
         return `☑${streamTag(at)}[remove_source=true] Keeping ${logSafe(rel)} although its text is in the file - ${why}; delete ${hush} to let it go${first}\n`;
     };
     // The line a deletion adds when the sidecar's name held an original role no track holding its text has (deletionLoss).
@@ -5487,6 +5660,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     const leftOut = new Set();   // indexes of the streams the committed preset's container will not hold - see outputView
     const unmapped = [];         // the streams the committed preset leaves out of its map - see outputView
     let manualDisposition = false;   // whether the committed preset writes any -disposition (carriesDisposition) - see outputView
+    let captionsRestated = new Set();   // the subtitles commitPreset restated as hearing_impaired (captionsRestate) - see outputView
     const keptCovers = [];           // the Matroska covers the committed preset attaches again from a staged copy (stageMatroskaCovers) - see outputView
     const coverTracks = [];          // the covers the committed preset copies as tracks (stageMatroskaCovers' asTrack) - see outputView
     let carried = (s) => s;          // a name the committed preset's carry moves into the handler alone, read back as that handler - see outputView
@@ -5545,7 +5719,12 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         const subsOut = list.filter((s) => codecTypeOf(s) === 'subtitle' && (mapped.includes(s) || !streams.includes(s)));
         const vttDrop = !isMatroskaFamily(dstContainer) ? '' : subsOut.map((s, k) => (streams.includes(s) && codecNameOf(s) === 'webvtt'
             ? ` -bsf:s:${k} ${VTT_EMPTY_CUE_DROP}` : '')).join('');
-        let full = out + dropMaps(outGone) + vttDrop + (ccStripAt ? ccStripArg(ccStripAt.index, new Set([...ccStripAt.removed, ...outGone])) : '')
+        // A captions-only subtitle restated as hearing_impaired on this write into Matroska (captionsRestate), on its slot among `list`'s subtitles, capt.args
+        // being `out` with it in; a track the import retags or brings in is written its whole flag set in `out`, which decides it.
+        const capt = captionsRestate(dstContainer, subsOut, out);
+        captionsRestated = capt.restated;
+        response.infoLog += capt.log;
+        let full = capt.args + dropMaps(outGone) + vttDrop + (ccStripAt ? ccStripArg(ccStripAt.index, new Set([...ccStripAt.removed, ...outGone])) : '')
             + mp4StrictArg(dstContainer, streams) + dvCopyFourccArgs(dstContainer, mapped) + movLangRespellArgs(dstContainer, streams)
             + mp4TimecodeArgs(dstContainer, mapped) + mp4NameCarryArgs(dstContainer, list.filter((s) => mapped.includes(s)), titleWritten)
             + colourRestateArgs(mapped) + matroskaCoverArgs(staged.kept);
@@ -5578,7 +5757,8 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         const isAttachment = (s) => codecTypeOf(s) === 'attachment';
         const shown = isMatroskaFamily(dstContainer) ? [...kept.filter((s) => !isAttachment(s)), ...kept.filter(isAttachment)] : kept;
         return readBackDispositions(dstContainer, coverTracksAsRead(mp4RebuiltLast(dstContainer, shown, unmapped,
-            mp4CreatedTracks(dstContainer, shown.filter((s) => !unmapped.includes(s)))), coverTracks).map(asWritten), manualDisposition).map(carried)
+            mp4CreatedTracks(dstContainer, shown.filter((s) => !unmapped.includes(s)))), coverTracks).map(asWritten), manualDisposition, undefined, undefined,
+            captionsRestated).map(carried)
             .concat(keptCovers.map(keptCoverStream));
     };
     // Every commit ends the same way: the preset, then the Expected results line - right only once commitPreset has filled leftOut - then the response.
@@ -7309,7 +7489,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         const carries = (s, m) => !!s && !!nameTextOf(m.title) && (titleAgrees(s, m.title) || titleCutFrom(s, m));
         // What the names that speak for track cur (`said`, below) ask of it under method_import_metadata=sidecar: the title, language and flags they want,
         // and `same` when the track already has them, so no retune is due. `title`: the group's, the one a merged group's import writes.
-        const retuneFor = (cur, said, title) => {
+        const retuneFor = (cur, said, title, asMkv = false) => {
             // A name with no title token is no opinion on the title, as its 'und' is none on the language (below): read as an instruction it would erase
             // the title clean_and_remux's tag_title gives the track, and the two plugins would re-title it on every cycle - different presets, so Tdarr's
             // repeat guard never stops them. A name can set or change a title, never erase one, and a title cut to fit the name is none either
@@ -7318,7 +7498,8 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
             // 'English SDH' would rename it.
             const titled = said.filter((m) => nameTextOf(m.title));
             const lead = titled.find((m) => carries(cur, m)) || titled.find((m) => m.title === title) || titled[0];
-            const wantTitle = isMp4 || !lead || (!!cur && titleCutFrom(cur, lead)) ? null : lead.title;
+            const mp4 = isMp4 && !asMkv;
+            const wantTitle = mp4 || !lead || (!!cur && titleCutFrom(cur, lead)) ? null : lead.title;
             // A role the track gives through a field a sidecar cannot hold - a handler, a description, a TITLE tag beside its one name - is the one the
             // name's token stands for (handlerOnlyDisp), so it counts as the track's: compared with its flags alone, an extract -> import round trip of a
             // DESCRIPTION-only commentary disagreed on every pass.
@@ -7340,7 +7521,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
             // So is a flag the track has that an mp4-family file stores as one with a wanted flag (MP4_PAIRED_FLAGS): compared raw, an mp4 SDH track's
             // hearing_impaired + captions never matched its .sdh name, so every round trip was retagged or said to disagree, and a group whose other name
             // stays out of the marker was retagged identically on every pass, which Tdarr errors (measured on 7.1.4).
-            for (const pair of cur && isMp4 ? MP4_PAIRED_FLAGS : []) {
+            for (const pair of cur && mp4 ? MP4_PAIRED_FLAGS : []) {
                 if (pair.some((fl) => wantDisp.has(fl))) pair.filter((fl) => cur.disposition?.[fl] === 1).forEach((fl) => wantDisp.add(fl));
             }
             // A name's 'und' is no opinion either: it only says the track had no language tag when extract named the sidecar. Read as an instruction it
@@ -7357,9 +7538,9 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         };
         // What the names `said` write on track `to` once they speak for it: a title, the roles it gains by a flag or by the title it writes (an 'English
         // SDH' title alone, and remove_sub_sdh=all took the track), the roles it loses, and `same` where it writes nothing (in the mp4 family no title is
-        // written, so there an 'English SDH' name writes nothing on a plain track).
-        const retagOf = (to, said, title) => {
-            const r = retuneFor(to, said, title); const had = new Set(activeDispositions(to));
+        // written, so there an 'English SDH' name writes nothing on a plain track; `asMkv` reads it as once the file is moved to Matroska).
+        const retagOf = (to, said, title, asMkv = false) => {
+            const r = retuneFor(to, said, title, asMkv); const had = new Set(activeDispositions(to));
             const named = r.wantTitle !== null && !titleAgrees(to, r.wantTitle) ? r.wantTitle : null;
             return { title: named, same: r.same,
                 gained: [...new Set([...flagRoles([...r.wantDisp].filter((fl) => !had.has(fl))),
@@ -7442,11 +7623,11 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
             const own = (m) => holding.find((s) => s.index === m.index);
             const gone = (m) => !own(m);
             // The members a set of gone ones moves: each whose own index holds a track that does not strictly agree with it and that a moved one names.
-            const movedFrom = (seed) => {
+            const movedFrom = (seed, members = f.members) => {
                 const set = new Set(seed);
                 for (let grew = true; grew;) {
                     grew = false;
-                    for (const m of f.members) {
+                    for (const m of members) {
                         if (set.has(m) || !own(m) || strictly(own(m), m) || ![...set].some((x) => agrees(own(m), x))) continue;
                         set.add(m); grew = true;
                     }
@@ -7480,7 +7661,29 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
                 if (idx !== null && members.some((m) => !left(m))) members.filter(left).forEach((m) => { unheard.add(m); aimedAt.set(m, at.get(m)); });
             }
             const silenced = f.members.filter((m) => unheard.has(m));
-            if (silenced.length) for (const m of f.members) if (!unheard.has(m)) shows.set(m, { silenced, moved: moved.has(m) });
+            // The silenced names that would speak once the sidecars `drop` are deleted: the move recomputed without them, a name still left staying silent
+            // while any other name of the text speaks (the fold puts it on that one's track). Read off the silenced names alone, a remedy named a retag the
+            // fold kept from coming: deleting a plain twin's sidecar beside a removed last twin's 'English CC' name, the forced twin's sidecar still there,
+            // retagged nothing (measured).
+            const freedBy = (drop) => {
+                const ms = f.members.filter((m) => !drop.includes(m));
+                const mv = movedFrom(ms.filter(gone), ms); const mvi = movedFrom(ms.filter((m) => gone(m) && m.index !== null), ms);
+                const leftW = (m) => (sdhName(m) ? mv : mvi).has(m) && !holding.some((s) => agrees(s, m));
+                const voicedW = ms.some((m) => !leftW(m));
+                return new Set(ms.filter((m) => unheard.has(m) && (!leftW(m) || !voicedW)));
+            };
+            // The track member m names, where no other name of the text gives its flags: once the twins the names m's deletion frees retag are removed,
+            // it moves up into their place, and while a silenced name stays silent the import's marker leaves the text unlisted, so the next pass weighs
+            // it again and the same names retag it too (measured: beside two removed SDH tracks the forced twin went after the plain one; beside one, the
+            // marker then listed every name and the forced twin stayed).
+            const homeOf = (m) => {
+                const t = holding.find((s) => s.index === at.get(m));
+                return t && !f.members.some((x) => x !== m && strictly(t, x)) ? t.index : null;
+            };
+            if (silenced.length) {
+                for (const m of f.members) if (!unheard.has(m)) shows.set(m, { silenced, moved: moved.has(m), freed: () => freedBy([m]), home: homeOf(m) });
+            }
+            f.freedBy = freedBy;
             if (byTrack.size < 2) {
                 const [only] = byTrack.keys();
                 if (only !== null) f.embeddedAt = only;
@@ -7534,6 +7737,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         };
         const isUnapplied = (u) => u.roles.length > 0 || !!u.title || !!u.lang;
         const alreadyInFile = []; const toMux = []; let retuneMeta = ''; const retunes = [];
+        const retuned = new Map();   // each retuned track's one tag set by source index: its args, the title it writes and the sidecars it is from
         for (const f of merged.flatMap((g) => splitByTrack(g))) {
             let at = f.embeddedAt ?? embeddedAt(f);
             // A sidecar found with its timing moved (shiftedAt) is that track here too, so its name's metadata is weighed below like any other.
@@ -7559,18 +7763,22 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
             response.infoLog += `☑${streamTag(at)}[deduplicate=${dedupeMode}] ${inFile}${shiftWords(f.shift)} - not importing a second copy${
                 taken ? '' : `; the sidecar${said.length > 1 ? 's stay' : ' stays'} on disk`}\n`;
             if (f.bundle) response.infoLog += earlyTwinLine(f);
-            // Who speaks for the track once the sidecars in `said` are deleted - the other heard members, picked as `said` picks, else the silenced ones,
-            // each of which speaks for the track its own pick names (`toOf`, aimedAt; the plain/SDH/plain fold put the SDH name here, a twin away) - and
+            // Who speaks for the track once the sidecars in `said` are deleted - the other heard members, picked as `said` picks, else the silenced ones the
+            // move and the fold, recomputed without the speakers, leave speaking (freedBy; none is an empty landing, nothing changing), each for the track its
+            // own pick names, as no holder agrees with it to move to (`toOf`, aimedAt; the plain/SDH/plain fold put the SDH name here, a twin away) - and
             // what they write on each such track (`land.each`, retagOf, for landWords). The lines' remedies say that, track by track: read off the first
             // silenced name's track alone, the line named one of the two twins that deleting the speakers flagged SDH (measured).
             const holders = holdersOf(f);
             const restHeard = heard.filter((m) => !said.includes(m));
-            const after = restHeard.length ? restHeard : f.members.filter((m) => unheard.has(m));
+            const freed = restHeard.length || !f.freedBy ? null : f.freedBy(said);
+            const after = restHeard.length ? restHeard : f.members.filter((m) => unheard.has(m) && (!freed || freed.has(m)));
             const next = !f.apart || !after.length ? after : [after.find((m) => carries(cur, m)) || after.find((m) => nameTextOf(m.title)) || after[0]];
             const toOf = (m) => (!restHeard.length && holders.find((s) => s.index === aimedAt.get(m))) || cur;
-            const landOn = (to) => ({ on: to === cur ? null : to.index, ...retagOf(to, next.filter((m) => toOf(m) === to), f.title) });
+            const landOn = (to, mkv = false) => ({ on: to === cur ? null : to.index, ...retagOf(to, next.filter((m) => toOf(m) === to), f.title, mkv) });
             const tos = [...new Set(next.map(toOf))].filter(Boolean);
-            const land = tos.length ? { next: next.map((m) => m.rel), each: tos.map(landOn) } : null;
+            const land = tos.length ? { next: next.map((m) => m.rel), each: tos.map((to) => landOn(to)), later: isMp4 ? tos.map((to) => landOn(to, true)) : [],
+                rest: holders.filter((s) => !tos.includes(s)).map((s) => s.index) }
+                : freed ? { next: [], each: [], later: [] } : null;
             // What the deletion and the marker below weigh each member by (unapplied); `quiet`, the members the track does not take its name from whose own
             // names give what it lacks (unspokenLine), in either mode.
             Object.assign(f, { said, wantTitle, land });
@@ -7586,12 +7794,23 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
             }
             const outIdx = keptSubs.findIndex((s) => s.index === at);   // position among the SURVIVING subtitle streams (see retagArgs)
             if (wantTitle !== null) titleWritten.add(at);
+            // A track two groups retune - one matched exactly and one found with its timing moved, each naming it - takes ONE tag set: the later group's
+            // language and flags, and the earlier's title where the later writes none, which is what ffmpeg kept of two (it writes only a slot's last
+            // -metadata key and -disposition: two sets read back the later group's flags under the earlier's title while Expected results said the
+            // earlier's flags; measured on 8.1.2).
+            const prior = retuned.get(at);
+            const title = wantTitle ?? prior?.title ?? null;
             // An empty Set spreads to an empty array, so the '0' sentinel still applies.
-            retuneMeta += retagOne(outIdx, wantLang, wantTitle, [...wantDisp]);
-            retunes.push({ index: at, lang: wantLang, title: wantTitle ?? getTagCI(cur?.tags, 'title'), disp: [...wantDisp] });
+            retuned.set(at, { args: retagOne(outIdx, wantLang, title, [...wantDisp]), title, from: said.map((m) => logSafe(m.rel)).join(', ') });
+            retuneMeta = [...retuned.values()].map((t) => t.args).join('');
+            const record = { index: at, lang: wantLang, title: title ?? getTagCI(cur?.tags, 'title'), disp: [...wantDisp] };
+            if (prior) retunes.splice(retunes.findIndex((t) => t.index === at), 1, record);
+            else retunes.push(record);
             const writes = [logSafe(nameLang && langWritten(nameLang)), wantTitle === null ? '' : logSafe(wantTitle), ...nameDisp].filter(Boolean).join(' ');
+            const over = !prior ? '' : ` - its language${wantTitle === null ? '' : ', title'} and flags replace those of the retag from ${prior.from} above,`
+                + ' which names the same track';
             response.infoLog += `☐${streamTag(at)}[method_import_metadata=sidecar] Retagging the track already in the file from ${
-                said.map((m) => logSafe(m.rel)).join(', ')} (${writes || 'no language or flags'})\n`;
+                said.map((m) => logSafe(m.rel)).join(', ')} (${writes || 'no language or flags'})${over}\n`;
         }
 
         // A sidecar this plugin imported, UNCHANGED since (its text still hashes to the one the marker recorded), whose content the file no longer holds,
@@ -7680,7 +7899,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         // quoting the words each title gives the role by: told of SDH or CC words alone, a rename keeping 'Hard of Hearing' went back in SDH (measured).
         const SDH_DISP = DISPOSITIONS.find((d) => d.token === 'sdh');
         const sdhDropWords = (ms) => {
-            const titled = ms.map((m) => roleWordsIn(m.title, SDH_DISP)).filter((w) => w.length);
+            const titled = ms.map((m) => roleWordsNamed(m, SDH_DISP)).filter((w) => w.length);
             const words = [...new Map(titled.flat().map((w) => [w.toLowerCase(), `'${logSafe(w)}'`])).values()];
             const quoted = words.length > 1 ? `${words.slice(0, -1).join(', ')} and ${words[words.length - 1]}` : words[0];
             return `dropping ${[quoted && `${quoted} from the title${titled.length > 1 ? 's' : ''}`,
@@ -7783,9 +8002,17 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
             const holders = holdersOf(f);
             return over + f.members.filter((m) => !speaksOver(f, m) && showing(f, m).length).map((m) => {
                 const quiet = showing(f, m); const twins = [...new Set(quiet.map((x) => x.index))].filter((i) => holders.some((s) => s.index === i));
-                const retags = twins.map((i) => retagOf(holders.find((s) => s.index === i), quiet.filter((x) => x.index === i), f.title))
-                    .filter((r) => !r.same);
-                return showsLine(f.embeddedAt, m.rel, quiet, shows.get(m).moved && m.index !== null && twins.length > 0, twins, retags);
+                const sh = shows.get(m); const freed = sh.freed(); const speak = (i) => quiet.filter((x) => x.index === i && freed.has(x));
+                const retagsOf = (mkv) => twins.filter((i) => speak(i).length)
+                    .map((i) => ({ i, ...retagOf(holders.find((s) => s.index === i), speak(i), f.title, mkv) })).filter((r) => !r.same);
+                const retags = retagsOf(false); const later = isMp4 && !retags.length ? retagsOf(true).filter((r) => r.gained.includes('sdh')) : [];
+                const lost = (retags.length ? retags : later).filter((r) => r.gained.includes('sdh'));
+                const exposed = lost.length && sh.home !== null && !lost.some((r) => r.i === sh.home) && sh.silenced.some((q) => !freed.has(q))
+                    ? sh.home : null;
+                return showsLine(f.embeddedAt, m.rel, quiet, sh.moved && m.index !== null && twins.length > 0, twins, {
+                    freed: quiet.filter((x) => freed.has(x)), retags, later, exposed,
+                    all: exposed !== null && holders.every((s) => s.index === exposed || lost.some((r) => r.i === s.index)),
+                    rest: holders.filter((s) => !lost.some((r) => r.i === s.index)).map((s) => s.index) });
             }).join('');
         };
         // Such a sidecar a marker already lists - written by an earlier pass, before the quiet name was there or by an earlier version - is deleted by the
@@ -7817,6 +8044,16 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
             }
             return u;
         };
+        // A lone name kept in the mp4 family for a role its title alone gives (deletionLoss) writes nothing there, but moved to Matroska it speaks: it
+        // retitles the track it names, and remove_sub_sdh=all takes it (measured: a lone 'English CC' name kept in an mp4, the file then moved to mkv,
+        // left no subtitle), so its keep line says so.
+        const laterLoss = (f, m) => {
+            const cur = isMp4 && f.said?.length === 1 && f.said[0] === m ? keptSubs.find((s) => s.index === f.embeddedAt) : null;
+            const r = cur ? retagOf(cur, f.said, f.title, true) : null;
+            return r && !r.same && r.gained.includes('sdh') && titleSdh(r.title) ? `; while it stays, moving the file to Matroska gives s${cur.index} ${
+                [r.title && `the title '${logSafe(r.title)}'`, roleWords(r.gained)].filter(Boolean).join(' and ')}${SDH_REMOVED_WORDS}${
+                laterRest(f.holders.filter((s) => s !== cur).map((s) => s.index))}` : '';
+        };
         const deletable = (nothingToMux && removeSource) ? alreadyInFile.map((f) => {
             f.holders = holdersOf(f);
             response.infoLog += holdBackLine(f);
@@ -7834,7 +8071,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
                 }
                 const u = keptName(f, m, f.holders);
                 const loss = deletionLoss(f, f.matchedBy, isMp4, f.holders, u.roles, m);
-                if (loss) response.infoLog += keepForLossLine(m.rel, loss, !rolesUnshown(m, f.holders).some((t) => !u.roles.includes(t)));
+                if (loss) response.infoLog += keepForLossLine(m.rel, loss, !rolesUnshown(m, f.holders).some((t) => !u.roles.includes(t)), laterLoss(f, m));
                 return !loss && !isUnapplied(u);
             });
             return members.length ? { ...f, members } : null;

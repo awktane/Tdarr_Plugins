@@ -15,7 +15,7 @@ const details = () => ({
                   closed captions); stream_ordering last.\n\n
                   Because it can delete and re-encode audio, set the options deliberately - this can be destructive, especially with incorrectly
                   tagged audio tracks`,
-    Version: '4.999.112',
+    Version: '4.999.113',
     Tags: 'pre-processing,ffmpeg,audio_only,configurable',
     Inputs: [
         {
@@ -1107,9 +1107,9 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     // ===== SHARED [audio_clean, clean_and_remux, stream_ordering, sub_worker, video_clean]: matroska-family container =====
     // -=-=-= isMatroskaFamily [all five] =-=-=-
     // The Matroska family: mkv, its audio (mka), subtitle (mks) and stereoscopic 3D (mk3d) spellings, and WebM, the Matroska subset. All of them store
-    // arbitrary tags and flags natively, so each "does this survive a remux" test starts here - and each consumer keeps its own measurement of the property
-    // it relies on. A .mk3d reads exactly as the same bytes named .mkv (every ffprobe and mediaInfo field, measured on jellyfin 7.1.4 and mediainfo.js
-    // 0.2.0); no plugin writes one, since ffmpeg picks no muxer by that extension, so only the tests that read a source meet it.
+    // arbitrary tags and flags natively, so each "does this survive a remux" test starts here - and each consumer keeps its own measurement of the property it
+    // relies on. A .mk3d reads exactly as the same bytes named .mkv (every ffprobe and mediaInfo field, measured on jellyfin 8.1.2 and mediainfo.js 0.2.0), and
+    // a plugin writing a file back into its own container writes a .mk3d through -f matroska (outputMuxerArg).
     const isMatroskaFamily = (container) => ['mkv', 'mka', 'mks', 'mk3d', 'webm'].includes(String(container || '').toLowerCase());
     // ===== END SHARED: matroska-family container =====
     // ===== SHARED [audio_clean, clean_and_remux, stream_ordering, sub_worker, video_clean]: read-back dispositions =====
@@ -1123,7 +1123,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     // item's stream, `withStream` makes an item of a changed copy, and `manual` is carriesDisposition's answer. Summary only - no plugin overrides these flags,
     // and only an audio or subtitle token prints a default one. ffmpeg and the mov muxer change flags no plugin asks for, each rule beside the code that
     // applies it (measured 2026-10-23 on jellyfin 7.1.4; the FFmpeg 7.1 source agrees - fftools set_dispositions, movenc enable_tracks).
-    const readBackDispositions = (container, list, manual, streamOf = (x) => x, withStream = (x, s) => s) => {
+    const readBackDispositions = (container, list, manual, streamOf = (x) => x, withStream = (x, s) => s, restated = new Set()) => {
         const mp4 = isMp4Family(container);
         if (!mp4 && !isMatroskaFamily(container)) return list;
         const flagged = (x, flags) => withStream(x, { ...streamOf(x), disposition: { ...(streamOf(x).disposition || {}), ...flags } });
@@ -1153,7 +1153,14 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
                 return gone.length ? flagged(x, Object.fromEntries(gone.map((k) => [k, 0]))) : x;
             });
         }
-        if (!mp4) return out;
+        // Matroska stores no captions flag: ffmpeg writes none into a .mkv, and a .webm's captions kind (D_WEBVTT/CAPTIONS) - or the same track an mkvmerge
+        // remux kept in a .mkv - copied into one becomes plain D_WEBVTT/SUBTITLES, reading back 0 (measured on jellyfin-ffmpeg 8.1.2). An mp4 SDH track carries
+        // hearing_impaired beside it, which is kept; a captions-only one the write restates (captionsRestate, its source index in `restated`) reads back
+        // hearing_impaired.
+        if (!mp4) {
+            return out.map((x) => (streamOf(x).disposition?.captions === 1
+                ? flagged(x, { captions: 0, ...(restated.has(streamOf(x).index) ? { hearing_impaired: 1 } : {}) }) : x));
+        }
         // The mov muxer writes every video stream but a cover as an ordinary track, read back with no attached_pic, still_image or timed_thumbnails flag
         // (attached_pic+default, attached_pic+timed_thumbnails - a QuickTime chapter-image track - still_image and timed_thumbnails alike, in mjpeg and png),
         // so there only an image codec still reads as cover art. It stores no original flag either: a copied one and a +original write both read back 0
@@ -1169,6 +1176,46 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
             if (!cover && !roles.length) return x;
             return flagged(x, { ...(cover ? Object.fromEntries(COVER_FLAGS.map((k) => [k, 0])) : {}), ...Object.fromEntries(roles.map((k) => [k, 0])) });
         });
+    };
+    // -=-=-= captionsRestate  [all five] =-=-=-
+    // A subtitle whose SDH role is the captions flag alone - a .webm's captions kind, or that track as an mkvmerge remux kept it in a .mkv - comes out of any
+    // write into Matroska plain, as Matroska stores no captions flag (readBackDispositions): a remux read back plain while Expected results said sdh, the role
+    // lost for good once remove_source took the sidecar (measured on 8.1.2). So each plugin's Matroska write restates it as hearing_impaired, the flag
+    // Matroska stores, as tag_disposition's promotion does. Only a write the plugin makes for its own reasons carries it; one it would not otherwise make
+    // keeps the file as it is, the flag still in it. `subs` are the write's subtitles in output order, `at` each one's -disposition:s: ordinal (its place in
+    // `subs` by default), `args` the write's own arguments with every -disposition it makes already in them, and `tag` the setting that names the target
+    // container, where one does. Returns those args with the restatement in, a ☐ line per track, and `restated`, the source indices readBackDispositions
+    // then reads back as hearing_impaired.
+    // ffmpeg writes only a stream's LAST -disposition, whichever specifier names it: 8.1.2 warns "Multiple -disposition options specified" and a
+    // +hearing_impaired ahead of a +comment on one subtitle read back comment alone (measured). So the restatement never adds a second option: it goes into
+    // the write's own one for the subtitle (+comment+hearing_impaired, read back as both), and is judged by the flags that option leaves the track - a
+    // whole set as written, else the track's own with its +flags and without its -flags. A whole set decides the roles: sub_worker's retag and import
+    // write one from the sidecar name, an SDH name as hearing_impaired, never captions. But its duplicate fold unions the copies' own flags, and
+    // captions+forced into Matroska read back forced alone, the SDH role lost with no line; captions+forced+hearing_impaired read back forced and
+    // hearing_impaired (measured on 8.1.2) - so a set naming captions takes hearing_impaired too. A write naming hearing_impaired is left to it. Every
+    // plugin writes a subtitle's flags as -disposition:s:N, the one form read here; stream_ordering's -disposition:0 pin is never written beside a
+    // restatement.
+    const captionsRestate = (container, subs, args = '', at = (s, k) => k, tag = '') => {
+        const out = { args: String(args || ''), log: '', restated: new Set() };
+        if (!isMatroskaFamily(container) || String(container || '').toLowerCase() === 'webm') return out;
+        subs.forEach((s, k) => {
+            const ord = at(s, k);
+            // The write's own option for this slot, outside every quoted value: the last one, the one ffmpeg writes.
+            const opt = new RegExp(`"[^"]*"|(?:^|\\s)-disposition:s:${ord}\\s+(\\S+)`, 'g');
+            let own = null;
+            for (let m = opt.exec(out.args); m; m = opt.exec(out.args)) if (m[1] !== undefined) own = m;
+            const value = own ? own[1] : '';
+            const whole = !!own && !/^[+-]/.test(value);
+            const sets = (f) => new RegExp(`(^|\\+)${f}([+-]|$)`).test(value);
+            const captions = (whole ? sets('captions') : s.disposition?.captions === 1 || sets('captions')) && !/-captions([+-]|$)/.test(value);
+            if (!captions || /(^|[+-])hearing_impaired([+-]|$)/.test(value) || (!whole && s.disposition?.hearing_impaired === 1)) return;
+            const end = own ? own.index + own[0].length : -1;
+            out.args = own ? `${out.args.slice(0, end)}+hearing_impaired${out.args.slice(end)}` : `${out.args} -disposition:s:${ord} +hearing_impaired`;
+            out.log += `☐${streamTag(s.index)}${tag} Set disposition (subtitle) hearing_impaired from the captions flag - Matroska stores no captions flag, so`
+                + ' the SDH role would be lost\n';
+            out.restated.add(s.index);
+        });
+        return out;
     };
     // ===== END SHARED: read-back dispositions =====
     // ===== SHARED [audio_clean, clean_and_remux, stream_ordering, sub_worker, video_clean]: preset path safety =====
@@ -1396,16 +1443,18 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     // These four plugins write back into the source's own extension, and ffmpeg picks the muxer from the extension alone - which is wrong, or impossible,
     // for some extensions they accept (measured on jellyfin 7.1.4). .m4v and .m4a select the ipod muxer, which refuses HEVC, AV1, E-AC-3 and Opus, even on a
     // stream copy (exit 234); the mp4 muxer takes all of them into the same filename with identical iTunes tags and cover art, only major_brand moving to
-    // isom. .tp/.trp/.tod and .divx have no muxer by extension at all but are plain MPEG-TS and AVI. A null entry has no -f that serves it: .m2p/.vro/.mod/
-    // .evo (-f vob) and .dat (-f mpeg) take native DVD content but refuse a copied AAC track, so such a file is left for clean_and_remux to remux instead.
-    // .m2v is the raw mpeg2video muxer, which takes only MPEG-2 video (an H.264, HEVC or AV1 write-back fails), and no muxer takes .mpv at all.
-    // .rm's muxer exits 0 but writes every video as an RV20 stream (RV10 for rv10) that no longer decodes - a copy of rv10, rv20 or H.264 and an HEVC
-    // encode all decoded 0 frames - so a write-back would replace the file with one whose picture is gone (an audio-only .ra writes back whole, so it has
-    // no row); .rmvb, .ogm, .mk3d, .qt, .3gpp, .wm, .mpe and .dvr-ms have no muxer by extension (exit 234).
+    // isom. .tp/.trp/.tod and .divx have no muxer by extension at all but are plain MPEG-TS and AVI, and .mk3d is Matroska: -f matroska writes it byte for byte
+    // as the same file named .mkv (measured on jellyfin 8.1.2 under -fflags +bitexact; without it every write draws its own segment UID, .mkv or .mk3d), and
+    // its stereo mode, covers, chapters, tags and flags read back as from the .mkv. A null entry has no -f that serves it: .m2p/.vro/.mod/.evo (-f vob) and
+    // .dat (-f mpeg) take native DVD content but refuse a copied AAC track, so such a file is left for clean_and_remux to remux instead. .m2v is the raw
+    // mpeg2video muxer, which takes only MPEG-2 video (an H.264, HEVC or AV1 write-back fails), and no muxer takes .mpv at all. .rm's muxer exits 0 but writes
+    // every video as an RV20 stream (RV10 for rv10) that no longer decodes - a copy of rv10, rv20 or H.264 and an HEVC encode all decoded 0 frames - so a
+    // write-back would replace the file with one whose picture is gone (an audio-only .ra writes back whole, so it has no row); .rmvb, .ogm, .qt, .3gpp, .wm,
+    // .mpe and .dvr-ms have no muxer by extension (exit 234).
     // awk-ffmpeg-test's muxmatrix mirrors this table (guarded by selftest_mirrors) and re-measures its rows.
     const OUTPUT_MUXER_BY_EXT = {
-        m4v: 'mp4', m4a: 'mp4', tp: 'mpegts', trp: 'mpegts', tod: 'mpegts', divx: 'avi', m2p: null, vro: null, mod: null, evo: null, dat: null,
-        m2v: null, mpv: null, rm: null, rmvb: null, ogm: null, mk3d: null, qt: null, '3gpp': null, wm: null, mpe: null, 'dvr-ms': null,
+        m4v: 'mp4', m4a: 'mp4', tp: 'mpegts', trp: 'mpegts', tod: 'mpegts', divx: 'avi', mk3d: 'matroska', m2p: null, vro: null, mod: null,
+        evo: null, dat: null, m2v: null, mpv: null, rm: null, rmvb: null, ogm: null, qt: null, '3gpp': null, wm: null, mpe: null, 'dvr-ms': null,
     };
     // The output-side -f a container needs: '' where ffmpeg's own pick by extension is right, null where no muxer can write the extension back at all.
     const outputMuxerArg = (container) => {
@@ -1911,37 +1960,106 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     // -=-=-= codecIdNote  [all five] =-=-=-
     // mediaInfo still reads the CodecID ffmpeg cannot map, which tells the user which format such a subtitle is: ' (S_TEXT/USF)', or '' unread.
     const codecIdNote = (s) => { const id = mediaInfoFor(s)?.CodecID; return id ? ` (${logSafe(id)})` : ''; };
+    // -=-=-= WEBM_HOLDS  [all five] =-=-=-
+    // The codecs a .webm holds - its muxer refuses any other (exit 234) and drops an attachment - so ffmpeg's routes out of a Matroska file named .webm that
+    // holds anything else write a .mkv: written as a .webm, both routes failed (measured on jellyfin-ffmpeg 8.1.2).
+    const WEBM_HOLDS = { video: ['vp8', 'vp9', 'av1'], audio: ['vorbis', 'opus'], subtitle: ['webvtt'] };
+    // -=-=-= VTT_ROLE_FLAGS  [all five] =-=-=-
+    // The role flags a converted track takes back, by the disposition ffprobe reads on it: mkvmerge's option for each, and ffmpeg's disposition into a .mkv
+    // and into a .webm. Without them mkvmerge wrote every srt default and none of its roles, so a forced-only track came back as a default full one and an
+    // SDH track as plain; given, mkvmerge's and ffmpeg's into a .mkv each read back as the source track's (measured on jellyfin-ffmpeg 8.1.2 and mkvtoolnix
+    // 103). A .webm stores a subtitle's role only as its WebVTT kind and default and forced as flags: an SDH track goes in as the captions kind and reads
+    // back as captions, which the plugins read as SDH, not as hearing_impaired; an original or commentary role ('') is not stored. A visual-impaired or
+    // described one has no .webm form (null): the descriptions kind is a track mkvmerge and MediaInfo do not list, which a later mkvmerge mux leaves out,
+    // and it reads back as descriptions, not visual_impaired - so a .webm route converting one writes a .mkv (unnamedSubStop).
+    const VTT_ROLE_FLAGS = [['forced', 'forced-display', 'forced', 'forced'], ['hearing_impaired', 'hearing-impaired', 'hearing_impaired', 'captions'],
+        ['captions', 'hearing-impaired', 'hearing_impaired', 'captions'], ['visual_impaired', 'visual-impaired', 'visual_impaired', null],
+        ['descriptions', 'text-descriptions', 'descriptions', null], ['original', 'original', 'original', ''], ['comment', 'commentary', 'comment', '']];
     // -=-=-= unnamedSubStop  [all five] =-=-=-
-    // The line a pass that would copy the unnamed subtitles `subs` out of a `container` file stops on, after its ☒: one is named in the [s N] field,
-    // several in the text, each with the CodecID mediaInfo reads for it. setting is clean_and_remux's [input=value] tag, and remove words a plugin's own way
-    // to delete the track. Only a Matroska WebVTT track (CodecID S_TEXT/WEBVTT) has a way to keep it, so only that CodecID is offered one (measured on
-    // jellyfin-ffmpeg 7.1.4 and mkvtoolnix 103): mkvextract takes it out as a .vtt, ffmpeg makes that an srt and mkvmerge muxes the srt back, where it
-    // reads as subrip and the copy that failed runs. A .webm holds no srt, and mkvmerge writes no subtitle into WebM at all - it refuses WebVTT and srt
-    // alike, so it cannot even remove one from a .webm that holds another subtitle - so a .webm's routes are ffmpeg's: the .vtt muxed back in the track's
-    // place reads as webvtt, and the removal copies the rest whole. Nothing keeps any other kind (ffmpeg reads no USF or Kate subtitle, and mkvextract
-    // extracts no S_IMAGE/BMP), one whose CodecID went unread, or a subtitle outside Matroska (mkvextract opens no AVI or NUT, mkvmerge opens no NUT and
-    // reads an AVI without its txts stream, and no muxer but nut keeps one), so those are offered the removal alone, by default an ffmpeg copy that leaves
-    // them out (measured on an AVI, a NUT and a .webm: the rest copies whole, and the file then writes).
+    // The line a pass that would copy the unnamed subtitles `subs` out of a `container` file stops on, after its ☒: one is named in the [s N] field, several in
+    // the text, each with the CodecID mediaInfo reads for it. setting is clean_and_remux's [input=value] tag, and remove words a plugin's own way to delete the
+    // track. Only a Matroska WebVTT track (CodecID S_TEXT/WEBVTT) has a way to keep it, so only that CodecID is offered one (measured on jellyfin-ffmpeg 8.1.2
+    // and mkvtoolnix 103): mkvextract takes it out as a .vtt, ffmpeg makes that an srt and mkvmerge muxes the srt back, where it reads as subrip and the copy
+    // that failed runs. A .webm holds no srt, and mkvmerge writes no subtitle into WebM at all - it refuses WebVTT and srt alike, so it cannot even remove one
+    // from a .webm that holds another subtitle - so a .webm's routes are ffmpeg's: the .vtt muxed back after every subtitle the file keeps reads as webvtt, and
+    // the removal copies the rest whole. Each route puts back what the track carried that a .vtt or srt does not: its language, its flags (VTT_ROLE_FLAGS) and,
+    // in words, as no title goes into a command unescaped, its name. Nothing keeps any other kind (ffmpeg reads no USF or Kate subtitle, and mkvextract
+    // extracts no S_IMAGE/BMP), one whose CodecID went unread, or a subtitle outside Matroska (mkvextract opens no AVI or NUT, mkvmerge opens no NUT and reads
+    // an AVI without its txts stream, and no muxer but nut keeps one), so those are offered the removal alone, by default an ffmpeg copy that leaves them out
+    // (measured on an AVI, a NUT and a .webm: the rest copies whole, and the file then writes).
     const unnamedSubStop = (subs, container, setting = '', remove = null) => {
         const one = subs.length === 1;
         const it = one ? 'it' : 'them';
         const lead = `${one ? streamTag(subs[0].index) : ''}${setting}`;
         const webm = container === 'webm';
+        const others = (file?.ffProbeData?.streams || []).filter((s) => !subs.some((x) => x.index === s.index));
+        const keptSubs = others.filter((s) => codecTypeOf(s) === 'subtitle');
+        const unheld = webm ? others.filter((s) => !(WEBM_HOLDS[codecTypeOf(s)] || []).includes(codecNameOf(s))) : [];
+        const vtt = isMatroskaFamily(container) ? subs.filter((s) => mediaInfoFor(s)?.CodecID === 'S_TEXT/WEBVTT') : [];
+        // The .webm routes write a .mkv - the removal where the file holds a stream no .webm can, the keep route also where it converts a visual-impaired
+        // or described track, which has no .webm form (VTT_ROLE_FLAGS' null) - and the .mkv takes the .webm's place in the library.
+        const vtDesc = webm && vtt.some((s) => VTT_ROLE_FLAGS.some(([d, , , k]) => k === null && s.disposition?.[d] === 1));
+        const into = unheld.length ? ' into a .mkv' : '';
+        const keepInto = unheld.length || vtDesc ? ' into a .mkv' : '';
+        const list = (xs) => (xs.length > 1 ? `${xs.slice(0, -1).join(', ')} and ${xs[xs.length - 1]}` : xs[0]);
+        const held = !unheld.length ? '' : `this .webm also holds ${list(unheld.map((s) => `s${s.index} (${codecTypeOf(s) === 'attachment' ? 'an attachment'
+            : codecNameOf(s) || codecTypeOf(s)})`))}, which no .webm can, so ffmpeg writes a .mkv to replace the .webm in the library: `;
+        const descWhy = vtDesc && !unheld.length ? ' to replace the .webm in the library, as a .webm keeps a visual-impaired or described subtitle only as a'
+            + ' track mkvmerge and MediaInfo do not list' : '';
+        // Into a .mkv, a kept subtitle whose SDH role is a .webm's captions kind alone is restated as hearing_impaired: Matroska stores no captions flag
+        // (readBackDispositions), and copied as it was the track read back plain (measured on 8.1.2).
+        const captFix = (to) => (!to ? '' : keptSubs.map((s, k) => (s.disposition?.captions === 1 && s.disposition?.hearing_impaired !== 1
+            ? ` -disposition:s:${k} +hearing_impaired` : '')).join(''));
         const dropMaps = `-map 0${subs.map((s) => ` -map -0:${s.index}`).join('')}`;
         const removal = remove ? remove(it)
-            : isMatroskaFamily(container) && !webm ? `remove ${it} with mkvmerge` : `remove ${it} with ffmpeg (${dropMaps} -c copy)`;
-        const vtt = isMatroskaFamily(container) ? subs.filter((s) => mediaInfoFor(s)?.CodecID === 'S_TEXT/WEBVTT') : [];
+            : isMatroskaFamily(container) && !webm ? `remove ${it} with mkvmerge` : `remove ${it} with ffmpeg${into} (${dropMaps}${captFix(into)} -c copy)`;
         const left = subs.filter((s) => !vtt.includes(s)).map((s) => `s${s.index}`);
         const v = vtt.length === 1 ? 'it' : 'them';
-        const vttMaps = vtt.map((s, n) => ` -map ${n + 1}`).join('');
-        const route = webm ? ` and mux the .vtt${vtt.length > 1 ? ' files' : ''} back with ffmpeg (${dropMaps}${vttMaps} -c copy, `
-            + `${vtt.length > 1 ? 'each .vtt an input after the file' : 'the .vtt the second input'})`
-            : `, convert ${v} to srt with ffmpeg and mux the result back with mkvmerge`;
+        // Each converted track's language, from its own tag: neither a .vtt nor an srt holds one, and the track came back with none (measured on both routes).
+        // Where mediaInfo reads a region on the same language - 'pt-BR' behind the legacy 'por' ffprobe reads of an mkvmerge track - the region is named, as
+        // both routes then write it back (measured). A tag not shaped as a language code (2-3 letters, then subtags) or und gives none; a well-shaped code
+        // mkvmerge does not register ('zzz', 'jp') stops mkvmerge with its own error, writing nothing, where ffmpeg writes it as given (measured).
+        const langOf = (s) => {
+            const shaped = (l) => /^[a-z]{2,3}(?:-[a-z\d]{2,8})*$/i.test(l) && l.toLowerCase() !== 'und';
+            const base = (l) => { try { return Intl.getCanonicalLocales(l)[0].split('-')[0]; } catch (e) { return null; } };
+            const own = String(getTagCI(s.tags, 'language') || '').trim();
+            const mi = mediaInfoText(mediaInfoFor(s)?.Language).trim();
+            const l = mi.includes('-') && shaped(mi) && shaped(own) && base(mi) !== null && base(mi) === base(own) ? mi : own;
+            return shaped(l) ? logSafe(l) : '';
+        };
+        const langs = vtt.map(langOf);
+        const roles = (s) => VTT_ROLE_FLAGS.filter(([d]) => s.disposition?.[d] === 1);
+        const def = (s) => (s.disposition?.default === 1 ? 1 : 0);
+        const titles = vtt.map((s) => String(getTagCI(s.tags, 'title') || '').trim());
+        // Each name in typographic quotes, which no shell reads as quoting beside the options it follows ("Director's Commentary" in single quotes read as an
+        // unterminated one).
+        const namesOf = vtt.map((s, n) => titles[n] && `s${s.index} “${logSafe(titles[n])}”`).filter(Boolean);
+        const named = vtt.length === 1 ? (titles[0] ? `, its name “${logSafe(titles[0])}”` : '')
+            : (namesOf.length ? `, each named as it was (${namesOf.join(', ')})` : '');
+        // ffmpeg's route: each .vtt takes its language and flags at the output subtitle it becomes, after every one the file keeps, so each .vtt's input is
+        // named - given in another order, Portuguese text read French (measured).
+        const at = (n) => keptSubs.length + n;
+        const disp = (s) => [...new Set([...(def(s) ? ['default'] : []), ...roles(s).map((r) => r[keepInto ? 2 : 3]).filter(Boolean)])].join('+') || '0';
+        const ffArgs = vtt.map((s, n) => ` -map ${n + 1}`).join('')
+            + vtt.map((s, n) => `${langs[n] ? ` -metadata:s:s:${at(n)} language=${langs[n]}` : ''} -disposition:s:${at(n)} ${disp(s)}`).join('');
+        const ORD = ['second', 'third', 'fourth', 'fifth', 'sixth', 'seventh', 'eighth', 'ninth', 'tenth'];
+        const order = vtt.length === 1 ? 'the .vtt the second input'
+            : list(vtt.map((s, n) => `${n ? `s${s.index}'s` : `s${s.index}'s .vtt`} the ${ORD[n] || `${n + 2}th`}${n ? '' : ' input'}`));
+        // mkvmerge's route: the file's other subtitles are kept by name, as its track IDs (ffprobe's indices: attachments come after every track in both,
+        // measured) - left in, a WebVTT track stopped the next pass again, and every repeat added an srt (measured). Named, not excluded with '!', which an
+        // interactive shell reads as history unless quoted.
+        const keepSel = keptSubs.length ? `--subtitle-tracks ${keptSubs.map((s) => s.index).join(',')}` : '--no-subtitles';
+        const mkvOpts = (s, n) => [langs[n] && `--language 0:${langs[n]}`, `--default-track-flag 0:${def(s)}`,
+            ...new Set(roles(s).map((r) => `--${r[1]}-flag 0:1`))].filter(Boolean).join(' ');
+        const route = webm ? ` and mux the .vtt${vtt.length > 1 ? ' files' : ''} back with ffmpeg${keepInto}${descWhy}`
+            + ` (${dropMaps}${ffArgs}${captFix(keepInto)} -c copy, ${order}${named})`
+            : `, convert ${v} to srt with ffmpeg and mux the result${vtt.length > 1 ? 's' : ''} back with mkvmerge (${keepSel} ahead of the file, which leaves`
+                + ` ${it} out, then ${list(vtt.map((s, n) => `${mkvOpts(s, n)} ahead of ${vtt.length > 1 ? `s${s.index}'s srt` : 'the srt'}`))}${named})`;
         const keep = !vtt.length ? '' : `to keep ${left.length ? vtt.map((s) => `s${s.index}`).join(', ') : it}, extract ${v} with mkvextract${route}`
             + `${left.length ? `, leaving out ${left.join(', ')}` : ''}; or `;
         return `${lead}${lead ? ' ' : ''}ffmpeg names no codec for ${one ? `this subtitle${codecIdNote(subs[0])}`
             : `subtitles ${subs.map((s) => `s${s.index}${codecIdNote(s)}`).join(', ')}`} and cannot copy ${it}, so this file cannot be written back - `
-            + `${keep}${removal}; then requeue`;
+            + `${held}${keep}${removal}; then requeue`;
     };
     // ===== END SHARED: unnamed subtitle codec =====
 
@@ -5786,7 +5904,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         // streams in the command, so they take no part in ffmpeg's default rule and come after readBackDispositions; carried, a source track as the remux
         // leaves it when this run does not title it; and the preset, whose own -disposition writes decide the flags the output is read back with
         // (readBackDispositions).
-        const buildOutputSummary = ({ leftOut, unmapped, keptCovers, coverTracks, carried, preset }) => {
+        const buildOutputSummary = ({ leftOut, unmapped, keptCovers, coverTracks, carried, preset, restated }) => {
             // { index, stream, out } - the source index lets mp4RebuiltLast find a rebuilt track or a cover, and an appended one has none (-1); out describes
             // a re-encode, which summariseStream builds the token from: the encode's own codec/channels/rate, so a VBR override's approximate rate ('~192k',
             // carried in approxRate) prints through the same builder as a fixed-bitrate one.
@@ -5811,7 +5929,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
             const mappedStreams = file.ffProbeData.streams.filter((s) => !removedIndices.has(s.index) && !unmapped.includes(s));
             const ordered = coverTracksAsRead(mp4RebuiltLast(dstContainer, items, unmapped, mp4CreatedTracks(dstContainer, mappedStreams),
                 (s) => ({ index: -1, stream: s })), coverTracks, (t) => t.stream);
-            return readBackDispositions(dstContainer, ordered, carriesDisposition(preset), (t) => t.stream, (t, s) => ({ ...t, stream: s }))
+            return readBackDispositions(dstContainer, ordered, carriesDisposition(preset), (t) => t.stream, (t, s) => ({ ...t, stream: s }), restated)
                 .map((t) => (t.index >= 0 ? { ...t, stream: carried(t.stream) } : t))
                 .concat(keptCovers.map((it) => ({ stream: keptCoverStream(it) })))
                 .map((t) => summariseStream(movLangReadBack(dstContainer, dvCopyReadBack(dstContainer, t.stream)), t.out)).join('');
@@ -5863,13 +5981,17 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
                 .filter((s) => !removedIndices.has(s.index) && !outputAudioOverride.has(outputAudioIdxMap.get(s.index)));
             const strictArg = mp4StrictArg(dstContainer, file.ffProbeData.streams, copiedStreams);
             const mapDrops = [...uncopyable, ...staged.leaveOut].map((s) => ` -map -0:${s.index}`).join('');
+            // A captions-only subtitle restated as hearing_impaired on this write into Matroska (captionsRestate), capt.args being extraArguments with it
+            // in: the subtitles keep their source order.
+            const capt = captionsRestate(dstContainer, mapped.filter((s) => codecTypeOf(s) === 'subtitle'), extraArguments);
+            response.infoLog += capt.log;
             response.preset += `<io>-map 0${mapDrops}${attachLast ? ' -map -0:t' : ''} -c copy${mp4NameCarryArgs(dstContainer, mapped, titleWrittenSrc)}`
-                + `${extraArguments}${movLangRespellArgs(dstContainer, file.ffProbeData.streams)}${attachLast ? ' -map 0:t?' : ''}${strictArg}`
+                + `${capt.args}${movLangRespellArgs(dstContainer, file.ffProbeData.streams)}${attachLast ? ' -map 0:t?' : ''}${strictArg}`
                 + `${mp4TimecodeArgs(dstContainer, mapped)}${dvCopyFourccArgs(dstContainer, mapped)}${colourRestateArgs(mapped)}`
                 + `${matroskaCoverArgs(staged.kept)}${globalOutputOpt}${mp4MovflagsArg(dstContainer, tagPlan)}${outputMuxerArg(dstContainer)}`;
             response.infoLog += staleStatsNote(statsCleared);
             response.infoLog += `☑Expected results: ${buildOutputSummary({ leftOut, unmapped: uncopyable, keptCovers: staged.kept, coverTracks: staged.asTrack,
-                carried, preset: response.preset })}\n`;
+                carried, preset: response.preset, restated: capt.restated })}\n`;
             response.processFile = true;
         } else {
             return skip(walledOps ? `☒Nothing written - every change wanted here is one a .${dstContainer} file cannot hold (see above)\n`
