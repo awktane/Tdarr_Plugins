@@ -46,7 +46,7 @@ const details = () => ({
                 Embedded closed captions are why this plugin goes before video_clean: re-encoding the video is the one thing that can destroy them. Extract
                 with remove_source stops the file in a library that writes its output to another folder (folder-to-folder), since the sidecars would land
                 beside the source, where the output never sees them.`,
-    Version: '3.999.136',
+    Version: '3.999.137',
     Tags: 'pre-processing,post-processing,ffmpeg,subtitle only,configurable',
     Inputs: [
         {
@@ -712,7 +712,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
                 + ' cannot read (Matroska keeps both)\n';
         }
         if (plan.dropped.length) {
-            log += `☐Not carrying ${names(plan.dropped)} - .${c} has no standard tag for ${plan.dropped.length === 1 ? 'it' : 'them'}`
+            log += `☒Not carrying ${names(plan.dropped)} - .${c} has no standard tag for ${plan.dropped.length === 1 ? 'it' : 'them'}`
                 + `, and keeping one would rewrite every other tag in a form taggers cannot read${c === 'mov' ? '' : ' and drop any cover art'}\n`;
         }
         for (const s of mp4CoversLost(plan, c, kept)) {
@@ -1817,18 +1817,31 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         }).join('');
     // ===== END SHARED: dolby vision record =====
     // ===== SHARED [audio_clean, clean_and_remux, stream_ordering, sub_worker, video_clean]: mp4 strict compliance arg =====
+    // -=-=-= sphericalMapping [all five] =-=-=-
+    // A 360-degree video's projection as ffprobe reports it off a Matroska Projection or an mp4/mov sv3d or vexu box - { side_data_type: 'Spherical Mapping',
+    // projection: 'equirectangular', yaw, pitch, roll } - or undefined. ffprobe alone reads it, and it is what the muxer writes back: mediainfo.js 0.2.0
+    // names no projection on either container (jellyfin-ffmpeg 8.1.2; an mkvmerge and an mkvpropedit equirectangular file, and their mp4 copies).
+    const sphericalMapping = (s) => (Array.isArray(s?.side_data_list) ? s.side_data_list : [])
+        .find((sd) => /^spherical mapping$/i.test(String(sd?.side_data_type || '').trim()));
     // -=-=-= mp4StrictArg [all five] =-=-=-
-    // The ' -strict <level>' an mp4/mov -c copy needs, or '' when it needs none. Three independent reasons share one flag, because `experimental` is a strict
+    // The ' -strict <level>' an mp4-family write needs, or '' when it needs none. Four independent reasons share one flag, because `experimental` is a strict
     // SUPERSET of `unofficial` and does every job:
     //   experimental - a TrueHD stream copied INTO mp4, which the muxer otherwise refuses outright (rc 88); `unofficial` does NOT satisfy it. Matched on
     //                  the raw codec_name, not resolveCodecName, whose refined truehdatmos would not equal 'truehd'.
     //   unofficial   - a Dolby Vision video stream, so the mov muxer keeps its dvcC/dvvC boxes; a plain copy drops them, demoting DV to plain HEVC/AV1
     //                  (verified on real HEVC + AV1 DV samples). Cover art is excluded so a leading cover-art stream cannot mask a real DV stream.
+    //                  Or a 360-degree video (sphericalMapping): mp4 and m4v (-f mp4) write its sv3d box only under it, so any other write - a copy or an
+    //                  encode, from mkv or mp4 - plays it as a flat picture. .mov writes only Apple's vexu box, at any level: an equirectangular projection
+    //                  without its pose, and no cubemap or tiled one. Under the flag an mp4 also gets that vexu box for an equirectangular projection (and an
+    //                  st3d box for a stereo layout), beside which 8.1.2 reads the pose (yaw/pitch/roll) as 0 and the layout as unspecified though both are on
+    //                  disk, so they survive one mp4 write and the next drops them (the muxer cannot leave vexu out).
+    //                  Nothing else moves: a non-spherical mp4, m4v or mov copy came out byte-identical under it, and libx264, libx265, libsvtav1, aac, ac3,
+    //                  eac3, libopus and aac_at packets identical (all measured on jellyfin-ffmpeg 8.1.2).
     //                  Or an mp3 below 16 kHz, which the mp4 muxer refuses without it ('not standard', exit 234 at 8, 11.025 and 12 kHz; .mov takes
     //                  one either way; measured on jellyfin 7.1.4).
-    // Pass the RAW file.ffProbeData.streams as `streams`: the DV signals (codec_tag_string / side_data_list) live only there. `copied` is the subset this
-    // run emits as -c copy (defaults to all) - a caller that drops or re-encodes tracks passes its own survivor list, so a TrueHD track on its way out
-    // never pulls in a flag the output does not need. Never decide this by regex over the half-built argument string: it carries container-supplied
+    // Pass the RAW file.ffProbeData.streams as `streams`: the DV and spherical signals (codec_tag_string / side_data_list) live only there. `copied` is the
+    // subset this run emits as -c copy (defaults to all) - a caller that drops or re-encodes tracks passes its own survivor list, so a TrueHD track on its
+    // way out never pulls in a flag the output does not need. Never decide this by regex over the half-built argument string: it carries container-supplied
     // -metadata title values verbatim, so a track titled " -strict foo" reads as already-emitted and the remux silently drops a DV file's boxes.
     const mp4StrictArg = (container, streams, copied) => {
         if (!isMp4Family(container)) return '';
@@ -1836,7 +1849,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         const kept = Array.isArray(copied) ? copied : list;
         if (kept.some((s) => codecTypeOf(s) === 'audio' && codecNameOf(s) === 'truehd')) return ' -strict experimental';
         const lowRateMp3 = kept.some((s) => codecTypeOf(s) === 'audio' && codecNameOf(s) === 'mp3' && (Number(s.sample_rate) || 16000) < 16000);
-        return lowRateMp3 || list.some((s) => codecTypeOf(s) === 'video' && !isCoverArt(s) && isDolbyVisionVideo(s, mediaInfoFor(s)))
+        return lowRateMp3 || list.some((s) => codecTypeOf(s) === 'video' && !isCoverArt(s) && (isDolbyVisionVideo(s, mediaInfoFor(s)) || sphericalMapping(s)))
             ? ' -strict unofficial' : '';
     };
     // ===== END SHARED: mp4 strict compliance arg =====
@@ -2968,10 +2981,12 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
             + ' read and a remux writes the tag over it - a plain mkvmerge remux moves the Tracks element back to the front\n';
     };
     // -=-=-= handlerFor / mp4NameCarry  [all five] =-=-=-
-    // The handler a write of `title` leaves on s (null: s's own, untouched), shared with sub_worker's duplicate fold. A handler is left as it is when it
-    // carries a role word the title lacks: clean_and_remux promotes such a role to a flag before it replaces the handler, and no other plugin can - except a
-    // .mov handler over 127 bytes, which no remux keeps (movHandlerGrows; measured: its growing echo named a new sidecar on every sub_worker pass), so it is
-    // cut like any long mov name, its roles kept (handlerNameFor), and written as the muxer's default when no cut of it reads as a name.
+    // The handler a write of `title` leaves on s (null: s's own, untouched), for every carrier's name carry, sub_worker's duplicate fold, and audio_clean's
+    // track writes (appendTrack, replaceDownmix) and their read-back (titledAs). A handler is left as it is when it carries a role word the title lacks: only
+    // clean_and_remux moves such a role before it replaces a handler - into a flag, or into the title where the container stores no flag for it - so a write
+    // through here keeps the handler that holds it. The exception is a .mov handler over 127 bytes, which no remux keeps (movHandlerGrows; measured: its
+    // growing echo named a new sidecar on every sub_worker pass), so it is cut like any long mov name, its roles kept (handlerNameFor), and written as the
+    // muxer's default when no cut of it reads as a name.
     const handlerFor = (s, title, container) => {
         const handler = getTagCI(s?.tags, 'handler_name');
         const want = handlerNameFor(title, container);
@@ -5699,9 +5714,9 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         if (noCodec.length) {
             failFile(`${unnamedSubStop(noCodec, dstContainer)}; nothing was extracted or imported`);
         }
-        // The -strict level either -c copy remux needs (see mp4StrictArg): Dolby Vision's dvcC/dvvC boxes, or a TrueHD track the mp4 muxer refuses without it.
-        // Only subtitle streams - and, on a bundled extract, their font attachments - are ever added or dropped here, so every audio/video stream is copied
-        // and the copied-subset argument stays at its default; that includes any cover art, which is why every mapped stream is offered to the cover check.
+        // The -strict level either -c copy remux needs (mp4StrictArg has its reasons). Only subtitle streams - and, on a bundled extract, their font
+        // attachments - are ever added or dropped here, so every audio/video stream is copied and the copied-subset argument stays at its default; that
+        // includes any cover art, which is why every mapped stream is offered to the cover check.
         // The drops come last: a negative -map undoes the earlier `-map 0` for just that stream - an uncopyable data track, and a Matroska cover the main
         // output attaches again from a staged copy or drops (stageMatroskaCovers, which runs only for a remux this run makes for its own reasons) - then a
         // caption strip, addressed past them (ccStripArg); the -attach arguments close the main output's option group, after any sidecar output ahead of
