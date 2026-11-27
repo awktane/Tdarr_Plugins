@@ -15,7 +15,7 @@ const details = () => ({
                   closed captions); stream_ordering last.\n\n
                   Because it can delete and re-encode audio, set the options deliberately - this can be destructive, especially with incorrectly
                   tagged audio tracks`,
-    Version: '4.999.113',
+    Version: '4.999.114',
     Tags: 'pre-processing,ffmpeg,audio_only,configurable',
     Inputs: [
         {
@@ -5249,11 +5249,13 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
 
         // An APPENDED downmix track - a brand-new output stream derived from the ORIGINAL input audio via -map 0:a:N, whether or not that source stream
         // survives in the output. Every one is written through this: the -c:a/filter/title/-metadata emit, the appendedAudio record, the language's slot in
-        // `createdSet`, and the newStreamOutputIdx/convert bookkeeping, so an appended 5.1 and an appended stereo cannot be written differently.
+        // `createdSet`, and the newStreamOutputIdx/convert bookkeeping, so an appended 5.1 and an appended stereo cannot be written differently. Its title goes
+        // beside the handler handlerFor leaves, so a source handler naming a role the title lacks rides -map onto the new track (measured in place: 'Main Audio
+        // -> 2.0' written over an mp4 'Commentary' handler read as main audio on the next pass, and method_deduplicate deleted the real main track).
         const appendTrack = (srcStream, srcAudioIdx, title, enc, arg, createdSet, regionKeyVal) => {
             extraArguments += ` -map 0:a:${srcAudioIdx} -c:a:${newStreamOutputIdx} ${enc.frag}${arg.arg}`
                 + `${loudnormRideStamp(newStreamOutputIdx, arg, srcStream, enc.record)}`
-                + `${titleMetaArgs('a', newStreamOutputIdx, title, dstContainer)}`
+                + `${titleMetaArgs('a', newStreamOutputIdx, title, dstContainer, handlerFor(srcStream, title, dstContainer))}`
                 + clearStatsArgs(newStreamOutputIdx, srcStream);
             extraArguments += langMetaArg(newStreamOutputIdx, langForWrite(srcStream));
             appendedAudio.push({ srcStream, title, outIdx: newStreamOutputIdx, ...enc.record });
@@ -5308,17 +5310,19 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
             modifiedAudioIdx.add(idx);
             outputAudioOverride.set(idx, record);
         };
-        const titleWrittenSrc = new Set();   // sources this run titles itself (an in-place re-encode), which mp4NameCarryArgs leaves alone
+        // Sources this run titles itself (an in-place re-encode that writes a name), which mp4NameCarryArgs leaves alone. A non-ASCII .mov title beside the
+        // track's own role handler writes neither box, so the carry's line says the name is dropped, as sub_worker's fold leaves it.
+        const titleWrittenSrc = new Set();
         // The IN-PLACE twin of appendTrack: re-encode this track to a `label` ('2.0', '5.1') downmix of itself instead of adding one beside it, claiming the
         // language's slot in `createdSet` when one is given. Every in-place downmix goes through it - the stereo tier, downmix_to_six and downmix_to_stereo
-        // 'replace', the codec_force opus remix and the loudnorm-leftovers remix - so none can write its title, language or stamp differently. Each caller
-        // keeps its own workDone line and terminal flag: codec_force sets `forced`, which funnels into convert further down, so setting convert here would
-        // change what that branch means.
+        // 'replace', the codec_force opus remix and the loudnorm-leftovers remix - so none can write its title, language or stamp differently, or its handler:
+        // the one handlerFor leaves, as appendTrack's. Each caller keeps its own workDone line and terminal flag: codec_force sets `forced`, which funnels into
+        // convert further down, so setting convert here would change what that branch means.
         const replaceDownmix = (srcStream, idx, label, enc, arg, createdSet, registerKey) => {
             const title = buildTitle(srcStream, label);
-            titleWrittenSrc.add(srcStream.index);
-            replaceInPlace(idx, `${enc.frag}${arg.arg}${loudnormRideStamp(idx, arg, srcStream, enc.record)}`
-                + titleMetaArgs('a', idx, title, dstContainer), { ...enc.record, title });
+            const named = titleMetaArgs('a', idx, title, dstContainer, handlerFor(srcStream, title, dstContainer));
+            if (named) titleWrittenSrc.add(srcStream.index);
+            replaceInPlace(idx, `${enc.frag}${arg.arg}${loudnormRideStamp(idx, arg, srcStream, enc.record)}${named}`, { ...enc.record, title });
             extraArguments += langMetaArg(idx, langForWrite(srcStream));
             if (createdSet) createdSet.add(registerKey);
         };
@@ -5876,15 +5880,16 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         const attachLast = appendedAudio.length > 0 && isMatroskaFamily(dstContainer)
             && file.ffProbeData.streams.some((s) => codecTypeOf(s) === 'attachment');
         // A track this run titles (buildTitle, recorded with its encode), as the next pass reads it: a title the .mov title box refuses lives in the handler
-        // alone, cut there when long (titleReadBack); one written over a matroska Name and the TITLE SimpleTag in its place is the only title left, read as
-        // written (built from the track's one name, it lacks a role of the tag's only where no join reads both: trackNameBesideTitleTag). Every other written
-        // title reads back with the role words the source already showed and its own, which keep a role the output's flags drop (readBackDispositions:
-        // measured, 'Stereo - Original', a downmix of an mkvmerge --webm surround flagged original, read /original on the next pass while Expected results
-        // dropped it with the flag).
+        // handlerFor leaves - the title, cut there when long, or the source's own where that names a role the title lacks (titleReadBack); one written over a
+        // matroska Name and the TITLE SimpleTag in its place is the only title left, read as written (built from the track's one name, it lacks a role of the
+        // tag's only where no join reads both: trackNameBesideTitleTag). Every other written title reads back with the role words the source already showed
+        // (handlerFor keeps every role its handler gives) and its own, which keep a role the output's flags drop (readBackDispositions: measured, 'Stereo -
+        // Original', a downmix of an mkvmerge --webm surround flagged original, read /original on the next pass while Expected results dropped the role).
         const titledAs = (s, title) => {
             if (title === undefined) return s;
             if (!titleBoxTakes(title, dstContainer)) {
-                return titleReadBack({ ...s, tags: { ...(s.tags || {}), title, handler_name: handlerNameFor(title, dstContainer) } }, dstContainer);
+                const handler = handlerFor(s, title, dstContainer);
+                return titleReadBack({ ...s, tags: { ...(s.tags || {}), title, ...(handler === null ? {} : { handler_name: handler }) } }, dstContainer);
             }
             return titleTagInNamePlace(s) && trackNameBesideTitleTag(s)
                 ? { ...s, readBackRoleFields: readBackFieldsOf(s, getTagCI(s.tags, 'handler_name'), title, dstContainer) }
