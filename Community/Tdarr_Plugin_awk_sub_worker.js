@@ -46,7 +46,7 @@ const details = () => ({
                 Embedded closed captions are why this plugin goes before video_clean: re-encoding the video is the one thing that can destroy them. Extract
                 with remove_source stops the file in a library that writes its output to another folder (folder-to-folder), since the sidecars would land
                 beside the source, where the output never sees them.`,
-    Version: '3.999.135',
+    Version: '3.999.136',
     Tags: 'pre-processing,post-processing,ffmpeg,subtitle only,configurable',
     Inputs: [
         {
@@ -179,7 +179,7 @@ const details = () => ({
                 video: it is the record that stops them being read out of the video again. A sidecar that keeps a name the import does not apply from
                 speaking stays beside that name too - the one the track takes its name from, and where the name's own track was removed every other sidecar
                 of its text - since alone the name could retag a track under method_import_metadata=sidecar; where an earlier run listed one of them for
-                deletion, one lossless copy of the video takes it off the list.
+                deletion, or any sidecar kept for what its name gives, one lossless copy of the video takes it off the list.
                 \\nfalse - keep both copies: no extracted subtitle leaves the video, and no sidecar is deleted on import. deduplicate=enabled_checkmedia still
                 removes a duplicate or empty subtitle track from the video whatever this says.
                 \\nWhen import deletes: add this plugin to the stack ONCE. It declares no Stage, so Tdarr runs that same entry again after you accept the
@@ -7779,11 +7779,12 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
             const land = tos.length ? { next: next.map((m) => m.rel), each: tos.map((to) => landOn(to)), later: isMp4 ? tos.map((to) => landOn(to, true)) : [],
                 rest: holders.filter((s) => !tos.includes(s)).map((s) => s.index) }
                 : freed ? { next: [], each: [], later: [] } : null;
-            // What the deletion and the marker below weigh each member by (unapplied); `quiet`, the members the track does not take its name from whose own
-            // names give what it lacks (unspokenLine), in either mode.
+            // What the deletion and the marker below weigh each member by (unapplied): `kept`, the members whose own names give what the track lacks;
+            // `quiet`, those of them the track does not take its name from (unspokenLine), in either mode.
             Object.assign(f, { said, wantTitle, land });
-            const quiet = f.members.filter((m) => !said.includes(m)).map((m) => [m, unapplied(f, m, holders)]).filter(([, u]) => isUnapplied(u));
-            f.quiet = quiet.map(([m]) => m);
+            const kept = f.members.map((m) => [m, unapplied(f, m, holders)]).filter(([, u]) => isUnapplied(u));
+            const quiet = kept.filter(([m]) => !said.includes(m));
+            Object.assign(f, { kept: kept.map(([m]) => m), quiet: quiet.map(([m]) => m) });
             if (metadataMode === 'sidecar') for (const [m, u] of quiet) response.infoLog += unspokenLine(at, m.rel, u, said.map((x) => x.rel), land);
             if (same) continue;
             const named = [logSafe(nameLang), wantTitle === null ? '' : logSafe(wantTitle), ...nameDisp].filter(Boolean).join(' ');
@@ -8018,9 +8019,10 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         // Such a sidecar a marker already lists - written by an earlier pass, before the quiet name was there or by an earlier version - is deleted by the
         // next accepted job's post-processing however this pass keeps it (measured: the keep line said, then the sidecar deleted, and the quiet name retagged
         // the track the job after). So under remove_source=true the marker is rewritten without it, one lossless remux if nothing else is written. So is a
-        // quiet member (offMarker), the only record of what its name gives: post-processing weighs a role alone, and deleted an earlier name whose title
-        // was its only difference right after the pass said it stays (measured).
-        const offMarker = new Set([...quietAll].map((m) => m.rel));
+        // member kept for its own name (offMarker: a quiet one, and under 'embedded' the one the track takes its name from, a lone sidecar included), the
+        // only record of what its name gives: post-processing weighs a role alone, and deleted an earlier name whose title was its only difference, and a
+        // lone sidecar an earlier version listed whose title or language the track lacks, right after the pass said it stays (measured).
+        const offMarker = new Set(alreadyInFile.flatMap((f) => f.kept).map((m) => m.rel));
         const unlist = removeSource ? [...new Set([...heldBack, ...offMarker])].filter((rel) => importedSet.has(rel)) : [];
         // Is there anything to write to the FILE at all: a sidecar to mux, a metadata retune, a dedup drop, or a marker to rewrite. One closure, because the
         // two cleanup shortcuts below must be its EXACT negation, the mux branch its plain form, and the caption hold asks it again once it has taken its
