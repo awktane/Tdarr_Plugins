@@ -23,16 +23,20 @@ const details = () => ({
                      -Automatically deduplicates titles reducing "Stereo / Stereo" down to "Stereo" or "English - English" down to "English"\n\n
                      -Optionally rebuilds audio and/or subtitle titles from their disposition roles
                          and imports title keywords into the real ffmpeg disposition flags\n\n
-                     -Forcefully removes unsupported image based subtitles; optionally removes all image
-                         based subtitles, or exports them to hidden OCR sidecars, via remove_imagesubs\n\n
+                     -Removes the image based subtitles the output container cannot carry (remove_imagesubs=container), every one of them, or
+                         exports them to hidden OCR sidecars, via remove_imagesubs\n\n
+                     -Keeps a file in the other container when the chosen one would strip something only the other stores (guard_container_loss,
+                         enabled by default) - a 3D layout, a styled, image or Blu-ray text subtitle, and the rest its tooltip lists - in mkv rather than mp4,
+                         and an mp4 holding a TTML subtitle in mp4\n\n
                      -Converts unsupported subtitles to a supported format. The exception is every ASS/SSA subtitle on an mp4 target, styled or plain:
                          mp4 can only store it as mov_text, which turns its positioning and drawing tags into literal on-screen text, so it is exported to a
                          hidden .mks bundle carrying the subtitle plus the container's fonts and dropped from the video instead\n\n
                      -Drops broadcast-only, image-based, and non-muxable subtitle formats as needed per container\n\n
                      -Includes option to attempt to recover damaged or corrupted files by removing corrupt frames and fixing timestamps\n\n
                      -Embedded fonts are kept while a styled subtitle that uses them (ASS/SSA) survives, and removed once orphaned. Unidentifiable
-                         attachments are left untouched on mkv, and dropped for an mp4 target (which cannot carry any attachment).\n\n`,
-    Version: '4.999.105',
+                         attachments are left untouched on mkv, and dropped for an mp4 target (which cannot carry any attachment) when
+                         guard_container_loss is disabled.\n\n`,
+    Version: '4.999.106',
     Tags: 'pre-processing,ffmpeg,configurable',
     Inputs: [
         {
@@ -58,7 +62,10 @@ const details = () => ({
                 subtitle becomes mov_text.
                 HEVC video is tagged hvc1 - dvh1 for Dolby Vision Profile 5 - so Apple and QuickTime can play it.
                 A track name is kept in the track handler, the one place mp4 keeps it through a remux. mp4 stores no original flag, so an audio track
-                flagged original gets "Original" added to its name.`,
+                flagged original gets "Original" added to its name.
+                \\nguard_container_loss (enabled by default) keeps a file in mkv rather than lose what only mkv stores - among the above a PGS or DVB
+                subtitle while remove_imagesubs=disabled, a Blu-ray text or ARIB subtitle and a styled ASS/SSA - and keeps an mp4 holding a TTML subtitle
+                in mp4; its tooltip lists the rest.`,
         },
         {
             name: 'language_fill',
@@ -204,18 +211,19 @@ const details = () => ({
         {
             name: 'remove_imagesubs',
             type: 'string',
-            defaultValue: 'unsupported',
+            defaultValue: 'disabled',
             inputUI: {
                 type: 'dropdown',
-                options: ['unsupported', 'all', 'export'],
+                options: ['disabled', 'container', 'all', 'export'],
             },
             tooltip: `What to do with image-based (bitmap) subtitles - hdmv_pgs_subtitle (Blu-ray PGS), dvd_subtitle (VobSub) and dvb_subtitle. They are
                 pictures, so they cannot be searched or restyled, and cannot become text without OCR.
                 \\n=====
                 \\nActions
                 \\n=====
-                \\nunsupported (default): keep them wherever the container can carry them - all three on mkv, VobSub only on mp4 - and drop them
-                only where it cannot (PGS and DVB on mp4).
+                \\ndisabled (default): remove none of them. mkv carries all three and mp4 VobSub alone, so a PGS or DVB subtitle bound for mp4 is
+                guard_container_loss's to decide: enabled keeps the file in mkv with it, disabled converts the file and removes it.
+                \\ncontainer: remove only the ones the output container cannot carry - PGS and DVB on mp4 - whatever guard_container_loss says.
                 \\nall: remove every image-based subtitle from any container. Use this when you only want text subtitles.
                 \\nexport: save each one to a hidden sidecar beside the video (PGS -> ".<name>.s<N>.<lang>.sup", VobSub/DVB -> ".<name>.s<N>.<lang>.mks",
                 N being the stream index; a role or flag token such as .forced can sit beside <lang>) and then remove it. The leading dot keeps Plex and
@@ -330,6 +338,34 @@ const details = () => ({
                 it has no way to tell which of several untagged languages is the real one.
                 \\nLanguages are compared folded, so en/eng/English/en-US count as one, and an untagged track counts as whatever language_fill would give
                 it, or "und" when that is blank. A file with a single audio language, or one that already marks its original, passes untouched.`,
+        },
+        {
+            name: 'guard_container_loss',
+            type: 'string',
+            defaultValue: 'enabled',
+            inputUI: {
+                type: 'dropdown',
+                options: ['enabled', 'disabled'],
+            },
+            tooltip: `Keep a file in the container that can hold all of it, rather than let the container you chose strip something from it. A few things
+                fit only one of mkv and mp4 and no other setting decides them, so converting the file loses them for good.
+                \\n=====
+                \\nActions
+                \\n=====
+                \\nenabled (default): when the container you chose cannot store something this file carries and the other one can, keep THIS file in the
+                other container and do all the other work as usual - every other file still follows container. The job log names what was kept and why.
+                A file kept in mkv may not play on a device that plays only mp4.
+                \\ndisabled: always write the container you chose; what it cannot store is removed, and the job log names each loss.
+                \\nInto mp4 it protects a 3D video's stereo layout (side by side, top and bottom - ffmpeg keeps none through mp4, so players show both
+                views as one flat picture), a VP9 video's HDR10+ layer, a Dolby Vision record mp4 cannot keep (AV1 with no compatible base layer), a
+                PGS or DVB subtitle while remove_imagesubs=disabled, a Blu-ray text or ARIB subtitle, a styled ASS/SSA subtitle (mp4 holds one only
+                flattened, so it would leave the video), a subtitle's original flag, a subtitle's lyrics role held only in its DESCRIPTION tag, a
+                TITLE tag beside a track name, a language region such as pt-BR that mkv keeps under tag_language and method_tag_language, an attachment
+                that is neither a font nor cover art, and the imdb, tmdb and tvdb tags a media server matches the file on. Into mkv it protects a TTML
+                subtitle. It judges a conversion only: a file already in the container you chose stays there.
+                \\nOther settings decide the rest: image subtitles follow remove_imagesubs (its container value removes what the container cannot
+                carry), and an audio or video codec a container refuses follows method_unmuxable. The job log names, without keeping the file back, other
+                custom tags mp4 drops, mp4 making its first subtitle default, and the positioning and colour a srt or WebVTT subtitle loses as mov_text.`,
         },
         {
             name: 'recover_bad_data',
@@ -1825,7 +1861,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     const tagTitle = ddValue(inputs.tag_title, 'disabled');
     const removeComments = String(inputs.remove_comments) === 'true';
     const removeBusytitle = String(inputs.remove_busytitle) === 'true';
-    const removeImageSubs = ddValue(inputs.remove_imagesubs, 'unsupported');
+    const removeImageSubs = ddValue(inputs.remove_imagesubs, 'disabled');
     const methodUnmuxable = ddValue(inputs.method_unmuxable, 'error');
 
     const fillLanguage = (inputs.language_fill ? inputs.language_fill.trim() : '');   // typed case kept for the echo: every consumer folds it (langKey)
@@ -1840,6 +1876,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     const tagLanguage = ddValue(inputs.tag_language, 'invalid');
     const methodTagLanguage = ddValue(inputs.method_tag_language, 'container');
     const guardAudioLanguage = ddValue(inputs.guard_audio_language, 'disabled');
+    const guardContainerLoss = ddValue(inputs.guard_container_loss, 'enabled');
 
     // #region SHARED helpers (1 section: language display name)
     // ===== SHARED [audio_clean, clean_and_remux, stream_ordering, sub_worker]: language display name =====
@@ -1916,11 +1953,12 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         ['tag_disposition',      tagDisposition,     ['disabled', 'audio', 'subtitle', 'both']],
         ['tag_language',         tagLanguage,        ['invalid', 'strict', 'disabled']],
         ['tag_title',            tagTitle,           ['disabled', 'audio', 'subtitle', 'both']],
-        ['remove_imagesubs',     removeImageSubs,    ['unsupported', 'all', 'export']],
+        ['remove_imagesubs',     removeImageSubs,    ['disabled', 'container', 'all', 'export']],
         ['remove_sub_sdh',       removeSubSdh,       ['disabled', 'if_plain_survives', 'all']],
         ['method_tag_language',  methodTagLanguage,  ['container', '639-2/t', '639-2/b', 'bcp47']],
         ['method_unmuxable',     methodUnmuxable,    ['error', 'drop', 'mkv_fallback']],
         ['guard_audio_language', guardAudioLanguage, ['disabled', 'enabled']],
+        ['guard_container_loss', guardContainerLoss, ['enabled', 'disabled']],
         ['recover_bad_data',     recoverData,        ['disabled', 'light', 'aggressive']],
         ['recover_bad_timestamps', recoverTs,        ['disabled', 'light', 'aggressive']],
     ];
@@ -1975,8 +2013,9 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         try { const c = Intl.getCanonicalLocales(raw)[0] || ''; return c.includes('-') ? c : ''; }
         catch (e) { return ''; }
     };
-    // The canonical language code to WRITE, per method_tag_language + destination container. '' => leave as-is (blank / undetermined / non-language).
-    const toCanonicalTag = (x) => {
+    // The canonical language code to WRITE, per method_tag_language + destination container (c; guard_container_loss asks of the other one too). '' =>
+    // leave as-is (blank / undetermined / non-language).
+    const toCanonicalTag = (x, c = dstContainer) => {
         const key = langKey(x);
         if (!key || isNonLang(key)) return '';
         const threeLetter = (wantB) => {
@@ -1989,22 +2028,22 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         // Language element is specified to hold, and what mkvmerge writes - while bcp47 writes the BCP-47 form, keeping a region/script subtag (pt-BR).
         // ffmpeg writes either into that same ISO 639-2 element and never the LanguageBCP47 one: ffprobe and MediaInfo read pt-BR back, mkvmerge reads
         // it as por and a bare en as eng (measured 2026-11-09 on jellyfin 7.1.4 and mkvmerge 103.0). The other modes write one 3-letter form anywhere.
-        if (methodTagLanguage === 'bcp47')     return dstContainer === 'mp4' ? threeLetter(false) : (canonicalRegionTag(x) || key);
-        if (methodTagLanguage === 'container') return threeLetter(dstContainer !== 'mp4');
+        if (methodTagLanguage === 'bcp47')     return c === 'mp4' ? threeLetter(false) : (canonicalRegionTag(x) || key);
+        if (methodTagLanguage === 'container') return threeLetter(c !== 'mp4');
         return threeLetter(methodTagLanguage === '639-2/b');
     };
-    // True when an already-present tag stores cleanly in dstContainer AS a recognised code (drives tag_language=invalid: leave these, fix the rest).
-    const storesCleanly = (rawTag) => {
+    // True when an already-present tag stores cleanly in container c AS a recognised code (drives tag_language=invalid: leave these, fix the rest).
+    const storesCleanly = (rawTag, c = dstContainer) => {
         const s = String(rawTag || '').trim();
         if (!s || isNonLang(langKey(s))) return true;               // blank / non-language -> not a rewrite candidate
         if (!langName(s)) return false;                             // spelled-out name or garbage -> fix
         // mkv: only an ALREADY-canonical region/script tag (pt-BR, zh-Hans) stores cleanly; a non-canonical one (EN-US, en_us, pt-br) is repaired
         // (invalid keeps the region and canonicalises it, strict enforces the method form). mp4 falls through and folds any region tag to 639-2/T.
-        if (dstContainer !== 'mp4' && /[-_.]/.test(s)) return canonicalRegionTag(s) === s;
+        if (c !== 'mp4' && /[-_.]/.test(s)) return canonicalRegionTag(s) === s;
         if (s !== s.toLowerCase()) return false;                    // uppercase -> mp4 drops it / non-standard casing -> fix
         // mp4 needs lowercase 3-letter. mkv keeps a bare 2/3-letter code: every reader takes a 2-letter one (mkvmerge reads en as eng), so only strict
         // rewrites it into the container form.
-        return dstContainer === 'mp4' ? /^[a-z]{3}$/.test(s) : /^[a-z]{2,3}$/.test(s);
+        return c === 'mp4' ? /^[a-z]{3}$/.test(s) : /^[a-z]{2,3}$/.test(s);
     };
     // A blank/und stream adopts language_fill when filling is allowed for that stream. fillLanguage is validated above to be a real language, so there is no
     // non-language case left to exclude here. Single predicate so the language the remove_sub_sdh pre-check filters on (resolveWorkLang) and the tag
@@ -2015,8 +2054,8 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     // Language tag to WRITE for a kept video/audio/subtitle stream. Blank container tag + language_fill (audio/subtitle only): fill it, always in a canonical
     // form (see the fill branch below). Non-blank: canonicalise per tag_language (invalid = only tags storesCleanly rejects; strict = every tag), which
     // includes PROMOTING a language only mediaInfo reports into a real tag. und/non-language is never written. Returns { workLang, meta, log }, and the
-    // tag written as `desired` when meta writes one.
-    const canonicalLangMeta = (typeLetter, idx, ffstream, typeWord, allowFill) => {
+    // tag written as `desired` when meta writes one. `c` is the container written (guard_container_loss asks what the other one would keep).
+    const canonicalLangMeta = (typeLetter, idx, ffstream, typeWord, allowFill, c = dstContainer) => {
         const rawTag = (ffstream.tags?.language || '').trim();
         const streamLang = resolveLang(ffstream);
         const blank = !streamLang || streamLang === 'und';
@@ -2025,7 +2064,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         // MKVToolNix stores a region beside its legacy code (Language por, LanguageBCP47 pt-BR): ffprobe reads por, mediaInfo pt-BR, and ffmpeg never
         // writes the BCP-47 element, so any later remux drops the region. Under bcp47 on mkv that region is the tag to write, when its language is the
         // ffprobe tag's and that tag carries no region of its own.
-        const miRegion = methodTagLanguage === 'bcp47' && dstContainer !== 'mp4' && rawTag && !canonicalRegionTag(rawTag)
+        const miRegion = methodTagLanguage === 'bcp47' && c !== 'mp4' && rawTag && !canonicalRegionTag(rawTag)
             ? canonicalRegionTag(mediaInfoText(mediaInfoFor(ffstream)?.Language)) : '';
         const keptRegion = miRegion && langKey(miRegion) === langKey(rawTag) ? miRegion : '';
         let desired = '';
@@ -2033,13 +2072,13 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
             // A fill is a WRITE of a NEW tag, never a preserved user tag, so it is ALWAYS canonicalised - tag_language=disabled means "don't rewrite EXISTING
             // tags", not "write an unrecognised string into a blank one" (language_fill accepts a spelled-out "English", which Matroska's Language element
             // cannot store as a code). Under disabled, mkv keeps a valid region/script subtag (pt-BR); every other mode, and mp4, writes the method's form.
-            desired = (tagLanguage !== 'disabled' || dstContainer === 'mp4')
-                ? toCanonicalTag(fillLanguage)
-                : (canonicalRegionTag(fillLanguage) || toCanonicalTag(fillLanguage));
+            desired = (tagLanguage !== 'disabled' || c === 'mp4')
+                ? toCanonicalTag(fillLanguage, c)
+                : (canonicalRegionTag(fillLanguage) || toCanonicalTag(fillLanguage, c));
         } else if (!blank && tagLanguage !== 'disabled' && keptRegion) {
             desired = keptRegion;
         } else if (!blank && tagLanguage !== 'disabled'
-            && ((tagLanguage === 'strict' && (rawTag || langName(streamLang))) || (!rawTag && langName(streamLang)) || !storesCleanly(rawTag))) {
+            && ((tagLanguage === 'strict' && (rawTag || langName(streamLang))) || (!rawTag && langName(streamLang)) || !storesCleanly(rawTag, c))) {
             // strict enforces the method form (folds region under container/639-2); invalid only repairs syntax, so a recognised region/script
             // tag keeps its region (canonicalised: en_us -> en-US, pt-br -> pt-BR) on mkv. mp4 can't store a region, so it still folds to 639-2/T
             // via toCanonicalTag. The !rawTag arm is the both-probe promotion: a language resolved with NO ffprobe tag behind it lives only where
@@ -2048,8 +2087,8 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
             // carry. langName(streamLang) is mandatory, not defensive, on both arms that can write a language only mediaInfo reports (strict's
             // and the promotion): toCanonicalTag hands an unrecognised key back unchanged, and a mediaInfo Language that is no language at all
             // must never reach the container. tag_language=disabled still means "never change an existing tag", so it declines the promotion too.
-            const repairRegion = tagLanguage === 'invalid' && dstContainer !== 'mp4' ? canonicalRegionTag(streamLang) : '';
-            desired = repairRegion || toCanonicalTag(streamLang);
+            const repairRegion = tagLanguage === 'invalid' && c !== 'mp4' ? canonicalRegionTag(streamLang) : '';
+            desired = repairRegion || toCanonicalTag(streamLang, c);
         }
         const compareTo = blank ? '' : rawTag;
         if (!desired || desired === compareTo) return { workLang, meta: '', log: '' };
@@ -2197,9 +2236,10 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     // ===== END SHARED: decodable text subtitle vocabulary =====
     // #endregion
 
-    const subFormatDropped = (codec) => alwaysDropSubs.includes(codec)
-        || (dstContainer === 'mkv' && mkvOnlyDropSubs.includes(codec))
-        || (dstContainer === 'mp4' && mp4OnlyDropSubs.includes(codec));
+    // Whether a write into container c drops a subtitle of this codec (c defaults to the target; guard_container_loss asks of the other one too).
+    const subFormatDropped = (codec, c = dstContainer) => alwaysDropSubs.includes(codec)
+        || (c === 'mkv' && mkvOnlyDropSubs.includes(codec))
+        || (c === 'mp4' && mp4OnlyDropSubs.includes(codec));
 
     // Image-based subtitles: mkv muxes PGS/VobSub/DVB natively and mp4 carries VobSub alone (as mp4s), so remove_imagesubs governs all three, while
     // mp4OnlyDropSubs additionally drops PGS and DVB on mp4. xsub is image-based too and stays in alwaysDropSubs because it muxes into NO container -
@@ -2216,8 +2256,9 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         xsub:              { ext: 'avi', fmt: 'avi'      },   // AVI is the only container that holds xsub; packets carry inline timestamp ranges
     };
     const isImageSub = (codec) => Object.prototype.hasOwnProperty.call(IMAGE_SUB, codec);
-    // 'all'/'export' drop every image sub; 'unsupported' relies on subFormatDropped (container-forced) alone. imageSubDropped is the remove_imagesubs-specific
-    // drop beyond subFormatDropped, read by subDroppedRegardlessOfLanguage for the language_fill tally and the accessibility plain-track guard.
+    // 'all'/'export' drop every image sub; 'disabled' and 'container' rely on subFormatDropped (container-forced) alone - they differ only in whether
+    // guard_container_loss may keep a PGS or DVB bound for mp4 in mkv instead (guardedSubCodecs). imageSubDropped is the remove_imagesubs-specific drop
+    // beyond subFormatDropped, read by subDroppedRegardlessOfLanguage for the language_fill tally and the accessibility plain-track guard.
     const imageSubDropped = (codec) => isImageSub(codec) && (removeImageSubs === 'all' || removeImageSubs === 'export');
 
     // #region SHARED helpers (1 section: styled subtitle test)
@@ -2234,7 +2275,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     // A styled subtitle cannot go into mp4 without being flattened into mov_text, which turns its override tags into literal on-screen text (measured: 99.6% of
     // lines in a real anime ASS carry one). So on an mp4 target it is EXPORTED as a Matroska bundle carrying the subtitle plus the container's font attachments
     // - the fonts exist nowhere else - and dropped from the video, rather than converted into garbage. mkv carries ass natively and never reaches this.
-    const styledSubExported = (codec) => dstContainer === 'mp4' && isStyledSub(codec);
+    const styledSubExported = (codec, c = dstContainer) => c === 'mp4' && isStyledSub(codec);
     // Matroska is the only container that can hold a subtitle and its fonts together (mp4 carries no attachments at all), and .mks is its subtitle-only
     // extension, so a media server that does not skip dotfiles still does not read the bundle as a video. Its 'styled' mark: see sidecarBasename.
     // #region SHARED helpers (1 section: styled bundle vocabulary)
@@ -3659,27 +3700,27 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     // A track's title as this command finds it: its title tag, else mediaTitleFor's - and where the output keeps one title, a track named beside a TITLE
     // SimpleTag goes by its one name (trackNameBesideTitleTag): every write of a tag in the Name's place, an mp4 one of a 'TITLE-<lang>' beside it. Read as
     // the title tag, a 'title' SimpleTag was written over the Name, and read as the Name alone, an mp4 lost the role only a 'TITLE-<lang>' gave (measured).
-    const sourceTitleOf = (s) => ((dstContainer === 'mp4' || titleTagInNamePlace(s)) && trackNameBesideTitleTag(s)) || s.tags?.title || mediaTitleFor(s)
-        || '';
+    const sourceTitleOf = (s, c = dstContainer) => ((c === 'mp4' || titleTagInNamePlace(s)) && trackNameBesideTitleTag(s)) || s.tags?.title
+        || mediaTitleFor(s) || '';
     // A track's descriptions, ffprobe's and mediaInfo's. mp4 keeps neither (measured 2026-11-09 on jellyfin 7.1.4: an mkv DESCRIPTION is gone after a copy
     // into mp4), so on an mp4 target a role only a description gives is a cleared one (clearedOnlyRoles), as a sidecar's is (handlerOnlyDisp).
     const descriptionsOf = (s) => [getTagCI(s.tags, 'description'), mediaInfoText(getTagCI(mediaInfoFor(s)?.extra, 'description'))];
     // The text a track's role still lives in once this command runs: the title it WRITES, never the source's (a busy-title clear removes that on the same
     // command, so counting it would let a role carried by both title and handler go with neither), plus, off mp4, the descriptions and a 'TITLE-<lang>'
     // beside the Name, which a matroska remux keeps (titleTagInNamePlace), each a field of its own (roleFieldsOf: a keyword never spans two).
-    const survivingRoleFields = (s, newTitle) => roleFieldsOf([newTitle,
-        ...(dstContainer === 'mp4' ? [] : [...descriptionsOf(s), titleTagInNamePlace(s) ? '' : titleTagText(s)])]);
+    const survivingRoleFields = (s, newTitle, c = dstContainer) => roleFieldsOf([newTitle,
+        ...(c === 'mp4' ? [] : [...descriptionsOf(s), titleTagInNamePlace(s) ? '' : titleTagText(s)])]);
     // The handler_name this remux clears (mkv) or replaces (mp4, see emitHandlerMeta) can be the ONLY place a role lives: a QuickTime-family muxer writes the
     // track name ('Commentary') into the mp4 handler box, and mediaInfo's Title is that handler echoed, so one wipe takes the role out of both probes and every
     // later plugin reads the track as a plain one. So can a busy title remove_busytitle clears ('Movie.2020.Director.Commentary.1080p'), and on an mp4
     // target a description (descriptionsOf). clearedOnlyRoles returns the roles those carriers hold that neither a real flag nor surviving text
-    // (survivingRoleFields) still holds, the title read as sourceTitleOf has it. 'default' is a selection flag, not a role.
-    const clearedOnlyRoles = (s, type, newTitle, handlerCleared) => {
+    // (survivingRoleFields) still holds, the title read as sourceTitleOf has it. 'default' is a selection flag, not a role. `c` is the container written.
+    const clearedOnlyRoles = (s, type, newTitle, handlerCleared, c = dstContainer) => {
         const handler = handlerCleared ? String(getTagCI(s.tags, 'handler_name') || '').toLowerCase() : '';
-        const title = String(sourceTitleOf(s)).toLowerCase();
-        const described = dstContainer === 'mp4' ? roleFieldsOf(descriptionsOf(s)) : [];
+        const title = String(sourceTitleOf(s, c)).toLowerCase();
+        const described = c === 'mp4' ? roleFieldsOf(descriptionsOf(s)) : [];
         if (!handler && !title && !described.length) return { roles: [], viaTitle: false, viaHandler: false, viaDescription: false, by: {} };
-        const surviving = survivingRoleFields(s, newTitle);
+        const surviving = survivingRoleFields(s, newTitle, c);
         // One role can live under two keys (captions is the SDH synonym of hearing_impaired - promoteTarget), so it survives when the surviving text
         // matches ANY key of its class: a 'CC' title rebuilt to 'SDH' still carries the role, and promoting a flag for it would be an unrequested write.
         const survives = (k) => dispKeysFor(type).some((j) => promoteTarget(j) === promoteTarget(k)
@@ -3692,6 +3733,181 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         return { roles, viaTitle: roles.some((k) => holds(title, k)), viaHandler: roles.some((k) => holds(handler, k)),
             viaDescription: roles.some((k) => described.some((t) => holds(t, k))), by };
     };
+    // The plain name a busy title falls back to: the track's handler, unless it reads as boilerplate, is busy itself, or is the title as handlerNameFor
+    // writes it (escMeta's form included) - on .mov the title's 127-byte cut, which every carrier writes for a long name: that handler is the title,
+    // not a plain name beside it, though the busy test alone passes it: a cut can hold three periods or fewer where its title holds more. '' if none.
+    // `source` is the track's title as sourceTitleOf reads it.
+    const busyFallbackOf = (s, source) => {
+        const handler = handlerTextOf(getTagCI(s.tags, 'handler_name'));
+        const ownCut = handlerNameFor(source, srcContainer);
+        return isGenericHandler(handler) || tooManyPeriods(handler) || [ownCut, escMeta(ownCut)].includes(handler) ? '' : handler;
+    };
+    // The title a write into container c gives stream s, worked out in one place so that the stream loop, which writes it, and guard_container_loss, which
+    // judges what that write keeps, cannot disagree: { source, title, causes, named, byTitle }. source is the title as found (sourceTitleOf; on video,
+    // mediaTitleFor's where that is blank); causes the settings that changed it, for a compound [tag] (none = an automatic whitespace/quote trim); named
+    // the audio roles the title gains (below); byTitle whether Expected results read the audio track's roles from that title (clearedRolePrediction).
+    const titlePlan = (s, c) => {
+        const type = codecTypeOf(s);
+        const source = sourceTitleOf(s, c);
+        const causes = [];
+        // Busy-title removal: an over-dotted title becomes busyFallbackOf's name, else a blank that tag_title (below) re-names by the usual rules (on audio an
+        // empty base becomes the channel label). A role the title carried survives through tag_disposition's flag, tag_title's rebuilt name, the audio title's
+        // role word (below), or preserveClearedRoles' flag. Video tests ONE effective title, as the other types do - ffprobe's tag, else mediaTitleFor,
+        // whose mediaInfo Title has the handler echo removed: the raw Title lets a scene-release handler_name blank a good title that was never busy, and
+        // emitHandlerMeta normalises that handler on this same command anyway. A busy video title beside a plain handler name falls back to it too.
+        if (type === 'video') {
+            const shown = String(source).trim() || mediaTitleFor(s);
+            if (!(removeBusytitle && tooManyPeriods(shown))) return { source: shown, title: shown, causes, named: [], byTitle: false };
+            causes.push('remove_busytitle=true');
+            return { source: shown, title: busyFallbackOf(s, source), causes, named: [], byTitle: false };
+        }
+        let title = cleanStreamTitle(source);   // the surrounding whitespace and quotes trimmed
+        if (removeBusytitle && tooManyPeriods(title)) { causes.push('remove_busytitle=true'); title = busyFallbackOf(s, source); }
+        // tag_title (subtitle): titles we own (empty/role-only, incl. a just-cleared busy title) get the role tag(s). Custom titles are left untouched.
+        if (type === 'subtitle' && appliesToType(tagTitle, 'subtitle')) {
+            const tags = titleTagsFor(s);
+            if (tags.length > 0 && !stripDispositionWords(title)) { title = tags.join(' '); causes.push(`tag_title=${tagTitle}`); }
+        }
+        if (type !== 'audio') return { source, title, causes, named: [], byTitle: false };
+        // tag_title (audio): rebuilds the title as a channel/downmix base (only when we own it - see bareChannelRegex/downmixChannelRegex) plus a disposition
+        // suffix. The suffix reads each role from the shared classifiers (real flag OR title keyword, via hasDisposition), so a title-only role like "5.1
+        // Commentary" normalises to "5.1 - Commentary" and survives the reformat even when tag_disposition is off (that setting only governs whether the role
+        // is also promoted into a real flag). Shared canonicalAudioTitle - audio_clean names its downmixes the same way.
+        const audioCh = appliesToType(tagTitle, 'audio') ? resolveChannels(s) : 0;
+        if (audioCh) {
+            const rebuilt = canonicalAudioTitle(title, layoutLabel(s, audioCh, title), titleTagsFor(s));
+            if (rebuilt !== title) { title = rebuilt; causes.push(`tag_title=${tagTitle}`); }
+        }
+        // A role no flag in c stores lives on only as a title keyword, which every classifier reads too (hasDisposition) - guard_audio_language and
+        // audio_clean's guard_original and dedup included: an original FLAG into mp4 (readBackDispositions), and any role whose only carrier this write clears
+        // (clearedOnlyRoles: a handler, a busy title, a DESCRIPTION mp4 does not keep) - original into mp4, karaoke and M&E into either (unstorableDisp; lyrics
+        // is a subtitle role, which no audio track carries). The title gains each such role's word in the role-suffix form canonicalAudioTitle writes ('English
+        // - Karaoke'; an untitled commentary named for its other roles first, 'Commentary - Original'; else the word alone, as beside a title that reads as a
+        // tool's boilerplate, which names no track and would make the whole name read so on mp4), unless it holds the word already, so a tag_title rebuild
+        // naming the role is not doubled. The handler counts as cleared: one naming a role c cannot flag is always wiped or replaced (emitHandlerMeta's
+        // unflaggable), unless it already holds this title. The title alone is tested: mp4 keeps no description (descriptionsOf).
+        const flagged = c === 'mp4' && s.disposition?.original === 1;
+        const cleared = clearedOnlyRoles(s, 'audio', title, true, c).roles;
+        const named = dispKeysFor('audio').filter((k) => unstorableDisp[c].has(promoteTarget(k)) && (cleared.includes(k) || (k === 'original' && flagged))
+            && !roleFieldsOf([title]).some((t) => matchesKeyword(t, dispositionTypes[k].keywords)));
+        if (named.length) {
+            const words = named.map((k) => dispositionTypes[k].tag);
+            const seed = (isGenericHandler(title) ? '' : title) || (isSecondaryTrack(s) ? titleTagsFor(s).filter((t) => !words.includes(t)).join(' ') : '');
+            title = seed ? `${seed} - ${words.join(' ')}` : words.join(' ');
+            causes.push(`container=${c}`);
+        }
+        return { source, title, causes, named, byTitle: flagged || named.length > 0 };
+    };
+    // A Matroska statistics tag of stream s, or '' when it carries none. An older mkvmerge suffixes the key with its tag language (NUMBER_OF_FRAMES-eng).
+    const statisticsTag = (s, key) => {
+        const hit = Object.keys(s.tags || {}).find((k) => new RegExp(`^${key}(-[a-z]+)?$`, 'i').test(k));
+        return hit === undefined ? '' : String(s.tags[hit] ?? '').trim();
+    };
+    // Whether a subtitle track holds no event, by its statistics tags: a NUMBER_OF_FRAMES of 0 (mkvmerge, mkvpropedit), or where none is written a zero
+    // DURATION (ffmpeg writes DURATION alone, afresh on every mux). Asked before the export because no placement answers it for a bundle: the Matroska
+    // file of an event-less ASS is never 0 bytes (952 bytes, 774 kB with a font, on 7.1.4), and ffmpeg cannot open it ("End of file"). A zero is safe to
+    // trust although ffmpeg copies NUMBER_OF_FRAMES verbatim: a copied count is its source track's, and a track made from an empty one is empty too. A
+    // track carrying neither tag is bundled as before.
+    const subtitleTrackEmpty = (s) => {
+        const frames = statisticsTag(s, 'NUMBER_OF_FRAMES');
+        if (frames) return frames === '0';
+        const duration = statisticsTag(s, 'DURATION');
+        return !!duration && hmsSeconds(duration) === 0;
+    };
+    // Whether a recover_bad_* mode is asked for (the recovery block after the stream loop says what each does); the guard reads it too, since a recovery
+    // into mp4 keeps every global tag beside its awk_recovered stamp (mp4TagPlan).
+    const tsOn = recoverTs === 'light' || recoverTs === 'aggressive';
+    const tsAgg = recoverTs === 'aggressive';
+    const dataOn = recoverData === 'light' || recoverData === 'aggressive';
+    const dataAgg = recoverData === 'aggressive';
+    const recoverRequested = tsOn || dataOn;
+
+    // ====== CONTAINER LOSS GUARD ======
+    // What guard_container_loss judges: a write into container c losing something this file carries that the other container keeps, and that no other
+    // setting decides. Each loss is read off the decision the stream loop makes for c - the same helpers, asked of c - never off the item being present: a
+    // role a tag_title rebuild keeps, a region strict folds in mkv too, a subtitle language_sub removes anyway are no loss. Only a conversion is judged: a
+    // file already in c's family holds what it holds there, so it is never moved out of the container the user chose.
+    const inFamily = (container, c) => (c === 'mp4' ? isMp4Family(container) : isMatroskaFamily(container));
+    // The global tags a media server matches a file on - stream_ordering's remove_junk_tags keeps them for that - the custom tags the guard keeps a file for.
+    const SERVER_ID_TAGS = ['imdb', 'tmdb', 'tvdb'];
+    // A subtitle this run removes on its own merits whatever the container: language_sub, remove_sub_sdh (subFilterDrops), or method_unmuxable=drop on one
+    // ffmpeg cannot name. Before the muxability gate plainSubLangs is still empty, so an if_plain_survives removal counts as kept - the cautious side.
+    const subGoneAnyway = (s) => subFilterDrops(s) || (unnamedSub(s) && methodUnmuxable === 'drop');
+    // A subtitle a write into c keeps as a track: past the format drops (subFormatDropped), remove_imagesubs (imageSubDropped) and mp4's styled export.
+    const subKeptIn = (s, c) => !subGoneAnyway(s) && !subFormatDropped(codecNameOf(s), c) && !imageSubDropped(codecNameOf(s))
+        && !styledSubExported(codecNameOf(s), c);
+    // The subtitle codecs a write into c removes that the other container stores: hdmv_text and ARIB into mp4, and PGS and DVB there while
+    // remove_imagesubs=disabled leaves them to the guard; TTML into mkv.
+    const guardedSubCodecs = (c) => (c === 'mp4' ? mp4OnlyDropSubs.filter((k) => !isImageSub(k) || removeImageSubs === 'disabled') : mkvOnlyDropSubs);
+    // A video's HDR format as mediaInfo names it, lowercased, for the dynamic-HDR recognisers (HDR10P_RE).
+    const hdrFormatOf = (s) => { const mi = mediaInfoFor(s); return String(mi?.HDR_Format || mi?.HDR_Format_Compatibility || '').toLowerCase(); };
+    // The losses, as { kind, index, what } (index -1 for a global tag, which carries its `key`; a region its `region`), `what` worded for a log line.
+    const containerLosses = (c) => {
+        if (inFamily(srcContainer, c)) return [];
+        const out = [];
+        const add = (kind, s, what, extra = {}) => out.push({ kind, index: s ? s.index : -1, what, ...extra });
+        for (const s of streams) {
+            const type = codecTypeOf(s);
+            const codec = codecNameOf(s);
+            if ((type === 'video' && isCoverArt(s)) || (type === 'subtitle' && subGoneAnyway(s))) continue;
+            if (type === 'subtitle' && guardedSubCodecs(c).includes(codec)) add('subtitle', s, `the ${codec} subtitle`);
+            if (c !== 'mp4') continue;   // the rest is what only Matroska keeps
+            const kept = type === 'video' || type === 'audio' || (type === 'subtitle' && subKeptIn(s, c));
+            // A TITLE tag beside the track name ('TITLE-<lang>'), which a matroska remux keeps there: an mp4 keeps one title, so the tag goes unless the
+            // name written is the one joining the two (titleTagFate). One in the Name's place goes with any remux, so it is no container's loss.
+            if (kept && titleTagKey(s) && !titleTagInNamePlace(s) && trackNameBesideTitleTag(s)
+                && (nameTextOf(titlePlan(s, c).title) !== trackNameBesideTitleTag(s) || !titleTagFate(s).joined)) {
+                add('titletag', s, `the TITLE tag "${logShown(titleTagText(s))}" beside the track name`);
+            }
+            // A language region the mkv write keeps under the current tag_language and method_tag_language (canonicalLangMeta asked of mkv): strict with a
+            // 3-letter method folds it there too, and only bcp47 restates one mkvmerge stored in its own BCP-47 field, which mediaInfo alone reads. mp4
+            // stores a 3-letter code, so it keeps no region at all.
+            const region = kept ? canonicalRegionTag(canonicalLangMeta('a', 0, s, type, false, 'mkv').desired || (s.tags?.language || '').trim()) : '';
+            if (region) add('region', s, `the ${type} language's region (${logSafe(region)})`, { region });
+            if (type === 'attachment' && attachmentKind(s) === 'other') {
+                const fname = (s.tags?.filename || '').trim();
+                add('attachment', s, fname ? `the attachment "${logSafe(fname)}"` : `the attachment (${codec || 'unknown'})`);
+            }
+            if (type === 'video') {
+                // mp4 keeps no stereo 3D layout through ffmpeg: a copy writes none, and under -strict unofficial one that ffmpeg reads back as 'unspecified'
+                // and drops on the next write (measured on jellyfin-ffmpeg 8.1.2, a copy and an encode alike), so -strict is no way to keep it.
+                const layout = stereoLayoutOf(s);
+                if (layout) add('stereo', s, `the video's stereo 3D layout (${logSafe(layout)} - ffmpeg keeps none through mp4)`);
+                // VP9's HDR10+ rides beside the picture, as a Matroska BlockAdditional, which no mp4 write keeps at any -strict (8.1.2); HEVC and AV1 carry
+                // theirs in the bitstream, which mp4 keeps.
+                if (codec === 'vp9' && HDR10P_RE.test(hdrFormatOf(s))) add('hdr10plus', s, 'the VP9 video\'s HDR10+ layer');
+                // A record no fourcc in mp4 keeps that Matroska does - in practice AV1 with no compatible base layer. Not HEVC: read off the source, whose
+                // Matroska fourcc is none, a Profile 5 reads as lost in mp4, where hevcCopyPlan's dvh1 keeps it.
+                if (codec !== 'hevc' && dvCopyDropsRecord('mp4', s) && !dvCopyDropsRecord('mkv', s)) add('dv', s, `the ${codec} video's Dolby Vision record`);
+            }
+            if (type === 'subtitle' && styledSubExported(codec, c) && !subtitleTrackEmpty(s)) {
+                add('styled', s, `the styled ${codec} subtitle (mp4 holds one only flattened)`);
+            }
+            if (type === 'subtitle' && kept) {
+                if (s.disposition?.original === 1) add('suborig', s, 'the subtitle\'s original-language flag');
+                // A subtitle role only a DESCRIPTION holds and no mp4 flag stores (lyrics), which mkv keeps in the tag; the title the loop writes is tested, so
+                // a tag_title rebuild naming it is no loss.
+                const described = roleFieldsOf(descriptionsOf(s));
+                const lost = clearedOnlyRoles(s, 'subtitle', titlePlan(s, c).title, false, c).roles.filter((k) => unstorableDisp[c].has(promoteTarget(k))
+                    && described.some((t) => matchesKeyword(t, dispositionTypes[k].keywords)));
+                const roles = lost.map((k) => dispositionTypes[k].tag).join(' and ');
+                if (lost.length) add('subrole', s, `the subtitle's ${roles} role (held in its DESCRIPTION tag)`);
+            }
+        }
+        if (c === 'mp4') {
+            for (const key of mp4TagPlan(c, file.ffProbeData.format?.tags, recoverRequested ? { [RECOVERED_TAG]: 'stamp' } : {}).dropped) {
+                if (SERVER_ID_TAGS.includes(key.toLowerCase())) add('tag', null, `the ${logSafe(key, TAG_KEY_LOG_MAX)} tag`, { key });
+            }
+        }
+        return out;
+    };
+    // ====== END CONTAINER LOSS GUARD ======
+    // The per-track tags whose loss in an mp4 write gets no line (emitTagLoss): what mp4 keeps (language, the title, handler_name, a name box, a video's
+    // encoder), what a remux writes afresh (Matroska statistics, a writer's encoder and vendor stamps, creation_time, timecode, rotate), what another line
+    // says (a TITLE beside a Name; stereo_mode, the Matroska StereoMode ffmpeg 8.1.2 shows as a tag beside its Stereo 3D side data), and the awk_* markers,
+    // which an mp4 carries globally.
+    const MP4_TRACK_TAGS_UNSAID = new RegExp('^(?:(?:language|title|handler_name|name|encoder|vendor_id|creation_time|timecode|rotate|stereo_mode|bps'
+        + '|duration|number_of_frames|number_of_bytes|_statistics_writing_app|_statistics_writing_date_utc|_statistics_tags)(?:-[a-z]+)?|awk_.*)$', 'i');
 
     // Declared outside the try so the catch below can still reach it: workDone is buffered so the log reads as one block, but failFile/failUnexpected build
     // the quarantine message from response.infoLog ALONE - so a terminal that THROWS has to flush it itself, or the error-queue entry loses the per-stream
@@ -3716,10 +3932,53 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         response.infoLog += `☐Input streams: ${summariseAll(streams)}\n`;
         response.infoLog += trackNamesUnreadLine(streams);
 
-        // method_unmuxable: the destination muxer cannot store one of this file's codecs, so a -c copy remux would die on an opaque ffmpeg error. Runs FIRST
-        // among the pre-checks - it is the most fundamental "can this even be written" question - and, load-bearing, before anything reads dstContainer, since
-        // mkv_fallback rewrites it. Audio and video, plus a subtitle ffmpeg cannot name (unnamedSub): the three subtitle tables above handle every subtitle it
-        // can name, by conversion where one exists and by dropping where none does, and that behaviour is not this input's to override.
+        // guard_container_loss: the chosen container cannot store something this file carries that the other can (containerLosses), so THIS file is kept in
+        // the other one, as method_unmuxable=mkv_fallback keeps a file, and one step earlier: before the muxability gate, the one safe spot (see there). The
+        // line goes straight to the log, so it shows even when the file is then skipped. Where the other container refuses an audio or video stream the chosen
+        // one stores, or would lose something guarded itself, there is nowhere to go, and the file stops naming both; a stream both refuse is left to
+        // method_unmuxable, which decides it alike in either. Disabled, the chosen container is written and each loss's line, in the stream loop, names this
+        // setting (guardLetThrough).
+        const chosen = dstContainer;
+        const other = chosen === 'mp4' ? 'mkv' : 'mp4';
+        const guardLosses = containerLosses(chosen);
+        // Each loss for a line holding several: '[s 0] the video's ... and [s 4] the attachment ...'; a lone one leaves its [s N] to the line's own prefix.
+        const lossList = (list) => {
+            const items = list.length === 1 ? [list[0].what] : list.map((l) => `${l.index >= 0 ? `${streamTag(l.index)} ` : ''}${l.what}`);
+            return items.length > 1 ? `${items.slice(0, -1).join(', ')} and ${items[items.length - 1]}` : items[0];
+        };
+        const lossLead = (list) => (list.length === 1 && list[0].index >= 0 ? streamTag(list[0].index) : '');
+        // The setting that moved this file out of the container it asked for, as its log tag, for the stops that would otherwise advise changing container.
+        let movedBy = '';
+        const GUARD_ON = '[guard_container_loss=enabled]';
+        if (guardLosses.length && guardContainerLoss === 'enabled') {
+            const refused = [...new Set(streams.filter((s) => ['audio', 'video'].includes(codecTypeOf(s)) && refusedBy(other, s) && !refusedBy(chosen, s))
+                .map(codecNameOf))];
+            const otherLosses = refused.length ? [] : containerLosses(other);
+            if (refused.length || otherLosses.length) {
+                failFile(`${lossLead(guardLosses)}${GUARD_ON} ${chosen} cannot store ${lossList(guardLosses)}, and ${other} cannot store`
+                    + ` ${refused.length ? refused.join(', ') : lossList(otherLosses)} - set guard_container_loss=disabled to convert it to ${chosen}`
+                    + ' anyway, or remux this file outside Tdarr');
+            }
+            dstContainer = other;
+            response.container = `.${dstContainer}`;
+            movedBy = GUARD_ON;
+            // A Matroska-family source kept in Matroska is written as container=mkv writes it: a .mk3d or .webm becomes .mkv, and only a .mkv needs no remux.
+            const how = srcContainer === other ? ` (it is already ${other}, so no remux is needed for the container)`
+                : (inFamily(srcContainer, other) ? ` (a .${srcContainer} is written as .${other})` : '');
+            response.infoLog += `☒${lossLead(guardLosses)}${GUARD_ON} ${chosen} cannot store ${lossList(guardLosses)} - keeping this file in`
+                + ` ${other} instead${how}; set guard_container_loss=disabled to convert it anyway\n`;
+        }
+        // A loss the guard judged that guard_container_loss=disabled lets through, or undefined: its line carries that setting and the way back (guardFix).
+        const guardLetThrough = (kind, index) => (guardContainerLoss === 'disabled'
+            ? guardLosses.find((l) => l.kind === kind && l.index === index) : undefined);
+        const GUARD_OFF = '[guard_container_loss=disabled]';
+        const guardFix = `set guard_container_loss=enabled to keep this file in ${other}`;
+
+        // method_unmuxable: the destination muxer cannot store one of this file's codecs, so a -c copy remux would die on an opaque ffmpeg error. Runs first
+        // among the pre-checks after the guard above - it is the most fundamental "can this even be written" question - and, load-bearing, before anything
+        // else reads dstContainer, since mkv_fallback (as the guard, just above) rewrites it. Audio and video, plus a subtitle ffmpeg cannot name
+        // (unnamedSub): the three subtitle tables above handle every subtitle it can name, by conversion where one exists and by dropping where none does,
+        // and that behaviour is not this input's to override.
         const unmuxableDrops = new Set();
         {
             const isAvStream = (s) => ['audio', 'video'].includes(codecTypeOf(s));
@@ -3792,6 +4051,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
                     const abandoned = dstContainer;
                     dstContainer = 'mkv';
                     response.container = `.${dstContainer}`;
+                    movedBy = '[method_unmuxable=mkv_fallback]';
                     // Say the target was abandoned even when the fallback is a no-op. Landing back on the source's own container can leave nothing to do at
                     // all, and then the file is simply skipped - so without this line the user's container setting appears to have silently done nothing.
                     response.infoLog += `☒${streamTag(offenders[0].s.index)}[method_unmuxable=mkv_fallback] ${names} cannot be stored in ${abandoned}`
@@ -3927,6 +4187,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         const handlerRolesLost = [];
         const titleRolesLost = [];   // the same, for roles the title this command changes was the last carrier of - { entry, cause }
         const descriptionRolesLost = [];   // the same, for roles only a description gave, which mp4 does not keep
+        const guardRolesLost = [];   // the same, for a subtitle's roles a description mkv keeps gave (guard_container_loss)
         // Drop one input stream. The three writes are NOT independent: removedIndices is the sole input to the "Expected results" summary filter and to the
         // orphaned-font survivor test, so a drop site that maps a stream out without recording it makes the summary advertise a stream the command deletes.
         // Per-branch extras (a stream-index decrement, the continue) stay at the call site.
@@ -3950,22 +4211,6 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         // pre-scan below needs them before the stream loop runs.
         const styledFontIndices = streams
             .filter((s) => codecTypeOf(s) === 'attachment' && isFontAttachment(s)).map((s) => s.index);
-        // A Matroska statistics tag of stream s, or '' when it carries none. An older mkvmerge suffixes the key with its tag language (NUMBER_OF_FRAMES-eng).
-        const statisticsTag = (s, key) => {
-            const hit = Object.keys(s.tags || {}).find((k) => new RegExp(`^${key}(-[a-z]+)?$`, 'i').test(k));
-            return hit === undefined ? '' : String(s.tags[hit] ?? '').trim();
-        };
-        // Whether a subtitle track holds no event, by its statistics tags: a NUMBER_OF_FRAMES of 0 (mkvmerge, mkvpropedit), or where none is written a zero
-        // DURATION (ffmpeg writes DURATION alone, afresh on every mux). Asked before the export because no placement answers it for a bundle: the Matroska
-        // file of an event-less ASS is never 0 bytes (952 bytes, 774 kB with a font, on 7.1.4), and ffmpeg cannot open it ("End of file"). A zero is safe to
-        // trust although ffmpeg copies NUMBER_OF_FRAMES verbatim: a copied count is its source track's, and a track made from an empty one is empty too. A
-        // track carrying neither tag is bundled as before.
-        const subtitleTrackEmpty = (s) => {
-            const frames = statisticsTag(s, 'NUMBER_OF_FRAMES');
-            if (frames) return frames === '0';
-            const duration = statisticsTag(s, 'DURATION');
-            return !!duration && hmsSeconds(duration) === 0;
-        };
         // A styled subtitle the mp4 export bundles: the one test the unmapped pre-scan and the stream loop share, so the two cannot pick different streams.
         const styledBundled = (s) => styledSubExported(codecNameOf(s)) && !subtitleTrackEmpty(s);
         // How long the read of a subtitle's last cue may run, and how much it may print. Where the track is indexed the read costs a few blocks (Matroska
@@ -4245,7 +4490,9 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
                     const mine = lost.filter((k) => roles.some((j) => promoteTarget(j) === k && by[j] === via));
                     if (!mine.length) continue;
                     const entry = `${streamTag(ffstream.index)} ${mine.map((k) => dispositionTypes[k].tag || k).join(' ')}`;
-                    if (via === 'title') titleRolesLost.push({ entry, cause: titleCause });
+                    // A subtitle role mkv would keep in its DESCRIPTION, let through by guard_container_loss=disabled, is said on that setting's line.
+                    if (guardLetThrough('subrole', ffstream.index)) guardRolesLost.push(entry);
+                    else if (via === 'title') titleRolesLost.push({ entry, cause: titleCause });
                     else (via === 'handler' ? handlerRolesLost : descriptionRolesLost).push(entry);
                 }
                 clearedRolePrediction.set(ffstream.index, { adds: promoted, roleFields: survivingRoleFields(ffstream, newTitle) });
@@ -4332,24 +4579,6 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
                     overlay(ffstream.index, { disposition: { ...(asWritten(ffstream).disposition || {}), ...Object.fromEntries(promote.map((k) => [k, 1])) } });
                 }
             };
-            // The plain name a busy title falls back to: the track's handler, unless it reads as boilerplate, is busy itself, or is the title as handlerNameFor
-            // writes it (escMeta's form included) - on .mov the title's 127-byte cut, which every carrier writes for a long name: that handler is the title,
-            // not a plain name beside it, though the busy test alone passes it: a cut can hold three periods or fewer where its title holds more. '' if none.
-            const busyFallback = () => {
-                const handler = handlerTextOf(getTagCI(ffstream.tags, 'handler_name'));
-                const ownCut = handlerNameFor(streamTitle, srcContainer);
-                return isGenericHandler(handler) || tooManyPeriods(handler) || [ownCut, escMeta(ownCut)].includes(handler) ? '' : handler;
-            };
-            // Busy-title removal (audio/subtitle; the video branch calls busyFallback itself): an over-dotted title becomes busyFallback's name, else a blank
-            // that tag_title (below) re-names by the usual rules (on audio an empty base becomes the channel label). A role the title carried survives through
-            // tag_disposition's flag, tag_title's rebuilt name, or, when neither covers the type, preserveClearedRoles' flag. Returns the title.
-            const clearBusyTitle = (title, titleCauses) => {
-                if (removeBusytitle && tooManyPeriods(title)) {
-                    titleCauses.push('remove_busytitle=true');
-                    return busyFallback();
-                }
-                return title;
-            };
             // Reconcile ONLY when the ffprobe tag is missing but the track has a REAL title (mediaTitleFor: mediaInfo's with the handler echo removed, else a
             // named handler), so a Title that is nothing but a boilerplate handler echo reconciles to nothing and is never promoted into a title tag. The write
             // adds the ffprobe tag so both probes agree next pass. Two cases must NOT reconcile, since the write can never make the probes agree and the file
@@ -4372,7 +4601,16 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
             const noteTitleTagDropped = (newTitle, typeWord) => {
                 if (!trackNameBesideTitleTag(ffstream) || (dstContainer !== 'mp4' && !titleTagInNamePlace(ffstream))) return;
                 const written = nameTextOf(newTitle);
-                if (written === trackNameBesideTitleTag(ffstream)) workDone += titleTagLine(ffstream);
+                if (guardLetThrough('titletag', ffstream.index)) {
+                    // A 'TITLE-<lang>' an mkv would keep beside the name, let through by guard_container_loss=disabled: said on that setting, with the roles
+                    // only the tag gives where the name written is the track's own (titleTagFate).
+                    const own = written === trackNameBesideTitleTag(ffstream);
+                    const { lost } = own ? titleTagFate(ffstream) : { lost: [] };
+                    const how = own ? `Writing the track name ${quotedName(written)} as the title` : (written ? `Writing ${quotedName(written)} as the title`
+                        : 'Clearing the title');
+                    workDone += `☒${streamTag(ffstream.index)}${GUARD_OFF} ${how}, so the TITLE tag "${logShown(titleTagText(ffstream))}" beside it is lost`
+                        + `${lost.length ? ` with its ${lost.join(' and ')} role${lost.length > 1 ? 's' : ''}` : ''} - mp4 keeps one title; ${guardFix}\n`;
+                } else if (written === trackNameBesideTitleTag(ffstream)) workDone += titleTagLine(ffstream);
                 else {
                     workDone += `☒${streamTag(ffstream.index)} ${written ? `Writing ${quotedName(written)} as the title` : 'Clearing the title'}, so the`
                         + ` TITLE tag "${logShown(titleTagText(ffstream))}" beside it is dropped - ffmpeg keeps one title, and players show the`
@@ -4404,11 +4642,46 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
             // language_fill / tag_language: write the canonical language tag for a kept stream. canonicalLangMeta decides it; this records the decision the
             // same way for all three stream types, so the "log it AND emit it" pair can never be applied to one branch and forgotten in another. (The
             // subtitle branch resolves its own working language first - resolveWorkLang - since it must decide keep/drop before writing a tag.)
+            // Then what an mp4 write loses of the language, each said: a region guard_container_loss=disabled lets through; a region bcp47 writes into mkv
+            // that mp4 drops with no line of its own (only mediaInfo reads it, so no standardise line names it); and, under tag_language=disabled, a tag mp4
+            // cannot store at all - a 2-letter, region or spelled-out one reads back as no language (measured on 8.1.2), which Expected results show.
             const emitLangMeta = (typeLetter, idx, typeWord, allowFill) => {
                 const langMeta = canonicalLangMeta(typeLetter, idx, ffstream, typeWord, allowFill);
-                if (!langMeta.meta) return;
-                workDone += langMeta.log; metadataCommand += langMeta.meta;
-                overlay(ffstream.index, { tags: { ...(ffstream.tags || {}), language: langMeta.desired } });
+                if (langMeta.meta) {
+                    workDone += langMeta.log; metadataCommand += langMeta.meta;
+                    overlay(ffstream.index, { tags: { ...(ffstream.tags || {}), language: langMeta.desired } });
+                }
+                if (dstContainer !== 'mp4') return;
+                const st = streamTag(ffstream.index);
+                const rawTag = (ffstream.tags?.language || '').trim();
+                const guarded = guardLetThrough('region', ffstream.index);
+                const bcp47Region = methodTagLanguage === 'bcp47' && !canonicalRegionTag(rawTag)
+                    ? canonicalRegionTag(canonicalLangMeta(typeLetter, idx, ffstream, typeWord, false, 'mkv').desired || '') : '';
+                if (guarded) {
+                    workDone += `☒${st}${GUARD_OFF} The ${typeWord} language's region (${logSafe(guarded.region)}) is lost - mp4 stores only a 3-letter code;`
+                        + ` ${guardFix}\n`;
+                } else if (bcp47Region) {
+                    workDone += `☒${st}[method_tag_language=bcp47] The ${typeWord} language's region (${logSafe(bcp47Region)}) is lost - mp4 stores only a`
+                        + ' 3-letter code; set container=mkv to keep it\n';
+                }
+                if (tagLanguage === 'disabled' && rawTag && !isNonLang(langKey(rawTag)) && !storesCleanly(rawTag)) {
+                    const as = toCanonicalTag(rawTag);
+                    workDone += `☒${st}[tag_language=disabled] The ${typeWord} language "${logSafe(rawTag)}" is lost - mp4 stores only a 3-letter code`
+                        + `${/^[a-z]{3}$/.test(as) ? `; set tag_language=invalid to keep it as ${as}` : ''}\n`;
+                    overlay(ffstream.index, { tags: { ...(ffstream.tags || {}), language: 'und' } });
+                }
+            };
+            // The per-track tags an mp4 write drops, said (☐) for each kept stream: a copy keeps language, handler_name, the title (as its name box) and a
+            // video's encoder, and drops every other key - a custom one, COMMENT, DESCRIPTION (measured on 8.1.2). Left out: what a remux writes afresh or
+            // nothing reads (MP4_TRACK_TAGS_UNSAID), a comment remove_comments clears, and a description naming a role, which the role's own line says.
+            const emitTagLoss = (typeWord) => {
+                if (dstContainer !== 'mp4') return;
+                const said = (k) => MP4_TRACK_TAGS_UNSAID.test(k) || (removeComments && /^comment$/i.test(k))
+                    || (/^description$/i.test(k) && rolesNamed(ffstream.tags[k], typeWord).length > 0);
+                const keys = Object.keys(ffstream.tags || {}).filter((k) => !said(k));
+                if (!keys.length) return;
+                workDone += `☐${streamTag(ffstream.index)}[container=mp4] Not carrying the ${keys.map((k) => logSafe(k, TAG_KEY_LOG_MAX)).join(', ')} tag`
+                    + `${keys.length > 1 ? 's' : ''} (${typeWord}) - mp4 keeps no custom per-track tag\n`;
             };
 
             if(ffstreamType === 'subtitle') {
@@ -4470,9 +4743,12 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
                     shouldDrop = true;
                 } else if (subFormatDropped(ffstreamCodec)) {
                     // Container/format can't carry it. alwaysDropSubs (xsub/dvb_teletext) drop in ANY container - no setting governs them, so no tag;
-                    // the rest (ttml on mkv; image subs, arib/hdmv_text on mp4) drop only because of the chosen container, so they carry [container=<dst>].
-                    const dropCause = alwaysDropSubs.includes(ffstreamCodec) ? '' : `[container=${dstContainer}]`;
-                    workDone += `☐${streamTag(ffstream.index)}${dropCause} Remove unsupported (${ffstreamType}-${ffstreamCodec})\n`;
+                    // the rest (ttml on mkv; image subs, arib/hdmv_text on mp4) drop only because of the chosen container, so they carry [container=<dst>] -
+                    // or, a loss guard_container_loss=disabled lets through, that setting and the way back.
+                    const off = guardLetThrough('subtitle', ffstream.index);
+                    const dropCause = off ? GUARD_OFF : (alwaysDropSubs.includes(ffstreamCodec) ? '' : `[container=${dstContainer}]`);
+                    workDone += `${off ? '☒' : '☐'}${streamTag(ffstream.index)}${dropCause} Remove unsupported (${ffstreamType}-${ffstreamCodec})`
+                        + `${off ? ` - ${dstContainer} cannot store it; ${guardFix}` : ''}\n`;
                     shouldDrop = true;
                 }
 
@@ -4527,7 +4803,13 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
                     const staged = !styledBundled(ffstream) ? { status: 'empty' }
                         : lead.lead > SUBTITLE_LEAD_MAX_S ? { status: 'refused', why: 'lead', lead } : stageSidecar(ffstream, true);
                     const { status, name: sidecarName, why, bytes } = staged;
+                    // A styled subtitle leaving the video is a loss guard_container_loss=disabled lets through: each line that takes it out says so (☒,
+                    // lossTag); one that holds it, or removes an empty one, loses nothing.
+                    const off = guardLetThrough('styled', ffstream.index);
                     const inputTag = `${streamTag(ffstream.index)}[container=mp4]`;
+                    const lossTag = `${streamTag(ffstream.index)}${off ? GUARD_OFF : '[container=mp4]'}`;
+                    const sym = (s) => (off ? '☒' : s);
+                    const back = off ? `; ${guardFix}` : '';
                     const fontNote = styledFontIndices.length
                         ? ` with ${styledFontIndices.length} font attachment${styledFontIndices.length === 1 ? '' : 's'}` : ' (no embedded fonts to carry)';
                     const dropped = ['queued', 'placed', 'exists', 'empty'].includes(status);
@@ -4535,12 +4817,12 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
                         workDone += `☐${inputTag} Remove styled ${ffstreamCodec} subtitle - it carries no subtitle text at all, so there is nothing to`
                             + ' bundle\n';
                     } else if (status === 'queued') {
-                        workDone += `☐${inputTag} Export styled ${ffstreamCodec} subtitle -> ${sidecarName}${fontNote}`
-                            + ' - mp4 cannot carry it without flattening the styling into on-screen text\n';
+                        workDone += `${sym('☐')}${lossTag} Export styled ${ffstreamCodec} subtitle -> ${sidecarName}${fontNote}`
+                            + ` - mp4 cannot carry it without flattening the styling into on-screen text${back}\n`;
                     } else if (status === 'placed') {
-                        workDone += `☑${inputTag} Exported styled ${ffstreamCodec} subtitle -> ${sidecarName}${fontNote}\n`;
+                        workDone += `${sym('☑')}${lossTag} Exported styled ${ffstreamCodec} subtitle -> ${sidecarName}${fontNote}${back}\n`;
                     } else if (status === 'exists') {
-                        workDone += `☑${inputTag} Styled-subtitle bundle already exists, not overwriting: ${sidecarName}\n`;
+                        workDone += `${sym('☑')}${lossTag} Styled-subtitle bundle already exists, not overwriting: ${sidecarName}${back}\n`;
                     } else {
                         // Every refusal holds the file with the styled original intact (bundleHeldCount): a rename, a deletion or a requeue clears each, and
                         // flattening it would lose the styling, and the only copy of its fonts, for good - so a held track queues nothing more, and the stop
@@ -4559,7 +4841,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
                             : `${sidecarName} already in the library has its last cue at ${judged.last.toFixed(2)} s but this subtitle's is at`
                             + ` ${judged.streamLast.toFixed(2)} s - a run that failed partway, or an edit that cut the end, so it cannot be trusted with the`
                             + ' only copy - delete it, or move it out of the library if the cut is your own edit, and requeue to export the whole subtitle');
-                        response.infoLog += `☒${inputTag} ${line}\n`;
+                        response.infoLog += `☒${flattens ? lossTag : inputTag} ${line}${flattens ? back : ''}\n`;
                         if (!flattens) { bundleHeldCount += 1; continue; }
                     }
                     if (dropped) { dropStream(ffstream.index); subtitleOutOrdinal--; continue; }
@@ -4570,23 +4852,10 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
                 // refused on an unmapped node no translator maps survives as mov_text below and still wants its language tag.
                 emitLangMeta('s', subtitleOutOrdinal, 'subtitle', true);
 
-                //Trim the surrounding whitespace and quotes (cleanStreamTitle); the busy-title clear follows tag_disposition below, not here.
-                let newStreamTitle = cleanStreamTitle(streamTitle);
-                const titleCauses = [];   // the settings that changed the title, for a compound [tag]; empty = an automatic whitespace/quote trim (no setting)
-
                 if(appliesToType(tagDisposition, 'subtitle')) promoteDisposition('subtitle', 's', subtitleOutOrdinal);
 
-                newStreamTitle = clearBusyTitle(newStreamTitle, titleCauses);
-
-                //tag_title (subtitle): titles we own (empty/role-only, incl. a just-cleared busy title) get the role tag(s). Custom titles are left untouched.
-                if(appliesToType(tagTitle, 'subtitle')) {
-                    const tags = titleTagsFor(ffstream);
-                    if(tags.length > 0 && !stripDispositionWords(newStreamTitle)) {
-                        newStreamTitle = tags.join(' ');
-                        titleCauses.push(`tag_title=${tagTitle}`);
-                    }
-                }
-
+                // The title written - trimmed, a busy one cleared, an owned one rebuilt by tag_title (titlePlan) - and the settings that changed it.
+                const { title: newStreamTitle, causes: titleCauses } = titlePlan(ffstream, dstContainer);
                 emitTitleMeta('s', subtitleOutOrdinal, 'subtitle', streamTitle, newStreamTitle, titleCauses);
 
                 preserveClearedRoles('s', subtitleOutOrdinal, 'subtitle', newStreamTitle, titleCauses,
@@ -4594,10 +4863,13 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
                 // mp4 stores no original flag (readBackDispositions). The audio branch carries that role into the title for the plugins that read it; nothing
                 // reads a subtitle's, and carried it would rename the track in every player, so its loss is said instead.
                 if (dstContainer === 'mp4' && ffstream.disposition?.original === 1) {
-                    workDone += `☒${streamTag(ffstream.index)}[container=mp4] The subtitle's original-language flag is dropped - mp4 stores no original flag\n`;
+                    const off = guardLetThrough('suborig', ffstream.index);
+                    workDone += `☒${streamTag(ffstream.index)}${off ? GUARD_OFF : '[container=mp4]'} The subtitle's original-language flag is dropped - mp4`
+                        + ` stores no original flag${off ? `; ${guardFix}` : ''}\n`;
                 }
 
                 emitCommentRemoval('s', subtitleOutOrdinal, 'subtitle');
+                emitTagLoss('subtitle');
                 // A captions-only subtitle restated as hearing_impaired on a .mkv target (captionsRestate), over every write queued for it above, so a role
                 // preserveClearedRoles keeps goes into the same option - here a write of its own, which reads hearing_impaired back and asks nothing the
                 // next pass, so a .mkv that kept such a track is remuxed once to keep the role before a later plugin's write. tag_disposition's promotion
@@ -4653,8 +4925,14 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
                     // The ENCODER and the codec that ends up in the container are the same everywhere except `text`, which matroska stores as subrip
                     // (S_TEXT/UTF8). Both the log and the predicted-output summary name what the file will actually carry, not the flag we passed.
                     const landsAs = subConvertTarget === 'text' ? 'subrip' : subConvertTarget;
+                    // mov_text keeps a srt's or WebVTT's bold, italic and underline, but not its positioning or colour (measured on 8.1.2: {\an8}, <font
+                    // color>, a WebVTT cue's line/position settings and its colour class all gone), so the line says what goes.
+                    const srtMarkup = '{\\an8} and <font color>';
+                    const markup = { subrip: srtMarkup, srt: srtMarkup, webvtt: 'cue settings and colour classes' }[ffstreamCodec];
+                    const drops = landsAs === 'mov_text' && markup ? ` - it keeps bold, italic and underline, but drops positioning and colour (${markup})`
+                        : '';
                     workDone += `☐${streamTag(ffstream.index)}[container=${dstContainer}] Unsupported codec - converting ${ffstreamCodec} subtitle`
-                        + ` to ${landsAs}\n`;
+                        + ` to ${landsAs}${drops}\n`;
                     extraArguments += metadataCommand+` -c:s:${subtitleOutOrdinal} ${subConvertTarget}`;
                     nameCarryArgs += carryCommand;
                     overlay(ffstream.index, { codec_name: landsAs });
@@ -4671,46 +4949,28 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
                 // Past the muxability gate above, nothing here removes an audio stream - audio_clean owns every audio keep/drop decision (language via
                 // language_surround/language_stereo/language_unlisted, role via downmix_secondary), so audio only ever gets metadata work in this branch.
 
-                //Title cleanup mirrors the subtitle branch above - see there for the trim rule and why busy-title clearing follows tag_disposition.
-                let newStreamTitle = cleanStreamTitle(streamTitle);
-                const titleCauses = [];
-
                 if(appliesToType(tagDisposition, 'audio')) promoteDisposition('audio', 'a', audioOutOrdinal);
 
-                newStreamTitle = clearBusyTitle(newStreamTitle, titleCauses);
-
-                //tag_title (audio): rebuilds the title as a channel/downmix base (only when we own it - see bareChannelRegex/downmixChannelRegex) plus a
-                //disposition suffix. The suffix reads each role from the shared classifiers (real flag OR title keyword, via hasDisposition), so a title-only
-                //role like "5.1 Commentary" normalises to "5.1 - Commentary" and survives the reformat even when tag_disposition is off (that setting only
-                //governs whether the role is also promoted into a real flag, above). Shared canonicalAudioTitle - audio_clean names its downmixes the same way.
-                const audioCh = appliesToType(tagTitle, 'audio') ? resolveChannels(ffstream) : 0;
-                if(audioCh) {
-                    const rebuilt = canonicalAudioTitle(newStreamTitle, layoutLabel(ffstream, audioCh, newStreamTitle), titleTagsFor(ffstream));
-                    if(rebuilt !== newStreamTitle) { newStreamTitle = rebuilt; titleCauses.push(`tag_title=${tagTitle}`); }
-                }
-
-                // mp4 stores no original flag (readBackDispositions), so there the role lives on only as a title keyword - which every classifier reads
-                // too (hasDisposition), guard_audio_language and audio_clean's guard_original included. A flagged track whose written title lacks one gets
-                // it, in the role-suffix form canonicalAudioTitle writes - an untitled commentary or description named for its role first ('Commentary -
-                // Original'), or it reads 'Original', the main track's name - and Expected results read the role from that title (clearedRolePrediction).
-                // The title alone is tested: mp4 keeps no description (descriptionsOf).
-                const originalByTitle = dstContainer === 'mp4' && ffstream.disposition?.original === 1;
-                if (originalByTitle && !roleFieldsOf([newStreamTitle]).some((t) => matchesKeyword(t, dispositionTypes.original.keywords))) {
-                    const seed = newStreamTitle
-                        || (isSecondaryTrack(ffstream) ? titleTagsFor(ffstream).filter((t) => t !== dispositionTypes.original.tag).join(' ') : '');
-                    newStreamTitle = seed ? `${seed} - Original` : 'Original';
-                    titleCauses.push(`container=${dstContainer}`);
-                    workDone += `☐${streamTag(ffstream.index)}[container=${dstContainer}] Naming the original-language role in the audio title - mp4 stores`
-                        + ' no original flag, so the title keyword is what keeps it\n';
+                // The title written (titlePlan): trimmed, a busy one cleared, an owned one rebuilt by tag_title, and named for each role no flag in this
+                // container stores - said here, its role then read from that title in Expected results (clearedRolePrediction).
+                const plan = titlePlan(ffstream, dstContainer);
+                const { title: newStreamTitle, causes: titleCauses } = plan;
+                if (plan.named.length) {
+                    const what = plan.named.map((k) => (k === 'original' ? 'original-language' : dispositionTypes[k].tag));
+                    const flags = plan.named.map((k) => (k === 'clean_effects' ? 'M&E' : k));
+                    const [plural, it] = what.length > 1 ? ['s', 'them'] : ['', 'it'];
+                    workDone += `☐${streamTag(ffstream.index)}[container=${dstContainer}] Naming the ${what.join(' and ')} role${plural} in the audio title -`
+                        + ` ${dstContainer} stores no ${flags.join(' or ')} flag, so the title keyword is what keeps ${it}\n`;
                 }
 
                 emitTitleMeta('a', audioOutOrdinal, 'audio', streamTitle, newStreamTitle, titleCauses);
 
                 preserveClearedRoles('a', audioOutOrdinal, 'audio', newStreamTitle, titleCauses,
                     emitHandlerMeta('a', audioOutOrdinal, 'audio', 'SoundHandler', newStreamTitle));
-                if (originalByTitle) predictFromTitle('audio', newStreamTitle);
+                if (plan.byTitle) predictFromTitle('audio', newStreamTitle);
 
                 emitCommentRemoval('a', audioOutOrdinal, 'audio');
+                emitTagLoss('audio');
 
                 const pcmTarget = pcmLosslessTarget(ffstream);   // PCM the target refuses, repacked as PCM it stores (PCM_LOSSLESS_REMAP)
                 if (pcmTarget) {
@@ -4736,13 +4996,27 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
                     continue;
                 }
 
-                // mp4 stores no stereo 3D layout: ffmpeg writes none into it, or with -strict unofficial an 'unspecified' one (measured on jellyfin-ffmpeg
-                // 8.1.2, a copy and an encode alike), so a side-by-side or top-and-bottom video plays as one flat picture. Said, not held: the container is the
-                // user's choice, as with an attachment mp4 cannot carry.
+                // What mp4 loses of the video (containerLosses has each reason), said where it is lost: a stereo 3D layout, so a side-by-side or
+                // top-and-bottom video plays as one flat picture, a VP9 HDR10+ layer and a Dolby Vision record no mp4 fourcc keeps (dvCopyLossLine says one
+                // the guard does not judge). Each names guard_container_loss=disabled where that let it through; a stereo layout an mp4-family source still
+                // reads is lost all the same, the container being the user's choice there.
+                const st = streamTag(ffstream.index);
                 const stereoLayout = stereoLayoutOf(ffstream);
                 if (stereoLayout && isMp4Family(dstContainer)) {
-                    workDone += `☒${streamTag(ffstream.index)}[container=${dstContainer}] The video's stereo 3D layout (${logSafe(stereoLayout)}) is lost`
-                        + ' - mp4 stores none, so players show both views as one flat picture; set container=mkv to keep it\n';
+                    const off = guardLetThrough('stereo', ffstream.index);
+                    const way = off ? guardFix : 'set container=mkv to keep it';
+                    workDone += `☒${st}${off ? GUARD_OFF : `[container=${dstContainer}]`} The video's stereo 3D layout (${logSafe(stereoLayout)}) is lost -`
+                        + ` ffmpeg keeps none through mp4, so players show both views as one flat picture; ${way}\n`;
+                }
+                if (guardLetThrough('hdr10plus', ffstream.index)) {
+                    workDone += `☒${st}${GUARD_OFF} The VP9 video's HDR10+ layer is lost - mp4 cannot store it, so players fall back to the static HDR10`
+                        + ` beneath it; ${guardFix}\n`;
+                    // Detached from its mediaInfo (index -1, which summariseStream joins on), as the next pass reads it: its HDR_Format then names no HDR10+.
+                    overlay(ffstream.index, { index: -1 });
+                }
+                if (guardLetThrough('dv', ffstream.index)) {
+                    workDone += `☒${st}${GUARD_OFF} Dolby Vision is lost in this remux - the ${ffstreamCodec} video's record names no compatible base layer,`
+                        + ` and no mp4 fourcc keeps it; ${guardFix}\n`;
                 }
 
                 // Standardise the video language tag (tag_language): video carries the same mdhd language field, so e.g. a 2-letter code is dropped by mp4.
@@ -4760,14 +5034,14 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
                     const inputTag = `${streamTag(ffstream.index)}[container=${dstContainer}]`;
                     // Matroska refuses dvh1 (exit 183) and the plan gives this one no other tag, its record being Profile 20 or one no copy keeps, so a remux
                     // could only fail in ffmpeg on every requeue: the file stops here, before any remux, with the reason, and keeps its Dolby Vision. Where
-                    // method_unmuxable=mkv_fallback moved the file out of the mp4 the container setting asks for, that setting is the one to change.
+                    // a setting moved the file out of the mp4 the container setting asks for (movedBy), that setting is the one to change.
                     if (isMatroskaFamily(dstContainer) && plan.have === 'dvh1' && plan.state === 'ok') {
                         const why20 = Number(doviRecord(ffstream)?.dv_profile) > 10 ? 'Matroska stores no Profile 20 record'
                             : 'its record does not match the video\'s colour, so the only fourcc Matroska takes would lose it';
-                        const fellBack = methodUnmuxable === 'mkv_fallback' && ddValue(inputs.container, 'mkv') !== dstContainer;
-                        const fix = fellBack ? 'set method_unmuxable=drop to keep the file in mp4 without the stream mp4 cannot store'
-                            : 'set container=mp4 to keep its Dolby Vision';
-                        failWithBuffers(`${fellBack ? `${streamTag(ffstream.index)}[method_unmuxable=mkv_fallback]` : inputTag} This dvh1 Dolby Vision stream`
+                        const fix = { [GUARD_ON]: 'set guard_container_loss=disabled to keep the file in mp4',
+                            '[method_unmuxable=mkv_fallback]': 'set method_unmuxable=drop to keep the file in mp4 without the stream mp4 cannot store',
+                        }[movedBy] || 'set container=mp4 to keep its Dolby Vision';
+                        failWithBuffers(`${movedBy ? `${streamTag(ffstream.index)}${movedBy}` : inputTag} This dvh1 Dolby Vision stream`
                             + ` cannot be copied into Matroska - the muxer refuses the dvh1 fourcc, and ${why20}; ${fix}, or re-encode it with video_clean`);
                     }
                     const why = plan.want === 'dvhe' ? 'Matroska stores no fourcc but refuses dvh1, and keeps a Profile 5 Dolby Vision box only under a'
@@ -4797,14 +5071,11 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
                 }
 
                 emitCommentRemoval('v', videoOutOrdinal, 'video');
+                emitTagLoss('video');
 
-                // Busy-title removal (video): test ONE effective title, as the other branches do - ffprobe's tag, else mediaTitleFor, whose mediaInfo Title has
-                // the handler echo removed: the raw Title lets a scene-release handler_name blank a good title that was never busy, and emitHandlerMeta
-                // normalises that handler on this same command anyway. A busy title beside a plain handler name falls back to it (busyFallback).
-                const videoTitle = String(sourceTitleOf(ffstream)).trim() || mediaTitleClean;
-                const videoBusy = removeBusytitle === true && tooManyPeriods(videoTitle);
-                const newVideoTitle = videoBusy ? busyFallback() : videoTitle;
-                if(videoBusy) {
+                // Busy-title removal (video), as titlePlan decides it.
+                const { source: videoTitle, title: newVideoTitle, causes: videoCauses } = titlePlan(ffstream, dstContainer);
+                if(videoCauses.length) {
                     workDone += newVideoTitle
                         ? `☐${streamTag(ffstream.index)}[remove_busytitle=true] Change title (video) "${logSafe(videoTitle)}" -> ${quotedName(newVideoTitle)}\n`
                         : `☐${streamTag(ffstream.index)}[remove_busytitle=true] Remove title (video) "${logSafe(videoTitle)}"\n`;
@@ -4831,8 +5102,9 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
                 // there (see attachmentKind) - remove one with a separate plugin if needed. It has to yield for mp4: the mp4/mov muxer
                 // has NO attachment stream support at all, so leaving one in -map 0 doesn't just lose it - the whole remux fails.
                 if (dstContainer === 'mp4') {
-                    workDone += `☐${streamTag(ffstream.index)}[container=${dstContainer}] Remove attachment mp4 can't carry`
-                        + ` (${ffstreamType}-${ffstreamCodec})\n`;
+                    const off = guardLetThrough('attachment', ffstream.index);
+                    workDone += `${off ? '☒' : '☐'}${streamTag(ffstream.index)}${off ? GUARD_OFF : `[container=${dstContainer}]`} Remove attachment mp4 can't`
+                        + ` carry (${ffstreamType}-${ffstreamCodec})${off ? `; ${guardFix}` : ''}\n`;
                     dropStream(ffstream.index);
                     continue;
                 }
@@ -4884,8 +5156,9 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
                 + ' see the reasons above - nothing was removed from the file');
         }
         if (bundleHeldCount) {
+            const keepMkv = guardContainerLoss === 'disabled' && guardLosses.some((l) => l.kind === 'styled') ? `; or ${guardFix}, which needs no bundle` : '';
             failWithBuffers(`[container=mp4] ${bundleHeldCount} styled subtitle${bundleHeldCount === 1 ? '' : 's'} could not be exported to a bundle, see the `
-                + 'reasons above - nothing was flattened or removed');
+                + `reasons above - nothing was flattened or removed${keepMkv}`);
         }
         if (leadHeldCount) {
             failWithBuffers(`[container=mp4] ${leadHeldCount} subtitle${leadHeldCount === 1 ? '' : 's'} would land out of time in an mp4 remux, see the`
@@ -4898,6 +5171,10 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         if (descriptionRolesLost.length) {
             workDone += `☒[container=${dstContainer}] The DESCRIPTION tag, which ${dstContainer} does not keep, was the only place these roles lived, with no`
                 + ` ${dstContainer} flag to hold them - lost: ${descriptionRolesLost.join(', ')}\n`;
+        }
+        if (guardRolesLost.length) {
+            workDone += `☒${GUARD_OFF} The DESCRIPTION tag, which ${dstContainer} does not keep, was the only place these roles lived, with no ${dstContainer}`
+                + ` flag to hold them - lost: ${guardRolesLost.join(', ')}; ${guardFix}\n`;
         }
         // One line per combination of settings that changed a title, naming them.
         for (const cause of [...new Set(titleRolesLost.map((r) => r.cause))]) {
@@ -4961,11 +5238,6 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         // the file forever - to prevent that we stamp the requested recover_bad_* MODE SIGNATURE into a format-level awk_recovered tag and only recover when
         // it differs from the stamped one (a changed mode, or no tag yet), then re-stamp. That converges (matching tag = skip), so changing a mode re-runs
         // recovery exactly once and settles - no separate "run again" toggle is needed since the two recover_bad_* dropdowns are themselves the intent.
-        const tsOn = recoverTs === 'light' || recoverTs === 'aggressive';
-        const tsAgg = recoverTs === 'aggressive';
-        const dataOn = recoverData === 'light' || recoverData === 'aggressive';
-        const dataAgg = recoverData === 'aggressive';
-        const recoverRequested = tsOn || dataOn;
         // Order-stable signature of the recovery modes requested this run (e.g. "ts-light+data-aggressive"). escMeta is a no-op here (alphanumeric + '-' + '+')
         // but keeps the compared value byte-identical to what gets written to awk_recovered below.
         const recoverSig = [tsOn && `ts-${recoverTs}`, dataOn && `data-${recoverData}`].filter(Boolean).join('+');
@@ -5055,7 +5327,14 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
             // wrote it re-reads it (sub_worker's sidecar-delete would then find no marker). Cover art never reaches the output here, so none is passed.
             const tagPlan = mp4TagPlan(dstContainer, file.ffProbeData.format?.tags, globalWrites);
             extraArguments += mp4MovflagsArg(dstContainer, tagPlan);
-            workDone += mp4TagPlanLog(tagPlan, dstContainer);
+            // A media-server id guard_container_loss=disabled lets go is said on that setting's line, the shared line the rest.
+            const offIds = tagPlan.dropped.filter((k) => guardContainerLoss === 'disabled' && guardLosses.some((l) => l.kind === 'tag' && l.key === k));
+            workDone += mp4TagPlanLog({ ...tagPlan, dropped: tagPlan.dropped.filter((k) => !offIds.includes(k)) }, dstContainer);
+            if (offIds.length) {
+                const it = offIds.length === 1 ? 'it' : 'them';
+                workDone += `☒${GUARD_OFF} Not carrying ${offIds.map((k) => logSafe(k, TAG_KEY_LOG_MAX)).join(', ')} - .${dstContainer} has no standard tag for`
+                    + ` ${it}, and a media server matches the file on ${it}; ${guardFix}\n`;
+            }
             // The ' -strict <level>' this remux needs, or '' (see mp4StrictArg): TrueHD already living in an mp4-family file and re-muxed back into one
             // would see the very remux the muxability gate allowed FAIL without it, and a Dolby Vision stream would lose its dvcC/dvvC boxes to a plain mp4
             // copy. Reads the FINAL target container (mkv_fallback rewrites it) and the survivor set that gate leaves behind - a -strict describing a stream
@@ -5068,10 +5347,11 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
             const mappedStreams = streams.filter((s) => !removedIndices.has(s.index) && !muxerRebuilt.includes(s));
             workDone += mp4TimecodeLog(dstContainer, mappedStreams);
             // The Dolby Vision record a copy drops, judged on each video as this command writes it (its fourcc included).
-            workDone += dvCopyLossLine(dstContainer, mappedStreams.map(asWritten)) + colourRestateLog(mappedStreams);
+            // A record guard_container_loss=disabled lets go is said in the stream loop, on that setting.
+            workDone += dvCopyLossLine(dstContainer, mappedStreams.map(asWritten).filter((s) => !guardLetThrough('dv', s.index)))
+                + colourRestateLog(mappedStreams);
             response.preset += `${fflags}${inputArgs}<io>${sidecarOut} -map 0 -c copy${extraArguments}${nameCarryArgs}${strictArg}`
                 + `${mp4TimecodeArgs(dstContainer, mappedStreams)}${colourRestateArgs(mappedStreams)}${globalOutputOpt}`;
-            response.infoLog += workDone;
             // A stream whose cleared handler or title held a role (clearedRolePrediction), as the output will carry it: the handler gone (or holding the title,
             // whose text is in the surviving role fields), the promoted flags set, and only the role fields that survive. roleFieldsLower memoises per stream
             // OBJECT, so seeding it for this predicted copy is what every classifier then reads - the copy keeps the source index, which mediaInfoFor joins on,
@@ -5091,9 +5371,17 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
             const shown = mp4RebuiltLast(dstContainer, streams, muxerRebuilt, mp4CreatedTracks(dstContainer, mappedStreams))
                 .filter((s) => !removedIndices.has(s.index))
                 .map((s) => asWritten(enrichStream(s)));
-            const outSummary = readBackDispositions(dstContainer, shown, carriesDisposition(response.preset))
-                .map(predictClearedRoles)
-                .map((s) => summariseStream(dvCopyReadBack(dstContainer, s))).join('');
+            const readBack = readBackDispositions(dstContainer, shown, carriesDisposition(response.preset));
+            // The mov muxer enables the first subtitle track whatever -disposition says, and the mov demuxer reads an enabled track as default
+            // (readBackDispositions; measured on 8.1.2, a lone track and one written -disposition:s:0 0 alike): a subtitle that was off comes back on, which a
+            // player honouring the flag - Jellyfin, by a user's report - may then show by itself. Said, as no mp4 write keeps it off.
+            readBack.forEach((x, i) => {
+                if (dstContainer !== 'mp4' || codecTypeOf(x) !== 'subtitle' || x.disposition?.default !== 1 || shown[i].disposition?.default === 1) return;
+                workDone += `☒${streamTag(x.index)}[container=mp4] The subtitle will read back as default - mp4 turns its first subtitle track on whatever its`
+                    + ' flags say, so a player such as Jellyfin may show it by itself\n';
+            });
+            response.infoLog += workDone;
+            const outSummary = readBack.map(predictClearedRoles).map((s) => summariseStream(dvCopyReadBack(dstContainer, s))).join('');
             response.infoLog += `☑Expected results: ${outSummary}\n`;
             response.processFile = true;
         } else {
