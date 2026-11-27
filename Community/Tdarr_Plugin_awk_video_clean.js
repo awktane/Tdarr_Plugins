@@ -14,7 +14,7 @@ const details = () => ({
                      -Stack order: clean_and_remux first; video_clean / audio_clean / sub_worker in any order (sub_worker before video_clean when the video
                      carries closed captions); stream_ordering last. Embedded closed captions are why sub_worker goes first: re-encoding is the one thing that
                      can destroy them (see guard_captions).\n\n`,
-    Version: '3.999.109',
+    Version: '3.999.110',
     Tags: 'pre-processing,ffmpeg,video only,hevc,h265,h264,av1,configurable',
     Inputs: [
         {
@@ -3795,7 +3795,8 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     // the shared nvdecPreset helper) so one CPU scale filter and -pix_fmt path work uniformly across families; VAAPI is the exception - it needs its frames
     // uploaded, so it carries an explicit device (the candidate's render node) + format,hwupload filter.
     const buildVideoArgs = ({ family, encoderName, device, targetCodec, qNorm, speed, want10Bit, willDownscale, outHeight, dstContainer, file, srcCodec,
-        tonemap, tonemapBackend, colourStamp, chromaSiting, tonemapNoRpu, preserveDv, preserveDvNoBase, deintFilter, dropCaptions, sliceDecode, oddSize }) => {
+        tonemap, tonemapBackend, colourStamp, chromaSiting, tonemapNoRpu, preserveDv, preserveDvNoBase, deintFilter, dropCaptions, sliceDecode, oddSize,
+        preferPacket }) => {
         const vaDevice = device || VAAPI_DEVICE;
         const { getNvenc10BitFormatArg } = require('../methods/nvdecPreset');
         const qualityArg = nativeQuality(targetCodec, family, qNorm);
@@ -3901,6 +3902,9 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         // flag would configure the ENCODER, where slice threading splits each frame into independently-coded slices and breaks intra prediction and deblocking
         // across their boundaries - a real compression-efficiency loss that no test here could see, since the command would still run and still exit 0.
         if (sliceDecode) inputSide = `${inputSide}${inputSide ? ' ' : ''}-thread_type slice`;
+        // The static HDR10 metadata the decoder takes from the container rather than the stream (hdrCopyPlan). A decoder option, so it rides the input side
+        // too: after -i ffmpeg refuses the whole command ('is not a encoding option', exit 234). Its comma list is one argument wherever Tdarr splits.
+        if (preferPacket) inputSide = `${inputSide}${inputSide ? ' ' : ''}-side_data_prefer_packet ${preferPacket}`;
         const vfArg = vf.length ? ` -filter:v:0 "${vf.join(',')}"` : '';   // :v:0 - filtering a copied secondary video stream would error
         const videoParts = parts.filter(Boolean).join(' ');
         return { inputSide, videoOut: `${videoParts}${vfArg}`, inputArgv: splitWs(inputSide),
@@ -4290,6 +4294,85 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         return { gaps: !wins.every(([a, b]) => pts.some((p) => p >= a && p <= b)) };
     };
 
+    // ====== HDR10 STATIC METADATA COPIES ======
+    // An HDR video can hold its mastering display (MDCV) and content light level (CLL) twice: in the bitstream (an HEVC or H.264 SEI, an AV1 metadata OBU)
+    // and in the container (Matroska Colour, mp4 mdcv/clli). The decoder hands every frame the stream's copy of each type wherever there is one, and a
+    // re-encode writes the copy it was handed into both places of its output, on every encoder (jellyfin-ffmpeg 8.1.2, 2026-11-26). So a broken stream copy
+    // overwrites a good container copy: one with its primaries in an impossible order (jellyfin's hevc_nvenc from 5.1.2-5 to 8.1.2-1 wrote every one rotated)
+    // is written rotated into both, and one the decoder rejects as out of range leaves no usable MDCV in either (a videotoolbox tonemap of such a file came
+    // out 7.7% darker in mean luma). -side_data_prefer_packet <type>, a DECODER option, makes the decoder keep the container's copy of that type instead.
+    // It swaps the whole record, never field by field, so it is never given a partial container copy: one holding only the primaries wrote max luminance 0
+    // into a healthy file's new SEI (libx265), and one holding only the luminance wrote zero primaries.
+    // Each MDCV field as ffprobe names it: its unit per 1.0 (the SEI's 0.00002 chroma and 0.0001 cd/m2), and the range the HEVC/H.264 SEI parser keeps
+    // (h2645_sei.c); a field outside it is dropped from the frame, so a rejected stream copy reads as one with fields missing.
+    const MDCV_FIELDS = [['red_x', 50000, 5, 37000], ['red_y', 50000, 5, 42000], ['green_x', 50000, 5, 37000], ['green_y', 50000, 5, 42000],
+        ['blue_x', 50000, 5, 37000], ['blue_y', 50000, 5, 42000], ['white_point_x', 50000, 5, 37000], ['white_point_y', 50000, 5, 42000],
+        ['min_luminance', 10000, 0, 50000], ['max_luminance', 10000, 50000, 100000000]];
+    // How far two copies may differ and still agree, in those units: jellyfin's hevc_nvenc truncates every value it writes, so its copy of a Matroska
+    // float32 or an exact source reads a unit low in some fields (BT.2020 red y 14600 -> 14599, the D65 white x 15635 -> 15634).
+    const HDR_COPY_SLACK = 1;
+    const HDR_COPY_PROBE_TIMEOUT_MS = 20000;
+    const HDR_COPY_PROBE_MAX_BYTES = 1024 * 1024;
+
+    // A side_data_list (a stream's, which is the container's copy, or a frame's) -> { mdcv, cll }: mdcv maps each MDCV field present to its value in SEI
+    // units, cll is [MaxCLL, MaxFALL]; either is null where the list has no such entry.
+    const hdrCopiesOf = (list) => {
+        const entry = (type) => (Array.isArray(list) ? list : []).find((sd) => String(sd?.side_data_type || '').trim().toLowerCase() === type);
+        const md = entry('mastering display metadata');
+        const cl = entry('content light level metadata');
+        return { mdcv: md ? Object.fromEntries(MDCV_FIELDS.filter(([k]) => md[k] !== undefined).map(([k, per]) => [k, Math.round(fracOf(md[k]) * per)])) : null,
+            cll: cl ? [Number(cl.max_content) || 0, Number(cl.max_average) || 0] : null };
+    };
+    // Why an MDCV cannot be used, or '' when it can: complete and in range, and in the only order a real display has - red the largest x, green the largest
+    // y, blue the smallest y. That order test catches every rotation or swap of the three primaries and passes every real gamut (BT.709, P3, BT.2020 and
+    // six more), with at least 12,300 units to spare.
+    const mdcvFault = (m) => {
+        const outside = (re) => MDCV_FIELDS.some(([k, , lo, hi]) => re.test(k) && !(m[k] >= lo && m[k] <= hi));
+        if (outside(/_[xy]$/)) return 'has its primaries or white point missing or out of range';
+        if (outside(/luminance$/) || m.min_luminance >= m.max_luminance) return 'has its luminance missing or out of range';
+        const { red_x: rx, red_y: ry, green_x: gx, green_y: gy, blue_x: bx, blue_y: by } = m;
+        return rx > gx && rx > bx && gy > ry && gy > by && by < ry && by < gy ? '' : 'has its primaries in an impossible order';
+    };
+    const cllUnknown = (c) => c[0] === 0 && c[1] === 0;   // 0/0 is the spec's "not indicated", which x265 writes whenever no max-cll is given
+    // The MDCV parts on which a and b differ by more than HDR_COPY_SLACK, each as '<part> <a><sep><b>' ('' where they agree), for the lines that name them.
+    const MDCV_PARTS = [['red', 'red_x', 'red_y'], ['green', 'green_x', 'green_y'], ['blue', 'blue_x', 'blue_y'],
+        ['white point', 'white_point_x', 'white_point_y'], ['luminance', 'min_luminance', 'max_luminance']];
+    const mdcvDiff = (a, b, sep) => {
+        const agree = (k) => (a[k] === undefined ? b[k] === undefined : b[k] !== undefined && Math.abs(a[k] - b[k]) <= HDR_COPY_SLACK);
+        const num = (u, per) => (u === undefined ? 'none' : String(Number((u / per).toFixed(5))));
+        const show = (m, [name, p, q]) => (m[p] === undefined && m[q] === undefined ? 'none'
+            : name === 'luminance' ? `${num(m[p], 10000)}-${num(m[q], 10000)} cd/m2` : `(${num(m[p], 50000)}, ${num(m[q], 50000)})`);
+        return MDCV_PARTS.filter(([, p, q]) => !agree(p) || !agree(q)).map((part) => `${part[0]} ${show(a, part)}${sep}${show(b, part)}`).join(', ');
+    };
+    // The decoder's copies of a video's static HDR10 metadata, from one first-frame read -> { mdcv, cll } (hdrCopiesOf), or null when the read failed or
+    // decoded no frame. It shows the stream's copy of each type wherever the stream has one and the container's otherwise - what a re-encode takes without
+    // -side_data_prefer_packet. frame_side_data is the spelling that prints the entries: frame=side_data_list prints empty objects (8.1.2). 0.08-0.13 s on
+    // a 4K HEVC. The harness answers from __awkCap.frameSideData[<absolute stream index>] - the read's stdout, or a function given the argv and spawn options
+    // that returns it - and never spawns; a missing key reads as a failed read.
+    const frameHdrCopies = (filePath, absIndex) => {
+        const args = ['-v', 'error', '-select_streams', String(absIndex), '-read_intervals', '%+#1', '-show_entries', 'frame_side_data', '-of', 'json',
+            filePath];
+        const opts = { encoding: 'utf8', maxBuffer: HDR_COPY_PROBE_MAX_BYTES, timeout: HDR_COPY_PROBE_TIMEOUT_MS, killSignal: 'SIGKILL',
+            stdio: ['ignore', 'pipe', 'ignore'] };
+        let stdout = null;
+        if (injectedCap) {
+            const v = (injectedCap.frameSideData || {})[absIndex];
+            stdout = typeof v === 'function' ? v(args.slice(), { ...opts }) : v;
+        } else {
+            const ffprobePath = deriveFfprobePath(ffmpegPathOf(otherArguments));
+            try {
+                const r = ffprobePath ? childProcess.spawnSync(ffprobePath, args, opts) : null;
+                if (r && !r.error && r.status === 0) stdout = r.stdout;
+            } catch (e) { stdout = null; }
+        }
+        if (typeof stdout !== 'string') return null;
+        try {
+            const frame = (JSON.parse(stdout).frames || [])[0];
+            return frame ? hdrCopiesOf(frame.side_data_list) : null;
+        } catch (e) { return null; }
+    };
+    // ====== END HDR10 STATIC METADATA COPIES ======
+
     // ====== PER-FILE FLOW ======
     // validate -> classify source video -> decide -> select encoder per node -> build preset. Video-only by design (audio and subtitles are always
     // copied) so it composes with the other awk plugins.
@@ -4400,8 +4483,9 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
 
         // HDR / Dolby Vision detection (both probes). Static HDR10/HLG survives a re-encode: ffmpeg carries the MDCV and CLL through on its own (libx265,
         // libsvtav1 and videotoolbox, downscaled or not; videotoolbox writes them to the container only, which an mp4 or mkv remux keeps - re-measured on
-        // jellyfin-ffmpeg 8.1.2, 2026-11-19), and the colour stamp (colourStamp) restores any primaries, transfer or matrix the decoder dropped. Dynamic
-        // metadata (Dolby Vision / HDR10+ / HDR Vivid) cannot survive a normal re-encode - detected from BOTH probes (mediaInfo HDR_Format + ffprobe
+        // jellyfin-ffmpeg 8.1.2, 2026-11-19) - the copy in the video stream wherever there is one, so it survives intact only where that copy is usable, and
+        // hdrCopyPlan takes the container's where it is not. The colour stamp (colourStamp) restores any primaries, transfer or matrix the decoder dropped.
+        // Dynamic metadata (Dolby Vision / HDR10+ / HDR Vivid) cannot survive a normal re-encode - detected from BOTH probes (mediaInfo HDR_Format + ffprobe
         // DOVI/HDR10+ side_data or a DV codec tag); a single-probe false negative is destructive. isHdr (any HDR incl. static) gates tonemapping and the
         // colour stamp; dvSignal is DV specifically (excludes HDR10+).
         const hdrFmt = String(mi?.HDR_Format || mi?.HDR_Format_Compatibility || '').toLowerCase();
@@ -5310,6 +5394,52 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         const ccDropLine = () => (ccExported ? `☐${pTag} Dropping the embedded closed captions - sub_worker exported them to a subtitle, and keeping both`
             + ' would show them twice\n' : '');
 
+        // Which static HDR10 metadata an HDR re-encode takes from the container rather than the video stream (HDR10 STATIC METADATA COPIES), decided once
+        // per file from one first-frame read -> { prefer: the types for -side_data_prefer_packet, lines }. Per type: a stream copy that cannot be used
+        // gives way to a container copy that can - an MDCV failing mdcvFault to a complete one passing it, a CLL of 0/0 to a known one. Where both are usable
+        // and differ, ffmpeg's default (the stream's) stays: neither kind of copy is the more reliable, and the stream's is the one libavcodec players show.
+        // A tonemap takes the swap too (a GPU tonemap reads its peak off these records) but not the lines about the output's own records: its SDR output
+        // carries none.
+        let hdrCopyMemo = null;
+        const hdrCopyPlan = () => {
+            if (hdrCopyMemo) return hdrCopyMemo;
+            hdrCopyMemo = { prefer: [], lines: [] };
+            const { prefer, lines } = hdrCopyMemo;
+            if (!isHdr) return hdrCopyMemo;
+            const cont = hdrCopiesOf(primary.side_data_list);   // Tdarr's scan (-show_streams) prints only the container's copies
+            const contMdcvOk = !!cont.mdcv && !mdcvFault(cont.mdcv);
+            const contCllOk = !!cont.cll && !cllUnknown(cont.cll);
+            const dec = frameHdrCopies(file.file, primary.index);
+            if (!dec) {
+                if (contMdcvOk || contCllOk) lines.push(`☒${pTag} Could not read the video stream's own HDR10 metadata to check it against the container's`
+                    + ' - the re-encode takes the stream\'s copy wherever it has one, as ffmpeg does\n');
+                return hdrCopyMemo;
+            }
+            const decFault = dec.mdcv ? mdcvFault(dec.mdcv) : '';
+            if (decFault && contMdcvOk) {
+                prefer.push('mastering_display_metadata');
+                lines.push(`☐${pTag} Taking the container's mastering-display metadata - the video stream's own copy ${decFault}: `
+                    + `${mdcvDiff(dec.mdcv, cont.mdcv, ' -> ')}\n`);
+            } else if (decFault && !tonemap) {
+                lines.push(`☒${pTag} The mastering-display metadata ${decFault}, and the container holds no usable copy to take instead - the re-encode`
+                    + ' carries it as it is\n');
+            } else if (dec.mdcv && contMdcvOk && !tonemap) {
+                const diff = mdcvDiff(dec.mdcv, cont.mdcv, ' against ');
+                if (diff) lines.push(`☒${pTag} The video stream's own mastering-display metadata differs from the container's (${diff}) - the re-encode writes`
+                    + ' the stream\'s copy into both, as ffmpeg does\n');
+            }
+            const cllText = (c) => `${c[0]}/${c[1]}`;
+            if (dec.cll && cllUnknown(dec.cll) && contCllOk) {
+                prefer.push('content_light_level');
+                lines.push(`☐${pTag} Taking the container's content light level - the video stream's own copy is 0/0, unknown: MaxCLL/MaxFALL`
+                    + ` ${cllText(dec.cll)} -> ${cllText(cont.cll)} cd/m2\n`);
+            } else if (dec.cll && !cllUnknown(dec.cll) && contCllOk && !tonemap && [0, 1].some((i) => Math.abs(dec.cll[i] - cont.cll[i]) > HDR_COPY_SLACK)) {
+                lines.push(`☒${pTag} The video stream's own content light level differs from the container's (MaxCLL/MaxFALL ${cllText(dec.cll)} against`
+                    + ` ${cllText(cont.cll)} cd/m2) - the re-encode writes the stream's copy into both, as ffmpeg does\n`);
+            }
+            return hdrCopyMemo;
+        };
+
         // The two agreements corroboratedFps accepts: avg_frame_rate equal to r_frame_rate up to FPS_CORROBORATE_MAX, or an mp4's own frame count within
         // NB_FRAMES_TOLERANCE of what that rate predicts. Both are conservative choices, not measurements; the cap keeps a high declared rate (a screen
         // capture's 100/1, below) from counting on its own.
@@ -5479,7 +5609,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
                 const build = (tonemapBackend) => buildVideoArgs({ family: c.family, encoderName: c.encoderName, device: c.device, targetCodec: targetCodecName,
                     qNorm, speed, want10Bit, willDownscale, outHeight, dstContainer, file, srcCodec: srcCodecName, tonemap, tonemapBackend, colourStamp,
                     chromaSiting, tonemapNoRpu, preserveDv, preserveDvNoBase, deintFilter: resolveDeintFilter(), dropCaptions: ccExported, sliceDecode,
-                    oddSize: srcWidth % 2 === 1 || srcHeight % 2 === 1 });
+                    oddSize: srcWidth % 2 === 1 || srcHeight % 2 === 1, preferPacket: hdrCopyPlan().prefer.join(',') });
                 let enc = build(tm0);
                 if (!canTest) return { ok: true, enc, tm: tm0, tmWhy: '', mem };
                 const runOne = (e) => runTestEncode({ ...testFacts, inputArgv: e.inputArgv, videoArgv: e.videoArgv, isCpu, logOnly,
@@ -5708,6 +5838,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
             for (const [k, v] of Object.entries(globalWrites)) out += ` -metadata "${k}=${v}"`;
             const encoded = { ...primary, avg_frame_rate: encodeRate(), rateUpTo: encodeRateUpTo() };
             sealPreset(enc.inputSide, out, globalWrites, encoded, { dropsDv: !preserveDv, act: 'encode' });
+            response.infoLog += hdrCopyPlan().lines.join('');
             // The interlace repair's own ☐ line lands HERE, with the preset, for the reason coverArtLog states: every guard between the detection and this
             // point can still end the run with nothing emitted, and a ☐ line means a change about to be MADE. It also makes the frame-rate change legible on
             // the files it happens to, and its absence legible on the film-originated ones where it never applies.
