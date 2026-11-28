@@ -15,7 +15,7 @@ const details = () => ({
                   closed captions); stream_ordering last.\n\n
                   Because it can delete and re-encode audio, set the options deliberately - this can be destructive, especially with incorrectly
                   tagged audio tracks`,
-    Version: '4.999.116',
+    Version: '4.999.117',
     Tags: 'pre-processing,ffmpeg,audio_only,configurable',
     Inputs: [
         {
@@ -2324,19 +2324,23 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         }).join('');
     // ===== END SHARED: dolby vision record =====
     // ===== SHARED [audio_clean, clean_and_remux, stream_ordering, sub_worker, video_clean]: matroska light level =====
-    // -=-=-= mkvLostCll (+ mkvCllLossLine) [all five] =-=-=-
-    // A content light level this Matroska file holds where no ffmpeg reader sees it, and that a write carrying `kept` ([MaxCLL, MaxFALL]) loses ->
-    // [MaxCLL, MaxFALL] in cd/m2 (0 = absent), else null. matroskadec exports the Colour MaxCLL/MaxFALL only when both are non-zero (matroskadec.c:2325),
-    // so one with a zero or missing field - matroskaenc writes a 1000/0 so, its MaxFALL element 0 - reaches no decoder, ffprobe or muxer, and every ffmpeg
-    // write drops it, a -c copy into mkv or mp4 included (jellyfin-ffmpeg 8.1.2). mediaInfo reads the elements: its MaxCLL/MaxFALL show the container's
-    // copy (source Container) wherever there is one, the stream's then as MaxCLL_Original/MaxFALL_Original. Lost unless `kept` holds each non-zero field;
-    // it defaults to the stream's own copy, which a copy keeps in the bitstream. `mi` is the stream's mediaInfo track (video_clean's restore passes the
-    // original's).
+    // -=-=-= mkvLostCll (+ mkvUnreadCll, mkvCllLossLine) [all five] =-=-=-
+    // A content light level `cll` ([MaxCLL, MaxFALL] in cd/m2, 0 = absent) that no ffmpeg reader sees once Matroska alone holds it, and that a write
+    // carrying `kept` ([MaxCLL, MaxFALL]) loses -> cll, else null. matroskadec exports the Colour MaxCLL/MaxFALL only when both are non-zero
+    // (matroskadec.c:2325), so one with a zero or missing field - matroskaenc writes a 1000/0 so, its MaxFALL element 0 - reaches no decoder, ffprobe or
+    // muxer, and every ffmpeg write drops it, a -c copy into mkv or mp4 included (jellyfin-ffmpeg 8.1.2). Lost unless `kept` holds each non-zero field; it
+    // defaults to the stream's own copy, which a copy keeps in the bitstream, as the stream's mediaInfo track `mi` reads it: the main field where its source
+    // names Stream ('Container / Stream' where an mp4's clli box holds the same value), else MaxCLL_Original/MaxFALL_Original.
+    const mkvUnreadCll = (cll, mi, kept) => {
+        const own = kept !== undefined ? kept : ['MaxCLL', 'MaxFALL']
+            .map((k) => parseInt(/stream/i.test(String(mi?.[`${k}_Source`] || '')) ? mi[k] : mi?.[`${k}_Original`], 10) || 0);
+        return cll.includes(0) && cll.some((v, i) => v > 0 && v !== own?.[i]) ? cll : null;
+    };
+    // Such a light level this Matroska file holds: mediaInfo reads the elements, its MaxCLL/MaxFALL showing the container's copy (source Container) wherever
+    // there is one. `mi` is the stream's mediaInfo track (video_clean's restore passes the original's).
     const mkvLostCll = (s, kept, mi = mediaInfoFor(s)) => {
-        const from = (k, re) => re.test(String(mi?.[`${k}_Source`] || ''));
-        const cll = ['MaxCLL', 'MaxFALL'].map((k) => (from(k, /container/i) ? parseInt(mi[k], 10) || 0 : 0));
-        const own = kept !== undefined ? kept : ['MaxCLL', 'MaxFALL'].map((k) => parseInt(from(k, /stream/i) ? mi[k] : mi?.[`${k}_Original`], 10) || 0);
-        return isMatroskaFamily(String(file.container || '').trim()) && cll.includes(0) && cll.some((v, i) => v > 0 && v !== own?.[i]) ? cll : null;
+        const cll = ['MaxCLL', 'MaxFALL'].map((k) => (/container/i.test(String(mi?.[`${k}_Source`] || '')) ? parseInt(mi[k], 10) || 0 : 0));
+        return isMatroskaFamily(String(file.container || '').trim()) ? mkvUnreadCll(cll, mi, kept) : null;
     };
     // One warning per video a write copies that loses such a light level, from `streams` as the output maps them, each read through `miOf`. A re-encode's
     // is video_clean's to say (hdrCopyPlan).
@@ -2393,20 +2397,28 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
             ? ' -strict unofficial' : '';
     };
     // -=-=-= poseLossLine [all five] =-=-=-
-    // One warning per video in `streams` (as an mp4-family write maps them) whose 360-degree projection has a view direction - a yaw, pitch or roll - the
-    // write loses: an mp4 or m4v keeps an equirectangular one's on disk where ffmpeg reads it back as 0, beside the vexu box (mp4StrictArg), and a .mov
-    // holds none, so this is the last write that can say so (jellyfin-ffmpeg 8.1.2, a copy and an encode alike). A cubemap or tiled one gets no vexu box,
-    // so its sv3d keeps the pose through every mp4 or m4v write; and a pose of 0/0/0, nearly every 360-degree file's, loses nothing. `act` names a write
-    // that is not a remux; `tag` and `keep` are the input tag and the way to keep it of a plugin with a container input.
+    // One warning per video in `streams` (as an mp4-family write maps them) whose 360-degree projection, or its view direction - a yaw, pitch or roll -
+    // the write loses: an mp4 or m4v keeps an equirectangular one's pose on disk where ffmpeg reads it back as 0, beside the vexu box (mp4StrictArg), and a
+    // .mov holds none, so this is the last write that can say so (jellyfin-ffmpeg 8.1.2, a copy and an encode alike). A cubemap or tiled one gets no vexu
+    // box, so its sv3d keeps the pose through every mp4 or m4v write, while a .mov, which holds vexu alone, keeps no such projection at all, at any pose,
+    // and players show the flat packed picture: that line names the projection, with the view direction where there is one. A pose of 0/0/0, nearly every
+    // 360-degree file's, loses nothing else. `act` names a write that is not a remux; `tag` and `keep` are the input tag and the way to keep it of a plugin
+    // with a container input.
     const poseLossLine = (container, streams, { act = 'remux', tag = '', keep = 'Matroska keeps it' } = {}) => (!isMp4Family(container) ? '' : streams
         .filter((s) => codecTypeOf(s) === 'video' && !isCoverArt(s)).map((s) => {
             const m = sphericalMapping(s);
             const pose = ['yaw', 'pitch', 'roll'].map((k) => Number(m?.[k]) || 0);
+            const dir = `view direction (yaw ${pose[0]}, pitch ${pose[1]}, roll ${pose[2]})`;
             const mov = String(container).toLowerCase() === 'mov';
-            if (!pose.some(Boolean) || (!mov && /^(cubemap|tiled equirectangular)$/i.test(String(m.projection || '').trim()))) return '';
+            const packed = (String(m?.projection || '').trim().toLowerCase().match(/^(cubemap|tiled equirectangular)$/) || [])[0];
+            if (mov && packed) {
+                return `☒${streamTag(s.index)}${tag} The 360-degree video's ${packed} projection${pose.some(Boolean) ? `, with its ${dir},` : ''} is lost`
+                    + ` in this ${act} - ffmpeg writes none into the .mov, so players show the flat packed picture; ${keep}\n`;
+            }
+            if (!pose.some(Boolean) || packed) return '';
             const why = mov ? 'ffmpeg writes none into the .mov' : `ffmpeg reads it back as 0 off the .${container} it writes`;
-            return `☒${streamTag(s.index)}${tag} The 360-degree video's view direction (yaw ${pose[0]}, pitch ${pose[1]}, roll ${pose[2]}) is lost in this`
-                + ` ${act} - ${why}, so players and the next write see none; ${keep}\n`;
+            return `☒${streamTag(s.index)}${tag} The 360-degree video's ${dir} is lost in this ${act} - ${why}, so players and the next write see`
+                + ` none; ${keep}\n`;
         }).join(''));
     // ===== END SHARED: mp4 strict compliance arg =====
 
