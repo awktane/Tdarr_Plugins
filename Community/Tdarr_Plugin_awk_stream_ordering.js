@@ -27,7 +27,7 @@ const details = () => ({
         duration, so it is flagged with a warning for manual review rather than failed. The same goes for a broadcast .ts or .mpg capture remuxed to mkv or mp4
         in the same job with its video copied, not re-encoded: a capture whose timestamps jump or reset states a longer length than it holds. A later job on
         that file is checked in full again. This check has no setting.\n`,
-    Version: '4.999.78',
+    Version: '4.999.79',
     Tags: 'pre-processing,ffmpeg,stream-order',
     Inputs: [
         {
@@ -336,7 +336,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     // (order is free). Verify any edit with awk-shared-block-check. User-tunable tables (dispositionTypes, codecInfo) lead their section.
     // =====================================================================
 
-    // #region SHARED helpers (29 sections: stream codec type … mp4 strict compliance arg)
+    // #region SHARED helpers (30 sections: stream codec type … mp4 strict compliance arg)
     // ===== SHARED [audio_clean, clean_and_remux, stream_ordering, sub_worker, video_clean]: stream codec type =====
     // -=-=-= codecTypeOf [all five] =-=-=-
     // The stream's kind - video / audio / subtitle / attachment / data - normalised once; the single most repeated test in the suite. jellyfin-ffprobe emits
@@ -1278,6 +1278,14 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
                 + ` run clean_and_remux first to move the file to ${why[1]}\n` : '';
         }).join('') : '';
     };
+    // -=-=-= stereoLossLine  [audio_clean, stream_ordering, sub_worker, video_clean] =-=-=-
+    // One warning per video in `streams` (as an mp4-family write maps them) with a stereo 3D layout (stereoLayoutOf), which ffmpeg keeps through no such
+    // write: an mp4 or m4v copy writes none, -strict unofficial an st3d box it reads back as unspecified beside the vexu box, and a .mov that box alone, an
+    // encode alike (jellyfin-ffmpeg 8.1.2), so this is the last write that can say so. clean_and_remux says its own conversion's (guard_container_loss).
+    const stereoLossLine = (container, streams, act = 'remux') => (!isMp4Family(container) ? '' : streams
+        .filter((s) => codecTypeOf(s) === 'video' && !isCoverArt(s) && stereoLayoutOf(s))
+        .map((s) => `☒${streamTag(s.index)} The video's stereo 3D layout (${logSafe(stereoLayoutOf(s))}) is lost in this ${act} - ffmpeg keeps none in the`
+            + ` .${container} it writes, so players show both views as one flat picture; Matroska keeps it\n`).join(''));
     // -=-=-= dvCopyFourccArgs (+ dvCopyFourccLog)  [audio_clean, stream_ordering, sub_worker, video_clean] =-=-=-
     // The -tag:v args dvCopyFourcc asks for on `kept`, the streams the output writes in output order: each video is addressed by its place among the
     // output's video streams.
@@ -2756,6 +2764,29 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
                 + ' its record' : 'its record does not match the video\'s colour, so no ffmpeg copy keeps it'}\n`;
         }).join('');
     // ===== END SHARED: dolby vision record =====
+    // ===== SHARED [audio_clean, clean_and_remux, stream_ordering, sub_worker, video_clean]: matroska light level =====
+    // -=-=-= mkvLostCll (+ mkvCllLossLine) [all five] =-=-=-
+    // A content light level this Matroska file holds where no ffmpeg reader sees it, and that a write carrying `kept` ([MaxCLL, MaxFALL]) loses ->
+    // [MaxCLL, MaxFALL] in cd/m2 (0 = absent), else null. matroskadec exports the Colour MaxCLL/MaxFALL only when both are non-zero (matroskadec.c:2325),
+    // so one with a zero or missing field - matroskaenc writes a 1000/0 so, its MaxFALL element 0 - reaches no decoder, ffprobe or muxer, and every ffmpeg
+    // write drops it, a -c copy into mkv or mp4 included (jellyfin-ffmpeg 8.1.2). mediaInfo reads the elements: its MaxCLL/MaxFALL show the container's
+    // copy (source Container) wherever there is one, the stream's then as MaxCLL_Original/MaxFALL_Original. Lost unless `kept` holds each non-zero field;
+    // it defaults to the stream's own copy, which a copy keeps in the bitstream. `mi` is the stream's mediaInfo track (video_clean's restore passes the
+    // original's).
+    const mkvLostCll = (s, kept, mi = mediaInfoFor(s)) => {
+        const from = (k, re) => re.test(String(mi?.[`${k}_Source`] || ''));
+        const cll = ['MaxCLL', 'MaxFALL'].map((k) => (from(k, /container/i) ? parseInt(mi[k], 10) || 0 : 0));
+        const own = kept !== undefined ? kept : ['MaxCLL', 'MaxFALL'].map((k) => parseInt(from(k, /stream/i) ? mi[k] : mi?.[`${k}_Original`], 10) || 0);
+        return isMatroskaFamily(String(file.container || '').trim()) && cll.includes(0) && cll.some((v, i) => v > 0 && v !== own?.[i]) ? cll : null;
+    };
+    // One warning per video a write copies that loses such a light level, from `streams` as the output maps them, each read through `miOf`. A re-encode's
+    // is video_clean's to say (hdrCopyPlan).
+    const mkvCllLossLine = (streams, miOf = mediaInfoFor) => streams.filter((s) => codecTypeOf(s) === 'video' && !isCoverArt(s)).map((s) => {
+        const cll = mkvLostCll(s, undefined, miOf(s));
+        return cll ? `☒${streamTag(s.index)} The video's content light level MaxCLL/MaxFALL ${cll[0]}/${cll[1]} cd/m2 is lost - Matroska holds it in elements`
+            + ' ffmpeg cannot read (it reads one only with both values), so no remux keeps it\n' : '';
+    }).join('');
+    // ===== END SHARED: matroska light level =====
     // ===== SHARED [audio_clean, clean_and_remux, stream_ordering, sub_worker, video_clean]: mp4 strict compliance arg =====
     // -=-=-= sphericalMapping [all five] =-=-=-
     // A 360-degree video's projection as ffprobe reports it off a Matroska Projection or an mp4/mov sv3d or vexu box - { side_data_type: 'Spherical Mapping',
@@ -2763,6 +2794,16 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     // names no projection on either container (jellyfin-ffmpeg 8.1.2; an mkvmerge and an mkvpropedit equirectangular file, and their mp4 copies).
     const sphericalMapping = (s) => (Array.isArray(s?.side_data_list) ? s.side_data_list : [])
         .find((sd) => /^spherical mapping$/i.test(String(sd?.side_data_type || '').trim()));
+    // -=-=-= stereoLayoutOf [all five] =-=-=-
+    // A video's stereo 3D layout, both-probe: ffprobe's Stereo 3D side data (a Matroska StereoMode or an mp4 st3d box), else mediaInfo's MultiView_Layout;
+    // '' for a 2D video, or an 'unspecified' one, which names no layout. An anaglyph reads '' too: it is one colour-coded picture players show as it is, so
+    // an mp4 loses only the flag, not the picture (ffprobe gives a Matroska anaglyph no side data; mediaInfo reads 'Anaglyph (cyan/red)').
+    const stereoLayoutOf = (s) => {
+        const sd = (s.side_data_list || []).find((x) => /^stereo 3d$/i.test(String(x.side_data_type || '').trim()));
+        const t = String(sd?.type || '').trim();
+        const layout = t && !/^(2d|unspecified)$/i.test(t) ? t : mediaInfoText(mediaInfoFor(s)?.MultiView_Layout).trim();
+        return /anaglyph/i.test(layout) ? '' : layout;
+    };
     // -=-=-= mp4StrictArg [all five] =-=-=-
     // The ' -strict <level>' an mp4-family write needs, or '' when it needs none. Four independent reasons share one flag, because `experimental` is a strict
     // SUPERSET of `unofficial` and does every job:
@@ -2792,6 +2833,22 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         return lowRateMp3 || list.some((s) => codecTypeOf(s) === 'video' && !isCoverArt(s) && (isDolbyVisionVideo(s, mediaInfoFor(s)) || sphericalMapping(s)))
             ? ' -strict unofficial' : '';
     };
+    // -=-=-= poseLossLine [all five] =-=-=-
+    // One warning per video in `streams` (as an mp4-family write maps them) whose 360-degree projection has a view direction - a yaw, pitch or roll - the
+    // write loses: an mp4 or m4v keeps an equirectangular one's on disk where ffmpeg reads it back as 0, beside the vexu box (mp4StrictArg), and a .mov
+    // holds none, so this is the last write that can say so (jellyfin-ffmpeg 8.1.2, a copy and an encode alike). A cubemap or tiled one gets no vexu box,
+    // so its sv3d keeps the pose through every mp4 or m4v write; and a pose of 0/0/0, nearly every 360-degree file's, loses nothing. `act` names a write
+    // that is not a remux; `tag` and `keep` are the input tag and the way to keep it of a plugin with a container input.
+    const poseLossLine = (container, streams, { act = 'remux', tag = '', keep = 'Matroska keeps it' } = {}) => (!isMp4Family(container) ? '' : streams
+        .filter((s) => codecTypeOf(s) === 'video' && !isCoverArt(s)).map((s) => {
+            const m = sphericalMapping(s);
+            const pose = ['yaw', 'pitch', 'roll'].map((k) => Number(m?.[k]) || 0);
+            const mov = String(container).toLowerCase() === 'mov';
+            if (!pose.some(Boolean) || (!mov && /^(cubemap|tiled equirectangular)$/i.test(String(m.projection || '').trim()))) return '';
+            const why = mov ? 'ffmpeg writes none into the .mov' : `ffmpeg reads it back as 0 off the .${container} it writes`;
+            return `☒${streamTag(s.index)}${tag} The 360-degree video's view direction (yaw ${pose[0]}, pitch ${pose[1]}, roll ${pose[2]}) is lost in this`
+                + ` ${act} - ${why}, so players and the next write see none; ${keep}\n`;
+        }).join(''));
     // ===== END SHARED: mp4 strict compliance arg =====
     // #endregion
 
@@ -3562,7 +3619,8 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
             + asTrackRows.filter((r) => r.stream.disposition?.attached_pic !== 1).map((r) => `☐${streamTag(r.index)} The cover-art track goes after every`
                 + ' other track - cover art is never sorted among the real video\n').join('')
             + mp4TagPlanLog(tagPlan, dstContainer, mapped) + mp4TimecodeLog(dstContainer, outStreams)
-            + dvCopyLossLine(dstContainer, mapped) + movDvLossLine(dstContainer, mapped) + roleLossLine(dstContainer, mapped);
+            + dvCopyLossLine(dstContainer, mapped) + movDvLossLine(dstContainer, mapped) + roleLossLine(dstContainer, mapped)
+            + poseLossLine(dstContainer, mapped) + stereoLossLine(dstContainer, mapped) + mkvCllLossLine(mapped);
         const goneData = mp4LostData(uncopyable, mapped);
         const coversLost = mp4CoversLost(tagPlan, dstContainer, mapped);
         // A kept covr cover the source reports ahead of a track - a udta written before the tracks - is read back after every one once remuxed.
