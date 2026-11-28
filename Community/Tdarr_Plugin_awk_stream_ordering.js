@@ -27,7 +27,7 @@ const details = () => ({
         duration, so it is flagged with a warning for manual review rather than failed. The same goes for a broadcast .ts or .mpg capture remuxed to mkv or mp4
         in the same job with its video copied, not re-encoded: a capture whose timestamps jump or reset states a longer length than it holds. A later job on
         that file is checked in full again. This check has no setting.\n`,
-    Version: '4.999.80',
+    Version: '4.999.81',
     Tags: 'pre-processing,ffmpeg,stream-order',
     Inputs: [
         {
@@ -2798,6 +2798,11 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     // names no projection on either container (jellyfin-ffmpeg 8.1.2; an mkvmerge and an mkvpropedit equirectangular file, and their mp4 copies).
     const sphericalMapping = (s) => (Array.isArray(s?.side_data_list) ? s.side_data_list : [])
         .find((sd) => /^spherical mapping$/i.test(String(sd?.side_data_type || '').trim()));
+    // -=-=-= unwritableProjection [all five] =-=-=-
+    // Whether a video's projection is one no write keeps: Apple's parametric immersive (ffprobe's name for a vexu 'prim'), which matroskaenc drops
+    // ('Unknown projection type') and the mp4, m4v and .mov muxers drop too ('Unsupported projection 6'), from a copy and an encode alike, at any
+    // -strict (jellyfin-ffmpeg 8.1.2, each write read back).
+    const unwritableProjection = (s) => /^parametric immersive$/i.test(String(sphericalMapping(s)?.projection || '').trim());
     // -=-=-= stereoLayoutOf [all five] =-=-=-
     // A video's stereo 3D layout, both-probe: ffprobe's Stereo 3D side data (a Matroska StereoMode or an mp4 st3d box), else mediaInfo's MultiView_Layout;
     // '' for a 2D video, or an 'unspecified' one, which names no layout. An anaglyph reads '' too: it is one colour-coded picture players show as it is, so
@@ -2815,11 +2820,12 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     //                  the raw codec_name, not resolveCodecName, whose refined truehdatmos would not equal 'truehd'.
     //   unofficial   - a Dolby Vision video stream, so the mov muxer keeps its dvcC/dvvC boxes; a plain copy drops them, demoting DV to plain HEVC/AV1
     //                  (verified on real HEVC + AV1 DV samples). Cover art is excluded so a leading cover-art stream cannot mask a real DV stream.
-    //                  Or a 360-degree video (sphericalMapping): mp4 and m4v (-f mp4) write its sv3d box only under it, so any other write - a copy or an
-    //                  encode, from mkv or mp4 - plays it as a flat picture. .mov writes only Apple's vexu box, at any level: an equirectangular projection
-    //                  without its pose, and no cubemap or tiled one. Under the flag an mp4 also gets that vexu box for an equirectangular projection (and an
-    //                  st3d box for a stereo layout), beside which 8.1.2 reads the pose (yaw/pitch/roll) as 0 and the layout as unspecified though both are on
-    //                  disk, so they survive one mp4 write and the next drops them (the muxer cannot leave vexu out).
+    //                  Or a video with a projection (sphericalMapping): mp4 and m4v (-f mp4) write one only under it - in an sv3d box, or Apple's vexu box
+    //                  alone for a half equirectangular, fisheye or rectilinear one, which has no sv3d form - so any other write, a copy or an encode, from
+    //                  mkv or mp4, loses it. .mov writes only the vexu box, at any level: an equirectangular projection without its pose, and no cubemap or
+    //                  tiled one. Under the flag an mp4 also gets that vexu box for an equirectangular projection (and an st3d box for a stereo layout),
+    //                  beside which 8.1.2 reads the pose (yaw/pitch/roll) as 0 and the layout as unspecified though both are on disk, so they survive one mp4
+    //                  write and the next drops them (the muxer cannot leave vexu out). No write keeps a parametric immersive one (unwritableProjection).
     //                  Nothing else moves: a non-spherical mp4, m4v or mov copy came out byte-identical under it, and libx264, libx265, libsvtav1, aac, ac3,
     //                  eac3, libopus and aac_at packets identical (all measured on jellyfin-ffmpeg 8.1.2).
     //                  Or an mp3 below 16 kHz, which the mp4 muxer refuses without it ('not standard', exit 234 at 8, 11.025 and 12 kHz; .mov takes
@@ -2838,18 +2844,25 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
             ? ' -strict unofficial' : '';
     };
     // -=-=-= poseLossLine [all five] =-=-=-
-    // One warning per video in `streams` (as an mp4-family write maps them) whose 360-degree projection, or its view direction - a yaw, pitch or roll -
-    // the write loses: an mp4 or m4v keeps an equirectangular one's pose on disk where ffmpeg reads it back as 0, beside the vexu box (mp4StrictArg), and a
-    // .mov holds none, so this is the last write that can say so (jellyfin-ffmpeg 8.1.2, a copy and an encode alike). A cubemap or tiled one gets no vexu
-    // box, so its sv3d keeps the pose through every mp4 or m4v write, while a .mov, which holds vexu alone, keeps no such projection at all, at any pose,
-    // and players show the flat packed picture: that line names the projection, with the view direction where there is one. A pose of 0/0/0, nearly every
-    // 360-degree file's, loses nothing else. `act` names a write that is not a remux; `tag` and `keep` are the input tag and the way to keep it of a plugin
-    // with a container input.
-    const poseLossLine = (container, streams, { act = 'remux', tag = '', keep = 'Matroska keeps it' } = {}) => (!isMp4Family(container) ? '' : streams
+    // One warning per video in `streams` (as a write maps them) whose projection, or its view direction - a yaw, pitch or roll - the write loses. Into the
+    // mp4 family: an mp4 or m4v keeps an equirectangular one's pose on disk where ffmpeg reads it back as 0, beside the vexu box (mp4StrictArg), and a .mov
+    // holds none, so this is the last write that can say so (jellyfin-ffmpeg 8.1.2, a copy and an encode alike). A cubemap or tiled one gets no vexu box,
+    // so its sv3d keeps the pose through every mp4 or m4v write, while a .mov, which holds vexu alone, keeps no such projection at all, at any pose, and
+    // players show the flat packed picture: that line names the projection, with the view direction where there is one. A pose of 0/0/0, nearly every
+    // 360-degree file's, loses nothing else. At every write, Matroska too, a projection no write keeps (unwritableProjection), with its view direction
+    // where there is one: no setting decides that loss, so its line carries no tag and no way to keep it. `act` names a write that is not a remux; `tag`
+    // and `keep` are the input tag and the way to keep it of a plugin with a container input.
+    const poseLossLine = (container, streams, { act = 'remux', tag = '', keep = 'Matroska keeps it' } = {}) => streams
         .filter((s) => codecTypeOf(s) === 'video' && !isCoverArt(s)).map((s) => {
             const m = sphericalMapping(s);
             const pose = ['yaw', 'pitch', 'roll'].map((k) => Number(m?.[k]) || 0);
             const dir = `view direction (yaw ${pose[0]}, pitch ${pose[1]}, roll ${pose[2]})`;
+            if (unwritableProjection(s)) {
+                const posed = pose.some(Boolean) ? `, with its ${dir},` : '';
+                return `☒${streamTag(s.index)} The video's parametric immersive projection${posed} is lost in this ${act} - no container ffmpeg writes keeps`
+                    + ' it, so players no longer treat it as immersive video\n';
+            }
+            if (!isMp4Family(container)) return '';
             const mov = String(container).toLowerCase() === 'mov';
             const packed = (String(m?.projection || '').trim().toLowerCase().match(/^(cubemap|tiled equirectangular)$/) || [])[0];
             if (mov && packed) {
@@ -2860,7 +2873,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
             const why = mov ? 'ffmpeg writes none into the .mov' : `ffmpeg reads it back as 0 off the .${container} it writes`;
             return `☒${streamTag(s.index)}${tag} The 360-degree video's ${dir} is lost in this ${act} - ${why}, so players and the next write see`
                 + ` none; ${keep}\n`;
-        }).join(''));
+        }).join('');
     // ===== END SHARED: mp4 strict compliance arg =====
     // #endregion
 
