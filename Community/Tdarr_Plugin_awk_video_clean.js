@@ -14,7 +14,7 @@ const details = () => ({
                      -Stack order: clean_and_remux first; video_clean / audio_clean / sub_worker in any order (sub_worker before video_clean when the video
                      carries closed captions); stream_ordering last. Embedded closed captions are why sub_worker goes first: re-encoding is the one thing that
                      can destroy them (see guard_captions).\n\n`,
-    Version: '3.999.110',
+    Version: '3.999.111',
     Tags: 'pre-processing,ffmpeg,video only,hevc,h265,h264,av1,configurable',
     Inputs: [
         {
@@ -1544,7 +1544,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     // ===== END SHARED: unnamed subtitle codec =====
     // #endregion
 
-    // #region SHARED helpers (10 sections: ffmpeg metadata escaping … hevc copy fourcc)
+    // #region SHARED helpers (11 sections: ffmpeg metadata escaping … hevc copy fourcc)
     // ===== SHARED [audio_clean, clean_and_remux, stream_ordering, sub_worker, video_clean]: ffmpeg metadata escaping =====
     // -=-=-= escMeta [all five] =-=-=-
     // Tdarr does NOT pass the preset through a shell - it splits the string into a quote-aware argv array for child_process.spawn, so shell metacharacters
@@ -2483,6 +2483,19 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
                 + ' its record' : 'its record does not match the video\'s colour, so no ffmpeg copy keeps it'}\n`;
         }).join('');
     // ===== END SHARED: dolby vision record =====
+    // ===== SHARED [clean_and_remux, video_clean]: matroska light level =====
+    // -=-=-= mkvLostCll [clean_and_remux, video_clean] =-=-=-
+    // A content light level this Matroska file holds where no ffmpeg reader sees it, and that a write carrying `kept` ([MaxCLL, MaxFALL], or none) loses ->
+    // [MaxCLL, MaxFALL] in cd/m2 (0 = absent), else null. matroskadec exports the Colour MaxCLL/MaxFALL only when both are non-zero (matroskadec.c:2325),
+    // so one with a zero or missing field - matroskaenc writes a 1000/0 so, its MaxFALL element 0 - reaches no decoder, ffprobe or muxer, and every ffmpeg
+    // write drops it, a -c copy into mkv or mp4 included (jellyfin-ffmpeg 8.1.2). mediaInfo reads the elements: its MaxCLL/MaxFALL show the container's
+    // copy (source Container) wherever there is one, the stream's then as MaxCLL_Original/MaxFALL_Original. Lost unless `kept` holds each non-zero field.
+    const mkvLostCll = (s, kept) => {
+        const mi = mediaInfoFor(s);
+        const cll = ['MaxCLL', 'MaxFALL'].map((k) => (/container/i.test(String(mi?.[`${k}_Source`] || '')) ? parseInt(mi[k], 10) || 0 : 0));
+        return isMatroskaFamily(String(file.container || '').trim()) && cll.includes(0) && cll.some((v, i) => v > 0 && v !== kept?.[i]) ? cll : null;
+    };
+    // ===== END SHARED: matroska light level =====
     // ===== SHARED [audio_clean, clean_and_remux, stream_ordering, sub_worker, video_clean]: mp4 strict compliance arg =====
     // -=-=-= sphericalMapping [all five] =-=-=-
     // A 360-degree video's projection as ffprobe reports it off a Matroska Projection or an mp4/mov sv3d or vexu box - { side_data_type: 'Spherical Mapping',
@@ -4297,12 +4310,13 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     // ====== HDR10 STATIC METADATA COPIES ======
     // An HDR video can hold its mastering display (MDCV) and content light level (CLL) twice: in the bitstream (an HEVC or H.264 SEI, an AV1 metadata OBU)
     // and in the container (Matroska Colour, mp4 mdcv/clli). The decoder hands every frame the stream's copy of each type wherever there is one, and a
-    // re-encode writes the copy it was handed into both places of its output, on every encoder (jellyfin-ffmpeg 8.1.2, 2026-11-26). So a broken stream copy
-    // overwrites a good container copy: one with its primaries in an impossible order (jellyfin's hevc_nvenc from 5.1.2-5 to 8.1.2-1 wrote every one rotated)
-    // is written rotated into both, and one the decoder rejects as out of range leaves no usable MDCV in either (a videotoolbox tonemap of such a file came
-    // out 7.7% darker in mean luma). -side_data_prefer_packet <type>, a DECODER option, makes the decoder keep the container's copy of that type instead.
-    // It swaps the whole record, never field by field, so it is never given a partial container copy: one holding only the primaries wrote max luminance 0
-    // into a healthy file's new SEI (libx265), and one holding only the luminance wrote zero primaries.
+    // re-encode writes the copy it was handed into its output: into both places on libx265 and libsvtav1, into the container alone on hevc_videotoolbox,
+    // which writes no SEI, and libsvtav1 writes no light level with MaxCLL 0 into the bitstream (jellyfin-ffmpeg 8.1.2, 2026-11-27: 0 of 91 videotoolbox
+    // outputs carry one). So a broken stream copy overwrites a good container copy: one with its primaries in an impossible order (jellyfin's
+    // hevc_nvenc from 5.1.2-5 to 8.1.2-1 wrote every one rotated) is carried rotated, and one the decoder rejects as out of range leaves no usable MDCV in
+    // the output (a videotoolbox tonemap of such a file came out 7.7% darker in mean luma). -side_data_prefer_packet <type>, a DECODER option, makes the
+    // decoder keep the container's copy of that type instead. It swaps the whole record, never field by field, so it is never given a partial container copy:
+    // one holding only the primaries wrote max luminance 0 into a healthy file's new SEI (libx265), and one holding only the luminance wrote zero primaries.
     // Each MDCV field as ffprobe names it: its unit per 1.0 (the SEI's 0.00002 chroma and 0.0001 cd/m2), and the range the HEVC/H.264 SEI parser keeps
     // (h2645_sei.c); a field outside it is dropped from the frame, so a rejected stream copy reads as one with fields missing.
     const MDCV_FIELDS = [['red_x', 50000, 5, 37000], ['red_y', 50000, 5, 42000], ['green_x', 50000, 5, 37000], ['green_y', 50000, 5, 42000],
@@ -4333,7 +4347,21 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         const { red_x: rx, red_y: ry, green_x: gx, green_y: gy, blue_x: bx, blue_y: by } = m;
         return rx > gx && rx > bx && gy > ry && gy > by && by < ry && by < gy ? '' : 'has its primaries in an impossible order';
     };
-    const cllUnknown = (c) => c[0] === 0 && c[1] === 0;   // 0/0 is the spec's "not indicated", which x265 writes whenever no max-cll is given
+    // A content light level, [MaxCLL, MaxFALL] in cd/m2. A 0 is the spec's "not indicated" for that field (x265 writes 0/0 whenever no max-cll is given), so
+    // of two copies that agree on every field both give, the fuller is the better. One with no MaxCLL is unknown whatever its MaxFALL: a GPU tonemap takes
+    // its peak from MaxCLL and falls back to the MDCV's max luminance on a 0 (ff_determine_signal_peak), so 0/400 maps exactly as 0/0 does (videotoolbox,
+    // measured). One with its MaxFALL above its MaxCLL is impossible - no frame can average brighter than the video's brightest pixel - and
+    // still sets that peak (136/683 mapped 18.0% darker in mean luma than the 1000 cd/m2 MDCV beside it). Usable = known and possible.
+    const cllUnknown = (c) => c[0] === 0;
+    const cllImpossible = (c) => c[1] > c[0] && c[0] > 0;
+    const cllUsable = (c) => !!c && !cllUnknown(c) && !cllImpossible(c);
+    // The decoder's light level s gives way to the container's c where c is possible and the fuller of the two: s unknown and c usable, s 0/0 and c holding
+    // a MaxFALL, or s lacking only the MaxFALL c holds beside a MaxCLL they agree on (within HDR_COPY_SLACK). An impossible s is carried as it is, with a
+    // warning naming it, and an impossible c is never taken. Two usable copies that differ on a field both give conflict, and the stream's stays, as with
+    // two MDCVs.
+    const cllTakesContainer = (s, c) => !!s && !!c && !cllImpossible(c) && (cllUnknown(s) ? cllUsable(c) || (s[1] === 0 && c[1] > 0)
+        : cllUsable(s) && s[1] === 0 && c[1] > 0 && Math.abs(s[0] - c[0]) <= HDR_COPY_SLACK);
+    const cllConflict = (a, b) => cllUsable(a) && cllUsable(b) && [0, 1].some((i) => a[i] > 0 && b[i] > 0 && Math.abs(a[i] - b[i]) > HDR_COPY_SLACK);
     // The MDCV parts on which a and b differ by more than HDR_COPY_SLACK, each as '<part> <a><sep><b>' ('' where they agree), for the lines that name them.
     const MDCV_PARTS = [['red', 'red_x', 'red_y'], ['green', 'green_x', 'green_y'], ['blue', 'blue_x', 'blue_y'],
         ['white point', 'white_point_x', 'white_point_y'], ['luminance', 'min_luminance', 'max_luminance']];
@@ -4482,9 +4510,10 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         const sideDataList = Array.isArray(primary.side_data_list) ? primary.side_data_list : [];
 
         // HDR / Dolby Vision detection (both probes). Static HDR10/HLG survives a re-encode: ffmpeg carries the MDCV and CLL through on its own (libx265,
-        // libsvtav1 and videotoolbox, downscaled or not; videotoolbox writes them to the container only, which an mp4 or mkv remux keeps - re-measured on
-        // jellyfin-ffmpeg 8.1.2, 2026-11-19) - the copy in the video stream wherever there is one, so it survives intact only where that copy is usable, and
-        // hdrCopyPlan takes the container's where it is not. The colour stamp (colourStamp) restores any primaries, transfer or matrix the decoder dropped.
+        // libsvtav1 and videotoolbox, downscaled or not; videotoolbox writes them to the container only, which an mp4 or mkv remux keeps bar a Matroska light
+        // level with a zero in it, which ffmpeg cannot read (mkvLostCll) - re-measured on jellyfin-ffmpeg 8.1.2, 2026-11-19) - the copy in the video stream
+        // wherever there is one, so it survives intact only where that copy is usable, and hdrCopyPlan takes the container's where it is not. The colour
+        // stamp (colourStamp) restores any primaries, transfer or matrix the decoder dropped.
         // Dynamic metadata (Dolby Vision / HDR10+ / HDR Vivid) cannot survive a normal re-encode - detected from BOTH probes (mediaInfo HDR_Format + ffprobe
         // DOVI/HDR10+ side_data or a DV codec tag); a single-probe false negative is destructive. isHdr (any HDR incl. static) gates tonemapping and the
         // colour stamp; dvSignal is DV specifically (excludes HDR10+).
@@ -5395,49 +5424,81 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
             + ' would show them twice\n' : '');
 
         // Which static HDR10 metadata an HDR re-encode takes from the container rather than the video stream (HDR10 STATIC METADATA COPIES), decided once
-        // per file from one first-frame read -> { prefer: the types for -side_data_prefer_packet, lines }. Per type: a stream copy that cannot be used
-        // gives way to a container copy that can - an MDCV failing mdcvFault to a complete one passing it, a CLL of 0/0 to a known one. Where both are usable
-        // and differ, ffmpeg's default (the stream's) stays: neither kind of copy is the more reliable, and the stream's is the one libavcodec players show.
-        // A tonemap takes the swap too (a GPU tonemap reads its peak off these records) but not the lines about the output's own records: its SDR output
-        // carries none.
+        // per file from one first-frame read -> { prefer: the types for -side_data_prefer_packet, lines(sel, gpuTonemap): at most one line per type, for the
+        // encoder the run settled on }. An MDCV failing mdcvFault gives way to a complete container copy passing it, a light level as cllTakesContainer says.
+        // Where both are usable and differ, ffmpeg's default (the stream's) stays: neither kind of copy is the more reliable, and the stream's is the one
+        // libavcodec players show. A tonemap takes the swaps too, and writes no line about the output's own records, which its SDR output does not carry. A
+        // GPU tonemap maps its picture from the copy it is handed (videotoolbox: -24.1% to +22.0% mean luma between two differing light levels on 18 of 70
+        // measured runs), so it names that copy where the two differ, the MDCV only where the light level gives it no MaxCLL; CPU tonemapx renders the same
+        // from every copy (measured), so it names none.
         let hdrCopyMemo = null;
         const hdrCopyPlan = () => {
             if (hdrCopyMemo) return hdrCopyMemo;
-            hdrCopyMemo = { prefer: [], lines: [] };
-            const { prefer, lines } = hdrCopyMemo;
-            if (!isHdr) return hdrCopyMemo;
+            hdrCopyMemo = { prefer: [], lines: () => [] };
+            const memo = hdrCopyMemo;
+            if (!isHdr) return memo;
             const cont = hdrCopiesOf(primary.side_data_list);   // Tdarr's scan (-show_streams) prints only the container's copies
             const contMdcvOk = !!cont.mdcv && !mdcvFault(cont.mdcv);
-            const contCllOk = !!cont.cll && !cllUnknown(cont.cll);
             const dec = frameHdrCopies(file.file, primary.index);
             if (!dec) {
-                if (contMdcvOk || contCllOk) lines.push(`☒${pTag} Could not read the video stream's own HDR10 metadata to check it against the container's`
-                    + ' - the re-encode takes the stream\'s copy wherever it has one, as ffmpeg does\n');
-                return hdrCopyMemo;
+                const failed = `☒${pTag} Could not read the video stream's own HDR10 metadata to check it against the container's - the re-encode takes the`
+                    + ' stream\'s copy wherever it has one, as ffmpeg does\n';
+                if (contMdcvOk || cllTakesContainer([0, 0], cont.cll)) memo.lines = () => [failed];   // a copy some stream copy would give way to
+                return memo;
             }
             const decFault = dec.mdcv ? mdcvFault(dec.mdcv) : '';
-            if (decFault && contMdcvOk) {
-                prefer.push('mastering_display_metadata');
-                lines.push(`☐${pTag} Taking the container's mastering-display metadata - the video stream's own copy ${decFault}: `
-                    + `${mdcvDiff(dec.mdcv, cont.mdcv, ' -> ')}\n`);
-            } else if (decFault && !tonemap) {
-                lines.push(`☒${pTag} The mastering-display metadata ${decFault}, and the container holds no usable copy to take instead - the re-encode`
-                    + ' carries it as it is\n');
-            } else if (dec.mdcv && contMdcvOk && !tonemap) {
-                const diff = mdcvDiff(dec.mdcv, cont.mdcv, ' against ');
-                if (diff) lines.push(`☒${pTag} The video stream's own mastering-display metadata differs from the container's (${diff}) - the re-encode writes`
-                    + ' the stream\'s copy into both, as ffmpeg does\n');
-            }
-            const cllText = (c) => `${c[0]}/${c[1]}`;
-            if (dec.cll && cllUnknown(dec.cll) && contCllOk) {
-                prefer.push('content_light_level');
-                lines.push(`☐${pTag} Taking the container's content light level - the video stream's own copy is 0/0, unknown: MaxCLL/MaxFALL`
-                    + ` ${cllText(dec.cll)} -> ${cllText(cont.cll)} cd/m2\n`);
-            } else if (dec.cll && !cllUnknown(dec.cll) && contCllOk && !tonemap && [0, 1].some((i) => Math.abs(dec.cll[i] - cont.cll[i]) > HDR_COPY_SLACK)) {
-                lines.push(`☒${pTag} The video stream's own content light level differs from the container's (MaxCLL/MaxFALL ${cllText(dec.cll)} against`
-                    + ` ${cllText(cont.cll)} cd/m2) - the re-encode writes the stream's copy into both, as ffmpeg does\n`);
-            }
-            return hdrCopyMemo;
+            const mdcvSwap = !!decFault && contMdcvOk;
+            const mdcvDiffers = !decFault && dec.mdcv && contMdcvOk ? mdcvDiff(dec.mdcv, cont.mdcv, ' against ') : '';
+            const cllSwap = cllTakesContainer(dec.cll, cont.cll);
+            if (mdcvSwap) memo.prefer.push('mastering_display_metadata');
+            if (cllSwap) memo.prefer.push('content_light_level');
+            const carried = cllSwap ? cont.cll : dec.cll;   // the light level the re-encode carries
+            const cll = (c) => `MaxCLL/MaxFALL ${c[0]}/${c[1]} cd/m2`;
+            memo.lines = ({ family, encoderName }, gpuTonemap) => {
+                const plain = !tonemap;   // the output carries HDR10 records of its own
+                const named = plain || gpuTonemap;   // a line names the copy the output keeps, or the one a GPU tonemap maps from
+                const keeps = plain ? 'the re-encode keeps the stream\'s copy' : 'the SDR picture is mapped from the stream\'s copy';
+                const out = [];
+                if (mdcvSwap) {
+                    out.push(`☐${pTag} Taking the container's mastering-display metadata - the video stream's own copy ${decFault}: `
+                        + `${mdcvDiff(dec.mdcv, cont.mdcv, ' -> ')}\n`);
+                } else if (decFault && plain) {
+                    out.push(`☒${pTag} The mastering-display metadata ${decFault}, and the container holds no usable copy to take instead - the re-encode`
+                        + ' carries it as it is\n');
+                } else if (mdcvDiffers && (plain || (gpuTonemap && !(carried?.[0] > 0)))) {
+                    out.push(`☒${pTag} The video stream's own mastering-display metadata differs from the container's (${mdcvDiffers}) - ${keeps}, as ffmpeg`
+                        + ' does\n');
+                }
+                // A light level the output holds only where ffmpeg cannot read it: a Matroska copy no ffmpeg reader sees (mkvLostCll), or the carried one, a
+                // zero in it, written into Matroska by an encoder that writes none into the bitstream (the banner above).
+                const lost = mkvLostCll(primary, carried);
+                const unread = plain && isMatroskaFamily(dstContainer) && !!carried && carried.includes(0) && carried.some((v) => v > 0)
+                    && (family === 'videotoolbox' || (encoderName === 'libsvtav1' && carried[0] === 0));
+                const unreadTail = unread ? `, and ${encoderName} writes the ${carried[0]}/${carried[1]} it carries into the Matroska container alone, where`
+                    + ' ffmpeg cannot read it' : '';
+                if (cllSwap) {
+                    const why = cllUnknown(dec.cll) ? 'is unknown (MaxCLL 0)' : 'has no MaxFALL, and the container\'s agrees on MaxCLL and holds one';
+                    out.push(`☐${pTag} Taking the container's content light level - the video stream's own copy ${why}: MaxCLL/MaxFALL`
+                        + ` ${dec.cll[0]}/${dec.cll[1]} -> ${cont.cll[0]}/${cont.cll[1]} cd/m2\n`);
+                } else if (carried && cllImpossible(carried) && named) {
+                    const other = cllUsable(cont.cll) ? cont.cll : lost;
+                    const [verb, from] = plain ? ['the re-encode carries', ''] : ['the SDR picture is mapped from', 'from '];
+                    const insteadOf = other ? `, not ${from}the container's ${other[0]}/${other[1]}${lost ? ', which ffmpeg cannot read' : ''}` : '';
+                    out.push(`☒${pTag} The content light level ${cll(carried)} has its MaxFALL above its MaxCLL, which no real video can have (its frame`
+                        + ` average cannot exceed its brightest pixel) - ${verb} it as it is${insteadOf}\n`);
+                } else if (cllConflict(dec.cll, cont.cll) && named) {
+                    out.push(`☒${pTag} The video stream's own content light level differs from the container's (MaxCLL/MaxFALL ${dec.cll[0]}/${dec.cll[1]}`
+                        + ` against ${cont.cll[0]}/${cont.cll[1]} cd/m2) - ${keeps}, as ffmpeg does${unreadTail}\n`);
+                } else if (lost && plain) {
+                    out.push(`☒${pTag} The container's content light level ${cll(lost)} is held in Matroska elements ffmpeg cannot read (it reads one only`
+                        + ` with both values) - the re-encode loses it${unreadTail}\n`);
+                } else if (unread) {
+                    out.push(`☒${pTag} The content light level ${cll(carried)} goes into the Matroska container alone, where ffmpeg cannot read one with a`
+                        + ` zero field - ${encoderName} writes ${family === 'videotoolbox' ? 'no copy' : 'none with MaxCLL 0'} into the video stream\n`);
+                }
+                return out;
+            };
+            return memo;
         };
 
         // The two agreements corroboratedFps accepts: avg_frame_rate equal to r_frame_rate up to FPS_CORROBORATE_MAX, or an mp4's own frame count within
@@ -5838,7 +5899,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
             for (const [k, v] of Object.entries(globalWrites)) out += ` -metadata "${k}=${v}"`;
             const encoded = { ...primary, avg_frame_rate: encodeRate(), rateUpTo: encodeRateUpTo() };
             sealPreset(enc.inputSide, out, globalWrites, encoded, { dropsDv: !preserveDv, act: 'encode' });
-            response.infoLog += hdrCopyPlan().lines.join('');
+            response.infoLog += hdrCopyPlan().lines(sel, tonemap && tonemapBackend !== 'cpu').join('');
             // The interlace repair's own ☐ line lands HERE, with the preset, for the reason coverArtLog states: every guard between the detection and this
             // point can still end the run with nothing emitted, and a ☐ line means a change about to be MADE. It also makes the frame-rate change legible on
             // the files it happens to, and its absence legible on the film-originated ones where it never applies.

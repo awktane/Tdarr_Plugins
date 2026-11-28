@@ -36,7 +36,7 @@ const details = () => ({
                      -Embedded fonts are kept while a styled subtitle that uses them (ASS/SSA) survives, and removed once orphaned. Unidentifiable
                          attachments are left untouched on mkv, and dropped for an mp4 target (which cannot carry any attachment) when
                          guard_container_loss is disabled.\n\n`,
-    Version: '4.999.107',
+    Version: '4.999.108',
     Tags: 'pre-processing,ffmpeg,configurable',
     Inputs: [
         {
@@ -542,7 +542,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     // (order is free). Verify any edit with awk-shared-block-check. User-tunable tables (dispositionTypes, codecInfo) lead their section.
     // =====================================================================
 
-    // #region SHARED helpers (19 sections: stream codec type … ffmpeg metadata escaping)
+    // #region SHARED helpers (20 sections: stream codec type … ffmpeg metadata escaping)
     // ===== SHARED [audio_clean, clean_and_remux, stream_ordering, sub_worker, video_clean]: stream codec type =====
     // -=-=-= codecTypeOf [all five] =-=-=-
     // The stream's kind - video / audio / subtitle / attachment / data - normalised once; the single most repeated test in the suite. jellyfin-ffprobe emits
@@ -1682,6 +1682,19 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
                 + ' its record' : 'its record does not match the video\'s colour, so no ffmpeg copy keeps it'}\n`;
         }).join('');
     // ===== END SHARED: dolby vision record =====
+    // ===== SHARED [clean_and_remux, video_clean]: matroska light level =====
+    // -=-=-= mkvLostCll [clean_and_remux, video_clean] =-=-=-
+    // A content light level this Matroska file holds where no ffmpeg reader sees it, and that a write carrying `kept` ([MaxCLL, MaxFALL], or none) loses ->
+    // [MaxCLL, MaxFALL] in cd/m2 (0 = absent), else null. matroskadec exports the Colour MaxCLL/MaxFALL only when both are non-zero (matroskadec.c:2325),
+    // so one with a zero or missing field - matroskaenc writes a 1000/0 so, its MaxFALL element 0 - reaches no decoder, ffprobe or muxer, and every ffmpeg
+    // write drops it, a -c copy into mkv or mp4 included (jellyfin-ffmpeg 8.1.2). mediaInfo reads the elements: its MaxCLL/MaxFALL show the container's
+    // copy (source Container) wherever there is one, the stream's then as MaxCLL_Original/MaxFALL_Original. Lost unless `kept` holds each non-zero field.
+    const mkvLostCll = (s, kept) => {
+        const mi = mediaInfoFor(s);
+        const cll = ['MaxCLL', 'MaxFALL'].map((k) => (/container/i.test(String(mi?.[`${k}_Source`] || '')) ? parseInt(mi[k], 10) || 0 : 0));
+        return isMatroskaFamily(String(file.container || '').trim()) && cll.includes(0) && cll.some((v, i) => v > 0 && v !== kept?.[i]) ? cll : null;
+    };
+    // ===== END SHARED: matroska light level =====
     // ===== SHARED [audio_clean, clean_and_remux, stream_ordering, sub_worker, video_clean]: mp4 strict compliance arg =====
     // -=-=-= sphericalMapping [all five] =-=-=-
     // A 360-degree video's projection as ffprobe reports it off a Matroska Projection or an mp4/mov sv3d or vexu box - { side_data_type: 'Spherical Mapping',
@@ -5032,6 +5045,18 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
                 if (guardLetThrough('dv', ffstream.index)) {
                     workDone += `☒${st}${GUARD_OFF} Dolby Vision is lost in this remux - the ${ffstreamCodec} video's record names no compatible base layer,`
                         + ` and no mp4 fourcc keeps it; ${guardFix}\n`;
+                }
+                // A light level Matroska holds where no ffmpeg reader sees it (mkvLostCll) leaves with the copy into mp4 unless the video stream holds it too:
+                // the stream's own copy, which the copy keeps in the bitstream, reads as mediaInfo's MaxCLL_Original/MaxFALL_Original beside the container's.
+                if (dstContainer === 'mp4') {
+                    const vmi = mediaInfoFor(ffstream);
+                    const inBand = ['MaxCLL', 'MaxFALL']
+                        .map((k) => parseInt(/stream/i.test(String(vmi?.[`${k}_Source`] || '')) ? vmi[k] : vmi?.[`${k}_Original`], 10) || 0);
+                    const lostCll = mkvLostCll(ffstream, inBand);
+                    if (lostCll) {
+                        workDone += `☒${st} The video's content light level MaxCLL/MaxFALL ${lostCll[0]}/${lostCll[1]} cd/m2 is lost - Matroska holds it in`
+                            + ' elements ffmpeg cannot read (it reads one only with both values), so no remux keeps it\n';
+                    }
                 }
 
                 // Standardise the video language tag (tag_language): video carries the same mdhd language field, so e.g. a 2-letter code is dropped by mp4.
