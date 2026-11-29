@@ -14,7 +14,7 @@ const details = () => ({
                      -Stack order: clean_and_remux first; video_clean / audio_clean / sub_worker in any order (sub_worker before video_clean when the video
                      carries closed captions); stream_ordering last. Embedded closed captions are why sub_worker goes first: re-encoding is the one thing that
                      can destroy them (see guard_captions).\n\n`,
-    Version: '3.999.114',
+    Version: '3.999.115',
     Tags: 'pre-processing,ffmpeg,video only,hevc,h265,h264,av1,configurable',
     Inputs: [
         {
@@ -5027,7 +5027,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         const capHeight = boxHeight(maxH);
         const willDownscale = scalesInto(maxH);
         // With no downscale the frame is the source's, less the row an odd height loses to buildVideoArgs' crop: the tier, the fence's q token and every
-        // prediction must describe what the encode writes, or a 577-, 721- or 1081-line source is encoded at the tier above and re-read at its own.
+        // prediction must describe what the encode writes, or a 577-, 721- or 1089-line source is encoded at the tier above and re-read at its own.
         const outHeight = willDownscale ? capHeight : dispHeight - (dispHeight % 2);
         const qualityForHeight = (h) => ({ sd: qualitySd, p720: quality720, p1080: quality1080, p4k: quality4k }[heightTier(h)]);
         const qNorm = qualityForHeight(outHeight);
