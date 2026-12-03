@@ -36,7 +36,7 @@ const details = () => ({
                      -Embedded fonts are kept while a styled subtitle that uses them (ASS/SSA) survives, and removed once orphaned. Unidentifiable
                          attachments are left untouched on mkv, and dropped for an mp4 target (which cannot carry any attachment) when
                          guard_container_loss is disabled.\n\n`,
-    Version: '4.999.111',
+    Version: '4.999.112',
     Tags: 'pre-processing,ffmpeg,configurable',
     Inputs: [
         {
@@ -301,7 +301,7 @@ const details = () => ({
                 stream, still fails the file rather than writing a stump.
                 \\nmkv_fallback: keep THIS file in mkv with every stream intact; your container setting still applies to every other file. A codec mkv
                 cannot store either falls back to error, there being nothing to fall back TO.
-                \\nmp4 refuses a long list that mkv accepts: MLP, WMA, WavPack, TTA, AMR, most ADPCM, A-law / mu-law / unsigned 8-bit / 64-bit PCM, LATM AAC
+                \\nkept out of mp4, though mkv accepts them: MLP, WMA, WavPack, TTA, AMR, most ADPCM, A-law / mu-law / unsigned 8-bit / 64-bit PCM, LATM AAC
                 (what every DVB and broadcast capture carries), VP8, Theora, ProRes, DNxHD, CineForm, FFV1, HuffYUV, MagicYUV, UtVideo, v210, raw video, DV,
                 Cinepak, H.263, the WMV / MS-MPEG-4 family, and the QuickTime-only codecs. TrueHD stores in mp4 only as experimental, so a TrueHD track
                 arriving from another container is gated the same way, while one ALREADY in an mp4-family file is kept as it stands.
@@ -718,7 +718,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     // video stream - so a dispositionless mjpeg/jpeg2000 video stream reads as real video, the fail-safe direction. nb_frames cannot substitute for the
     // disposition test: in mkv it is N/A for real MJPEG video AND for cover art. A Matroska image attachment that a plain -map 0 -c copy has written out as a
     // one-frame video track carries no flag, and in mjpeg no image codec either, but it keeps the attachment's filename and mimetype tags (image/jpeg,
-    // image/png; measured 2026-10-23 on jellyfin 7.1.4). No real video track carries an image mimetype, so the mimetype clause names it cover art.
+    // image/png; measured 2026-12-02 on jellyfin 8.1.2). No real video track carries an image mimetype, so the mimetype clause names it cover art.
     const IMAGE_CODECS = ['png', 'apng', 'gif', 'bmp', 'webp', 'tiff', 'qoi'];
     const COVER_FLAGS = ['attached_pic', 'still_image', 'timed_thumbnails'];
     // Reads ffprobe fields only - the raw flags, on a video stream as dispositionTypes scopes them, never hasDisposition, whose
@@ -815,7 +815,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     const isMp4Family = (container) => ['mp4', 'm4v', 'mov', 'm4a'].includes(String(container || '').toLowerCase());
     // -=-=-= MP4_NATIVE_TAGS (+ MP4_REGENERATED_TAGS) [all five] =-=-=-
     // The global tags the mov muxer stores WITHOUT use_metadata_tags - as iTunes atoms in mp4/m4v/m4a, as QuickTime udta strings in mov - measured on jellyfin
-    // 7.1.4 by writing each and reading it back (awk-ffmpeg-test's fmtprobe tag:native re-measures it per node). A flagless mux drops every other key.
+    // 8.1.2 by writing each and reading it back (awk-ffmpeg-test's fmtprobe tag:native re-measures it per node). A flagless mux drops every other key.
     const MP4_NATIVE_TAGS = {
         mp4: ['title', 'artist', 'album_artist', 'composer', 'album', 'date', 'comment', 'genre', 'copyright', 'grouping', 'lyrics', 'description', 'synopsis',
             'show', 'episode_id', 'network', 'keywords', 'track', 'disc', 'compilation', 'gapless_playback', 'hd_video', 'media_type', 'episode_sort',
@@ -828,7 +828,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     // Whether an mp4-family output needs `-movflags use_metadata_tags`, and what a mux without it leaves behind. The flag is the ONLY way such a file keeps a
     // custom global key, but it is not free: the muxer then writes EVERY global tag as a QuickTime mdta key instead of its native form, which iTunes-style
     // readers (mutagen, so Picard and beets) and Apple's own players cannot read while ffprobe still shows every tag, and mp4/m4v/m4a lose their covr cover
-    // art - ffmpeg cannot write covr beside mdta keys (measured 2026-10-01, jellyfin 7.1.4). So it is set only when the output will carry an awk_* marker, the
+    // art - ffmpeg cannot write covr beside mdta keys (measured 2026-12-02, jellyfin 8.1.2). So it is set only when the output will carry an awk_* marker, the
     // one tag whose loss makes a sibling redo its work; otherwise the native tags keep their readable form and any other custom key is dropped (`dropped`).
     // A `normalize-` awk_video fence is no such marker: normalize fires only on a mismatch its own encode removes, so video_clean writes none into the mp4
     // family, and one an earlier version wrote lapses on the next flagless mux. `writes` holds the global keys this run sets (an empty value clears one);
@@ -861,8 +861,8 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     // A cover the mp4/mov muxer stores as an iTunes covr atom rather than as a track: a video stream whose ONLY disposition is attached_pic, the muxer's own
     // test - one with another flag beside it (attached_pic+default) is written as a one-frame video track instead, in mov too, and read back as plain video.
     // The mov demuxer reports a covr cover after every track, the chapter and tmcd tracks the muxer writes included, wherever it was mapped; ffmpeg writes the
-    // atom after every track, and only a file whose udta precedes its tracks (another tool's layout) reports its cover first. Measured 2026-10-23 on jellyfin
-    // 7.1.4 in mp4, m4v (the ipod muxer and -f mp4) and mov, with one cover and two.
+    // atom after every track, and only a file whose udta precedes its tracks (another tool's layout) reports its cover first. Measured 2026-12-02 on jellyfin
+    // 8.1.2 in mp4, m4v (the ipod muxer and -f mp4) and mov, with one cover and two.
     const isMp4Cover = (s) => codecTypeOf(s) === 'video' && s.disposition?.attached_pic === 1
         && Object.entries(s.disposition).every(([k, v]) => k === 'attached_pic' || v !== 1);
     // The covers among `kept` (the streams a plugin maps into the output) the container will not store: every one in mov (the QuickTime flavour writes no covr
@@ -901,7 +901,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     // stream (bin_data, one sample per chapter) under its fourcc - 'text' where ffmpeg wrote it, 'tx3g' where GPAC/MP4Box did - and the mp4/mov muxer writes
     // the chapters back as a fresh 'text' track of that shape on every -c copy. So no remux into the mp4 family removes it, and mapping it is worse:
     // mp4/m4v/m4a write the copy as a second, junk 'gpmd' data track (one more each pass), and mov refuses it ("Tag text incompatible with output codec id",
-    // exit 183) - measured for both fourccs on jellyfin 7.1.4, 2026-10-22. Every plugin writing an mp4-family output leaves it unmapped, and clean_and_remux
+    // exit 183) - measured for both fourccs on jellyfin 8.1.2, 2026-12-02. Every plugin writing an mp4-family output leaves it unmapped, and clean_and_remux
     // never counts that as work (a removal the muxer undoes emits the same preset every pass, which Tdarr errors); its remux into Matroska removes it like any
     // data stream, Matroska carrying the chapters natively. The fourcc list stays closed: every other data track is left to the plugin's data rule (the other
     // four copy it; clean_and_remux removes it), and a 'tx3g' track no chapter reference names is demuxed as a mov_text subtitle, not as data. The demuxer is
@@ -921,7 +921,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         return num > 0 && den > 0 ? Math.floor((num + Math.floor(den / 2)) / den) : 0;
     };
     // -=-=-= isTmcdTrack (+ mp4GlobalTimecodeKey, MP4_TIMECODE, mp4TimecodeAccepted, mp4VideoTimecode, mp4TimedVideo) [all five] =-=-=-
-    // A tmcd timecode track. Every rule below measured 2026-10-23 on jellyfin 7.1.4; awk-ffmpeg-test's fmtprobe create:tmcd* rows re-measure them.
+    // A tmcd timecode track. Every rule below measured 2026-12-02 on jellyfin 8.1.2; awk-ffmpeg-test's fmtprobe create:tmcd* rows re-measure them.
     const isTmcdTrack = (s) => codecTypeOf(s) === 'data' && String(s.codec_tag_string || '').toLowerCase() === 'tmcd';
     const mp4GlobalTimecodeKey = () => Object.keys(file?.ffProbeData?.format?.tags || {}).find((k) => k.toLowerCase() === 'timecode');
     // A timecode as libavutil's av_timecode_init_from_string parses it, sscanf "%d:%d:%d%c%d": blanks may lead each number and a sign may lead it, no field is
@@ -948,7 +948,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     // A video the muxer cannot time a tmcd for: above 255 fps it still creates the track, then refuses it at the trailer ("fps 300 is too large", exit 234), so
     // the file errors on every requeue. Judged on a stream as the output writes it (a copy at its avg_frame_rate, an encode at the rate it writes or, marked
     // rateUpTo, the most it can); a rateUpTo encode may run slower than that bound (video_clean's encodeRateUpTo says why), and the remedy applies all the
-    // same, because a missing one fails the mux where a needless one only loses a timecode. Measured 2026-10-23 on jellyfin 7.1.4 in mp4, mov and -f mp4: 255/1
+    // same, because a missing one fails the mux where a needless one only loses a timecode. Measured 2026-12-02 on jellyfin 8.1.2 in mp4, mov and -f mp4: 255/1
     // and 1277/5 write a tmcd, 511/2, 256/1 and 300/1 fail (fmtprobe create:tmcd-fps re-measures it).
     const mp4OverfastVideo = (v) => codecTypeOf(v) === 'video' && mp4TimecodeAccepted(mp4VideoTimecode(v), v.avg_frame_rate, Infinity)
         && mp4TimecodeFps(v.avg_frame_rate) > MP4_TMCD_MAX_FPS;
@@ -1012,7 +1012,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     // next Input streams line: a chapter track (data, bin_data, 'text') when the file has chapters but no source chapter track (isMp4ChapterTrack), and a tmcd
     // (data, no codec name, 'tmcd') for each one mp4TimecodeCount counts in `kept` beyond the source tmcds it rebuilds. Index -1, so no mediaInfo track joins
     // either. mp4 and mov write both, as do .m4v and .m4a under the -f mp4 outputMuxerArg forces (the ipod muxer an .m4v selects by extension writes no tmcd),
-    // and a copied tmcd (mov) stops the muxer writing any. Measured 2026-10-23 on jellyfin 7.1.4 and mediainfo.js 0.2.0; awk-ffmpeg-test's fmtprobe create:*
+    // and a copied tmcd (mov) stops the muxer writing any. Measured 2026-12-02 on jellyfin 8.1.2 and mediainfo.js 0.2.0; awk-ffmpeg-test's fmtprobe create:*
     // and miprobe mi:menu* rows re-measure it. Summary only: nothing is mapped or counted as work.
     const mp4CreatedTracks = (container, kept) => {
         if (!isMp4Family(container)) return [];
@@ -1085,7 +1085,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     // The dispositions an output is read back with, as its Expected results line shows them: `list` is the line's items in output order, `streamOf` reads an
     // item's stream, `withStream` makes an item of a changed copy, and `manual` is carriesDisposition's answer. Summary only - no plugin overrides these flags,
     // and only an audio or subtitle token prints a default one. ffmpeg and the mov muxer change flags no plugin asks for, each rule beside the code that
-    // applies it (measured 2026-10-23 on jellyfin 7.1.4; the FFmpeg 7.1 source agrees - fftools set_dispositions, movenc enable_tracks).
+    // applies it (measured 2026-12-02 on jellyfin 8.1.2; the FFmpeg 8.1 source agrees - fftools set_dispositions, movenc enable_tracks).
     const readBackDispositions = (container, list, manual, streamOf = (x) => x, withStream = (x, s) => s, restated = new Set()) => {
         const mp4 = isMp4Family(container);
         if (!mp4 && !isMatroskaFamily(container)) return list;
@@ -1106,7 +1106,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
             if (pick) out[out.indexOf(pick)] = flagged(pick, { default: 1 });
         }
         // A .webm stores default and forced on every track and, on a subtitle, one WebVTT kind as its codec (D_WEBVTT/CAPTIONS, else DESCRIPTIONS, else
-        // METADATA): every other flag reads back 0, and of two kinds the first alone (measured 2026-11-14 on jellyfin 7.1.4, each flag written on video,
+        // METADATA): every other flag reads back 0, and of two kinds the first alone (measured 2026-12-02 on jellyfin 8.1.2, each flag written on video,
         // audio and a webvtt subtitle and copied once more).
         if (String(container || '').toLowerCase() === 'webm') {
             return out.map((x) => {
@@ -1127,10 +1127,10 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         // The mov muxer writes every video stream but a cover as an ordinary track, read back with no attached_pic, still_image or timed_thumbnails flag
         // (attached_pic+default, attached_pic+timed_thumbnails - a QuickTime chapter-image track - still_image and timed_thumbnails alike, in mjpeg and png),
         // so there only an image codec still reads as cover art. It stores no original flag either: a copied one and a +original write both read back 0
-        // (audio and subtitle, mp4, m4v and mov; measured 2026-11-09 on jellyfin 7.1.4), so the role survives only as a title keyword. A .mov, which the mov
+        // (audio and subtitle, mp4, m4v and mov; measured 2026-12-02 on jellyfin 8.1.2), so the role survives only as a title keyword. A .mov, which the mov
         // muxer writes (no -f mp4), stores no role flag at all, since only its MP4 mode writes the box that carries them: forced, comment, hearing_impaired,
         // captions, visual_impaired, descriptions and dub written on audio and subtitle read back 0 from .mov, and 1 from .mp4 and from .m4v and .m4a under
-        // -f mp4 (measured 2026-11-14 on jellyfin 7.1.4).
+        // -f mp4 (measured 2026-12-02 on jellyfin 8.1.2).
         const lost = String(container || '').toLowerCase() === 'mov' ? MOV_UNSTORED_ROLES : ['original'];
         return out.map((x) => {
             const d = streamOf(x).disposition || {};
@@ -1416,20 +1416,20 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     // ===== SHARED [audio_clean, clean_and_remux, stream_ordering, sub_worker, video_clean]: unnamed subtitle codec =====
     // -=-=-= UNNAMED_CODECS / unnamedSub  [all five] =-=-=-
     // A subtitle stream ffmpeg cannot name, which ffprobe's JSON gives no codec_name ('' here; other writers print 'unknown' or 'none'): a Matroska CodecID
-    // this build maps to no codec - mkvmerge's WebVTT (S_TEXT/WEBVTT, common in web-sourced files, which neither jellyfin-ffmpeg 7.1.4 nor mainline 9.0.2
+    // this build maps to no codec - mkvmerge's WebVTT (S_TEXT/WEBVTT, common in web-sourced files, which neither jellyfin-ffmpeg 8.1.2 nor mainline 9.0.2
     // reads) above all, and S_TEXT/USF, S_KATE and S_IMAGE/BMP measured - an AVI txts stream ffmpeg cannot identify, or a NUT subtitle whose tag it does not
     // know. mp4 and mov give an unknown subtitle sample entry no subtitle type at all (it probes as data).
     const UNNAMED_CODECS = ['', 'unknown', 'none'];
     const unnamedSub = (s) => codecTypeOf(s) === 'subtitle' && UNNAMED_CODECS.includes(codecNameOf(s));
     // -=-=-= unnamedSubsRefused  [all five] =-=-=-
-    // The unnamed subtitles in `streams` a copy into `container` fails on (measured on jellyfin-ffmpeg 7.1.4, all six kinds above into every muxer the
+    // The unnamed subtitles in `streams` a copy into `container` fails on (measured on jellyfin-ffmpeg 8.1.2, all six kinds above into every muxer the
     // plugins write). Only the nut muxer keeps one: it writes the stream's own tag back, so a NUT subtitle with a tag ffmpeg does not know copies NUT -> NUT
     // and reads back the same, while one with no tag - every Matroska and AVI one - is refused ("No codec tag defined", exit 234). matroska refuses every
-    // one ("Subtitle codec 0 is not supported", exit 178), as do mp4 ("Could not find tag for codec none", 234), avi ("Subtitle streams other than DivX
-    // XSUB", 176) and webm (234); mov and asf take a tagged one and a .ts or MPEG-PS file any, but each reads it back as data, a video or a DVD subtitle, so
-    // no such file holds one to write back. A refusal takes the whole run down, sidecar outputs included, so every write of the file fails in ffmpeg on every
-    // requeue: each plugin stops a pass that would copy one its output refuses, naming it, and leaves a file it has nothing to write alone. clean_and_remux
-    // writes only matroska and mp4, so its mux gate counts every unnamed subtitle refused.
+    // one ("Subtitle codec none (0) is not supported", exit 178 on macOS, 218 on Linux), as do mp4 ("Could not find tag for codec none", 234), avi ("Subtitle
+    // streams other than DivX XSUB", 176) and webm (234); mov and asf take a tagged one and a .ts or MPEG-PS file any, but each reads it back as data, a video
+    // or a DVD subtitle, so no such file holds one to write back. A refusal takes the whole run down, sidecar outputs included, so every write of the file
+    // fails in ffmpeg on every requeue: each plugin stops a pass that would copy one its output refuses, naming it, and leaves a file it has nothing to write
+    // alone. clean_and_remux writes only matroska and mp4, so its mux gate counts every unnamed subtitle refused.
     const unnamedSubsRefused = (container, streams) => streams.filter((s) => unnamedSub(s) && !(container === 'nut' && Number(s.codec_tag) > 0));
     // -=-=-= codecIdNote  [all five] =-=-=-
     // mediaInfo still reads the CodecID ffmpeg cannot map, which tells the user which format such a subtitle is: ' (S_TEXT/USF)', or '' unread.
@@ -1632,7 +1632,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     const dvNeedsDvFourcc = (s) => String(doviRecord(s)?.dv_bl_signal_compatibility_id) === '0';
     // -=-=-= movLosesDvBox (+ dvLostReadBack, movDvReadBack) [all five] =-=-=-
     // Whether a write into `container` takes this video stream's Dolby Vision box away. The mov muxer (MODE_MOV) writes no dvcC/dvvC box under any fourcc
-    // (0 of 96 readable .mov outputs, jellyfin 7.1.4), so -strict unofficial does not help: an iPhone Profile 8.4 .mov remuxed into .mov reads back as
+    // (0 of 110 readable .mov outputs, jellyfin 8.1.2), so -strict unofficial does not help: an iPhone Profile 8.4 .mov remuxed into .mov reads back as
     // plain HLG HEVC. `-f mp4` is no escape, as the mp4 muxer refuses that file's mebx tracks. clean_and_remux writes only mkv or mp4, so the box survives
     // when it runs first. A fourcc-only signal (a dvhe .mov whose box is gone) counts too, as the stream still reads as Dolby Vision; movDvLossLine says
     // it holds no box. Cover art is never the subject.
@@ -1648,13 +1648,13 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         return { ...s, side_data_list: [], color_transfer: others.length && !HDR_TRANSFERS.includes(trc) ? 'smpte2084' : trc, index: -1 };
     };
     // The same once a .mov write has taken the box. An untagged copy writes a dvh1 stream as hev1 and keeps dvhe, which still reads dv (both measured on
-    // jellyfin 7.1.4).
+    // jellyfin 8.1.2).
     const movDvReadBack = (container, s) => (movLosesDvBox(container, s) ? { ...dvLostReadBack(s),
         codec_tag_string: String(s.codec_tag_string || '').toLowerCase().trim() === 'dvh1' ? 'hev1' : s.codec_tag_string } : s);
     // -=-=-= dvCopyFourcc [all five] =-=-=-
     // The fourcc an mp4/m4v -c copy must give a video to keep its Profile 5 record, or '' where its own serves or none can. The muxer carries the source fourcc
     // through a copy, and under hev1/hvc1 the record is lost (dvNeedsDvFourcc), so each takes the Dolby Vision fourcc that reads its hvcC the same way: hev1
-    // (parameter sets in-band) dvhe, hvc1 dvh1. Both kept the record and decoded on jellyfin 7.1.4, a real Profile 5 copied each way. AV1 under av01 has none:
+    // (parameter sets in-band) dvhe, hvc1 dvh1. Both kept the record and decoded on jellyfin 8.1.2, a real Profile 5 copied each way. AV1 under av01 has none:
     // dav1 keeps the record, but production ffprobe then reads the stream as codec_name=unknown (awk-ffmpeg-test's dvbox:av1-p10-fourcc row re-measures it; its
     // dav1 cell reading av1 means AV1 has a Dolby Vision fourcc too). Nothing in .mov (movLosesDvBox).
     const dvCopyFourcc = (container, s) => {
@@ -2117,7 +2117,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         // mp4 can store only a 3-letter code, so both container-aware modes write 639-2/T there. On mkv, container writes 639-2/B - what Matroska's
         // Language element is specified to hold, and what mkvmerge writes - while bcp47 writes the BCP-47 form, keeping a region/script subtag (pt-BR).
         // ffmpeg writes either into that same ISO 639-2 element and never the LanguageBCP47 one: ffprobe and MediaInfo read pt-BR back, mkvmerge reads
-        // it as por and a bare en as eng (measured 2026-11-09 on jellyfin 7.1.4 and mkvmerge 103.0). The other modes write one 3-letter form anywhere.
+        // it as por and a bare en as eng (measured on jellyfin 8.1.2 and mkvmerge 104.0, 2026-12-02). The other modes write one 3-letter form anywhere.
         if (methodTagLanguage === 'bcp47')     return c === 'mp4' ? threeLetter(false) : (canonicalRegionTag(x) || key);
         if (methodTagLanguage === 'container') return threeLetter(c !== 'mp4');
         return threeLetter(methodTagLanguage === '639-2/b');
@@ -2205,7 +2205,9 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     // deliberately absent: vc1, wmv3's successor and the one WMV-family codec mp4 can tag. Keyed on the RAW ffprobe codec_name, NEVER resolveCodecName: that
     // helper folds aac_latm->aac and pcm_*->pcm, and since plain aac and pcm_s16le mux into mp4 fine, a resolved key would miss the exact rows this table
     // exists for - aac_latm above all, the codec every DVB/broadcast capture carries. Only PROVEN failures are listed, which is what makes it fail-safe: an
-    // unlisted codec reaches ffmpeg and fails there exactly as it does today - incompleteness costs a missed diagnosis, never a wrongly-refused file.
+    // unlisted codec reaches ffmpeg and fails there exactly as it does today - incompleteness costs a missed diagnosis, never a wrongly-refused file. One row
+    // is policy, not a failure: the mp4 muxer takes FFV1 only since FFmpeg 8.0, so an older tool's remux of such an mp4 fails, and 'ffv1' stays listed by the
+    // owner's call (2026-11-19): an FFV1 stream bound for mp4 is still gated (awk-ffmpeg-test's fmtprobe MUX_POLICY_REFUSALS marks that cell).
     const MP4_UNMUXABLE = [
         // audio - "Could not find tag for codec X in stream #N, codec not currently supported in container"
         'aac_latm', 'adpcm_ima_wav', 'adpcm_ms', 'adpcm_yamaha', 'mlp', 'pcm_alaw', 'pcm_mulaw', 'pcm_u8',
@@ -2226,8 +2228,9 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     // occurs naturally only in MPEG-TS and the Real codecs in RealMedia, which is how a file can be carrying a codec neither of our two output containers
     // accepts. Blu-ray and DVD LPCM are converted instead, see PCM_LOSSLESS_REMAP. rv40 is deliberately NOT here: it is the one RealVideo generation
     // matroska implements, so it sits in the mp4-only list above, where mkv_fallback genuinely rescues it.) dfpwm, ComputerCraft's 1-bit audio, is the one
-    // whose matroska copy does not fail: from an mkv, nut or mov source with video it writes a track that reads back with no packets, and from an
-    // audio-only one a file ffprobe cannot open at all ("End of file"; both measured on 7.1.4; an AVI source carries it at the AVI demuxer's wrong rate).
+    // whose matroska copy does not fail: from an mkv or nut source with video it writes a track that reads back with no packets, from a .mov with video a
+    // whole one (so a .mov's dfpwm is refused although matroska would carry it), and from an audio-only one a file ffprobe cannot open at all ("End of
+    // file"; measured on 8.1.2, the .mov case on 7.1.4 too; an AVI source carries it at the AVI demuxer's wrong rate).
     // A write-back plugin's -c copy of an mkv already holding dfpwm empties that track just as silently - accepted, as no video tool writes it.
     const UNMUXABLE_ANYWHERE = ['ac4', 'adpcm_ima_qt', 'atrac3', 'cook', 'dfpwm', 'nellymoser', 'ra_288', 'rv10', 'rv20', 'rv30', 's302m', 'sipr'];
     // Refused by MATROSKA but muxable into mp4 - the mirror of MP4_UNMUXABLE, measured the same way. Deliberately SHORTER than the mp4 half: only a codec
@@ -2248,7 +2251,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     // than a conversion we are choosing: re-muxing mp4 -> mp4 emits the flag and preserves it instead of overriding the user's container.
     const MP4_STRICT_GATED = ['truehd'];
     // PCM a target refuses only for its byte order, signedness, sample layout, sample size or disc framing, and the PCM codec it is converted to instead,
-    // losing nothing: the decoded samples came out md5-identical (jellyfin 7.1.4) for Blu-ray LPCM 5.1 at 16 and 24 bits and DVD LPCM at 16 and 24 bits, into
+    // losing nothing: the decoded samples came out md5-identical (jellyfin 8.1.2) for Blu-ray LPCM 5.1 at 16 and 24 bits and DVD LPCM at 16 and 24 bits, into
     // mkv and mp4 alike, for unsigned PCM at 16, 24 and 32 bits and 8- to 32-bit planar PCM into mkv and mp4, and for QuickTime 8-bit 'twos', the big-endian
     // floats and big-endian 64-bit PCM into mkv. Neither container stores any of these as they are, except that mp4 stores the big-endian floats, so those are
     // converted only into mkv, and refuses 64-bit PCM outright, so the gate meets pcm_s64be first on an mp4 target (MP4_UNMUXABLE) and its conversion only ever
@@ -2283,7 +2286,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     // ====== END AUDIO / VIDEO CODEC x CONTAINER MUXABILITY ======
 
     // Codec names dropped as data streams even when codec_type is not 'data': ffmpeg's generic 'data', and bin_data, where ARIB captions land (no
-    // libaribb24 in the build). tmcd guards a probe that names a QuickTime/mp4 timecode track by its tag: ffprobe 7.1.4 reports one as codec_name 'unknown'
+    // libaribb24 in the build). tmcd guards a probe that names a QuickTime/mp4 timecode track by its tag: ffprobe 8.1.2 reports one as codec_name 'unknown'
     // with codec_type 'data', so the type test removes it and this entry never matches on the production probe.
     const DATA_CODECS = ['data', 'bin_data', 'tmcd'];
 
@@ -2607,14 +2610,14 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     // -=-=-= fileHasBytes  [clean_and_remux, sub_worker] =-=-=-
     // Is ANYTHING at a sidecar's name? The first of two questions both plugins ask before a destructive step - clean_and_remux drops an embedded subtitle
     // only because a sidecar is supposed to hold it, and sub_worker strips one for the same reason. Zero bytes counts as ABSENT: a killed export leaves
-    // one (measured on 7.1.4 - a small srt is still fully buffered when the run dies), and trusting it strips the only copy. Any stat failure is absent
+    // one (measured on 8.1.2 - a small srt is still fully buffered when the run dies), and trusting it strips the only copy. Any stat failure is absent
     // too, so a permission error re-extracts rather than silently dropping. Whether what IS there holds the whole subtitle is the second question, and
     // size cannot answer it (a byte-truncated raw .sup reads as valid - measured): see the subtitle cue span section. Shared so a refinement cannot land
     // on one plugin's copy and leave the other answering differently about the same file.
     const fileHasBytes = (p) => { try { return fs.statSync(p).size > 0; } catch (e) { return false; } };
     // -=-=-= isSymlinkAt  [clean_and_remux, sub_worker] =-=-=-
     // Is the entry at a sidecar's library name a symbolic link? Asked before either question above, because both plugins write a sidecar as an extra output
-    // of Tdarr's ffmpeg run and ffmpeg opens an output THROUGH a link (no O_NOFOLLOW - verified on 7.1.4): one planted at the predictable name, pointing at
+    // of Tdarr's ffmpeg run and ffmpeg opens an output THROUGH a link (no O_NOFOLLOW - verified on 8.1.2): one planted at the predictable name, pointing at
     // a file that does not exist, has the export create that file wherever the link points, as the Tdarr user, holding bytes the media supplier chose.
     // existsSync and stat follow the link, so a dangling one reads as absent - hence lstat. A link found here is refused, never followed or deleted: the
     // name is ours, so a link at it was planted. Only the pre-planted link is closed; one created between the plugin returning and ffmpeg's open() is not.
@@ -2665,15 +2668,16 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     // The subtitle inside a styled .mks bundle, decoded to ASS by ffmpeg into a private temp dir at the times the bundle stores (-copyts: ffmpeg otherwise
     // moves an input back by the start it reads, a bundle's first cue's time wherever it reads one - read so, a complete bundle whose first cue is late
     // reads as ending that much short of its stream), and the codec of each font attachment ffmpeg's input listing names ("Stream #0:1:
-    // Attachment: ttf", measured on 7.1.4; 8.x appends ", start S" on a stream that starts after 0). { state: 'ok', buf, fonts }, or { state:
-    // 'unreadable', opened } when ffmpeg RAN and could not decode it - opened when it got as far as listing the input ("Input #0"), as a bundle does
-    // whose subtitle is not UTF-8 (decode exit 69), and not for what an interrupted export leaves: killed mid-write it ends "File ended prematurely",
-    // and a run whose OTHER output failed at write_header leaves a header with no cluster ("End of file"), both measured on 7.1.4 - or { state:
-    // 'unknown' } when it could not be judged (gone, or not a regular file - ffmpeg blocks on a FIFO's -i until the timeout -, no temp dir, a spawn
-    // error or timeout, a read-out over the cap), where every caller keeps the answer it had before it could look. Whenever ffmpeg ran, each also
-    // carries `start`: the start in seconds ffmpeg read off the bundle, from the input's own "  Duration: ..., start: S" line, which an import adds
-    // back (-itsoffset). ffmpeg reads one only where it reads packets to name a stream - a font under a mimetype it cannot name (font/ttf); under one
-    // it names (ttf) it prints none and moves nothing, read as 0 (both measured on 8.1.2).
+    // Attachment: ttf", measured on 8.1.2; 8.x appends ", start S" on a stream that starts after 0). { state: 'ok', buf, fonts }, or { state: 'unreadable',
+    // opened } when ffmpeg RAN and could not decode it - opened when it got as far as listing the input ("Input #0"), as a bundle does whose subtitle is not
+    // UTF-8 (decode exit 69), and not for a bundle an interrupted export cut short before its cluster data, which never opens: 0 bytes exits 183, a cut inside
+    // the header elements 251 ("File ended prematurely"), a cut at 40 bytes or exactly at the first Cluster 187 ("End of file"; so does the header with no
+    // cluster a run whose OTHER output failed at write_header leaves, on 7.1.4), while a bundle cut inside its cluster data opens with the cues before the cut,
+    // exit 0 (all measured on 8.1.2 bar the write_header case) - or { state: 'unknown' } when it could not be judged (gone, or not a regular file - ffmpeg
+    // blocks on a FIFO's -i until the timeout -, no temp dir, a spawn error or timeout, a read-out over the cap), where every caller keeps the answer it had
+    // before it could look. Whenever ffmpeg ran, each also carries `start`: the start in seconds ffmpeg read off the bundle, from the input's own "  Duration:
+    // ..., start: S" line, which an import adds back (-itsoffset). ffmpeg reads one only where it reads packets to name a stream - a font under a mimetype it
+    // cannot name (font/ttf); under one it names (ttf) it prints none and moves nothing, read as 0 (both measured on 8.1.2).
     const readBundleSubtitle = (p) => {
         let dir = '';
         try { dir = fs.mkdtempSync(path.join(require('os').tmpdir(), 'awk_subbundle_')); } catch (e) { return { state: 'unknown' }; }
@@ -3228,7 +3232,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     };
     // -=-=-= MOV_HANDLER_MAX_BYTES / movHandlerGrows / cutName / movNameCut / handlerNameFor  [all five] =-=-=-
     // mov stores the handler as a Pascal string, and ffmpeg's reader compares its length byte as a plain char (mov.c mov_read_hdlr), signed on x86 and Apple
-    // arm64: from 128 bytes up it reads the length byte back as part of the name (measured on jellyfin-ffmpeg 7.1.4, Mac arm64), so such a name grows by a byte
+    // arm64: from 128 bytes up it reads the length byte back as part of the name (measured on jellyfin-ffmpeg 8.1.2, Mac arm64), so such a name grows by a byte
     // on every remux, and from 256 the length wraps. 127 is the bound every node shares, so a mov handler is cut there (movNameCut) and the full title goes
     // into udta/name beside it when that box takes it (titleBoxTakes). mp4, m4v and m4a write a C string, which has no such limit.
     const MOV_HANDLER_MAX_BYTES = 127;
@@ -3695,7 +3699,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     // channelLabel alone reads the LFE only at 3-4 channels, so it names 7.0 '6.1', 6.0 '5.1', 4.1 '5.0' and octagonal '7.1' - it stays as it is because
     // audio_clean names downmix TARGETS with it, where a 6ch result is 5.1. Read in order:
     // - ffprobe's numeric names (7.0, 6.0(front), 4.1, 5.1(side), 5.1.2, 7.1.4, 7.2.3, 22.2) as-is, when their digits add up to the channel count;
-    // - its other named layouts, mapped to the same form (NAMED_LAYOUT_LABEL, from `ffmpeg -layouts` on jellyfin-ffmpeg 7.1.4);
+    // - its other named layouts, mapped to the same form (NAMED_LAYOUT_LABEL, from `ffmpeg -layouts` on jellyfin-ffmpeg 8.1.2);
     // - a verbose ffprobe/mediaInfo listing, counted: LFE/LFE2 are the LFE digit, T-prefixed (top) and Vh (vertical height) channels the height digit.
     //   ffprobe wraps a custom layout as 'N channels (FL+FR+...)', so the wrapper is stripped first or its words count as channels (9.0 for a 5.0.4);
     // - with no layout at all 7.0 cannot be told from 6.1, so a title that already names a layout of the right size is kept, and only an unnamed track
@@ -3756,7 +3760,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     // silently dropped by the muxer. captions is the SDH synonym of hearing_impaired (which persists in both containers), so hearing_impaired is promoted
     // in its place; a role with no storable flag is skipped - its title keyword still drives the classifiers, summary and sort order, so nothing is lost
     // but a non-persisting write. The set lists only flags with no storable target: lyrics/karaoke/clean_effects (neither container - clean_effects
-    // measured on jellyfin-ffmpeg 7.1.4, `+clean_effects` reads back 0 from both, which is why its title label is the role's only durable carrier),
+    // measured on jellyfin-ffmpeg 8.1.2, `+clean_effects` reads back 0 from both, which is why its title label is the role's only durable carrier),
     // original (mp4 only). `keys` narrows the roles considered; by default every role the stream carries.
     const unstorableDisp = { mkv: new Set(['lyrics', 'karaoke', 'clean_effects']), mp4: new Set(['original', 'lyrics', 'karaoke', 'clean_effects']) };
     const promoteTarget = (key) => (key === 'captions' ? 'hearing_impaired' : key);   // canonicalise the SDH synonym to the container-portable flag
@@ -3785,7 +3789,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     // the title tag, a 'title' SimpleTag was written over the Name, and read as the Name alone, an mp4 lost the role only a 'TITLE-<lang>' gave (measured).
     const sourceTitleOf = (s, c = dstContainer) => ((c === 'mp4' || titleTagInNamePlace(s)) && trackNameBesideTitleTag(s)) || s.tags?.title
         || mediaTitleFor(s) || '';
-    // A track's descriptions, ffprobe's and mediaInfo's. mp4 keeps neither (measured 2026-11-09 on jellyfin 7.1.4: an mkv DESCRIPTION is gone after a copy
+    // A track's descriptions, ffprobe's and mediaInfo's. mp4 keeps neither (measured on jellyfin 8.1.2, 2026-12-02: an mkv DESCRIPTION is gone after a copy
     // into mp4), so on an mp4 target a role only a description gives is a cleared one (clearedOnlyRoles), as a sidecar's is (handlerOnlyDisp).
     const descriptionsOf = (s) => [getTagCI(s.tags, 'description'), mediaInfoText(getTagCI(mediaInfoFor(s)?.extra, 'description'))];
     // The text a track's role still lives in once this command runs: the title it WRITES, never the source's (a busy-title clear removes that on the same
@@ -3888,9 +3892,9 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     };
     // Whether a subtitle track holds no event, by its statistics tags: a NUMBER_OF_FRAMES of 0 (mkvmerge, mkvpropedit), or where none is written a zero
     // DURATION (ffmpeg writes DURATION alone, afresh on every mux). Asked before the export because no placement answers it for a bundle: the Matroska
-    // file of an event-less ASS is never 0 bytes (952 bytes, 774 kB with a font, on 7.1.4), and ffmpeg cannot open it ("End of file"). A zero is safe to
-    // trust although ffmpeg copies NUMBER_OF_FRAMES verbatim: a copied count is its source track's, and a track made from an empty one is empty too. A
-    // track carrying neither tag is bundled as before.
+    // file of an event-less ASS is never 0 bytes (955 bytes, 774 kB with a font, on jellyfin-ffmpeg 8.1.2), and ffmpeg cannot open it ("End of file"). A zero
+    // is safe to trust although ffmpeg copies NUMBER_OF_FRAMES verbatim: a copied count is its source track's, and a track made from an empty one is empty too.
+    // A track carrying neither tag is bundled as before.
     const subtitleTrackEmpty = (s) => {
         const frames = statisticsTag(s, 'NUMBER_OF_FRAMES');
         if (frames) return frames === '0';
@@ -4561,7 +4565,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
             // A stream ffmpeg cannot identify (ffprobe omits codec_type - an MPEG-TS private-section PID, stream_type 0x05, as DVB recordings carry) cannot be
             // copied at all: ffmpeg refuses to map it ("Cannot map stream ... unsupported type"), so keeping it fails every remux of the file in any container.
             // The "never remove what we can't identify" rule (attachmentKind) yields here as it does for an attachment mp4 cannot carry. Measured on
-            // jellyfin-ffmpeg 7.1.4: `-map 0` exits 234 on such a file, `-map 0 -map -0:N` exits 0.
+            // jellyfin-ffmpeg 8.1.2: `-map 0` exits 234 on such a file, `-map 0 -map -0:N` exits 0.
             if (!['video', 'audio', 'subtitle', 'attachment', 'data'].includes(ffstreamType)) {
                 workDone += `☐${streamTag(ffstream.index)} Remove a stream ffmpeg cannot identify - it cannot be copied`
                     + ` (${ffstreamType || 'unknown'}-${ffstreamCodec || 'none'})\n`;
@@ -5100,7 +5104,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
                     overlay(ffstream.index, { codec_name: pcmTarget, ...(rate > 0 ? { bit_rate: String(rate) } : {}) });
                     convert = true;
                 }
-                // The mp4 muxer stores MPEG-1 Layer II under the MPEG-1 audio object type, which the next pass reads back as mp3 (jellyfin 7.1.4).
+                // The mp4 muxer stores MPEG-1 Layer II under the MPEG-1 audio object type, which the next pass reads back as mp3 (jellyfin 8.1.2).
                 if (dstContainer === 'mp4' && ffstreamCodec === 'mp2') overlay(ffstream.index, { codec_name: 'mp3' });
 
             } else if(ffstreamType === 'video') {

@@ -46,7 +46,7 @@ const details = () => ({
                 Embedded closed captions are why this plugin goes before video_clean: re-encoding the video is the one thing that can destroy them. Extract
                 with remove_source stops the file in a library that writes its output to another folder (folder-to-folder), since the sidecars would land
                 beside the source, where the output never sees them.`,
-    Version: '3.999.140',
+    Version: '3.999.141',
     Tags: 'pre-processing,post-processing,ffmpeg,subtitle only,configurable',
     Inputs: [
         {
@@ -544,7 +544,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     // video stream - so a dispositionless mjpeg/jpeg2000 video stream reads as real video, the fail-safe direction. nb_frames cannot substitute for the
     // disposition test: in mkv it is N/A for real MJPEG video AND for cover art. A Matroska image attachment that a plain -map 0 -c copy has written out as a
     // one-frame video track carries no flag, and in mjpeg no image codec either, but it keeps the attachment's filename and mimetype tags (image/jpeg,
-    // image/png; measured 2026-10-23 on jellyfin 7.1.4). No real video track carries an image mimetype, so the mimetype clause names it cover art.
+    // image/png; measured 2026-12-02 on jellyfin 8.1.2). No real video track carries an image mimetype, so the mimetype clause names it cover art.
     const IMAGE_CODECS = ['png', 'apng', 'gif', 'bmp', 'webp', 'tiff', 'qoi'];
     const COVER_FLAGS = ['attached_pic', 'still_image', 'timed_thumbnails'];
     // Reads ffprobe fields only - the raw flags, on a video stream as dispositionTypes scopes them, never hasDisposition, whose
@@ -641,7 +641,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     const isMp4Family = (container) => ['mp4', 'm4v', 'mov', 'm4a'].includes(String(container || '').toLowerCase());
     // -=-=-= MP4_NATIVE_TAGS (+ MP4_REGENERATED_TAGS) [all five] =-=-=-
     // The global tags the mov muxer stores WITHOUT use_metadata_tags - as iTunes atoms in mp4/m4v/m4a, as QuickTime udta strings in mov - measured on jellyfin
-    // 7.1.4 by writing each and reading it back (awk-ffmpeg-test's fmtprobe tag:native re-measures it per node). A flagless mux drops every other key.
+    // 8.1.2 by writing each and reading it back (awk-ffmpeg-test's fmtprobe tag:native re-measures it per node). A flagless mux drops every other key.
     const MP4_NATIVE_TAGS = {
         mp4: ['title', 'artist', 'album_artist', 'composer', 'album', 'date', 'comment', 'genre', 'copyright', 'grouping', 'lyrics', 'description', 'synopsis',
             'show', 'episode_id', 'network', 'keywords', 'track', 'disc', 'compilation', 'gapless_playback', 'hd_video', 'media_type', 'episode_sort',
@@ -654,7 +654,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     // Whether an mp4-family output needs `-movflags use_metadata_tags`, and what a mux without it leaves behind. The flag is the ONLY way such a file keeps a
     // custom global key, but it is not free: the muxer then writes EVERY global tag as a QuickTime mdta key instead of its native form, which iTunes-style
     // readers (mutagen, so Picard and beets) and Apple's own players cannot read while ffprobe still shows every tag, and mp4/m4v/m4a lose their covr cover
-    // art - ffmpeg cannot write covr beside mdta keys (measured 2026-10-01, jellyfin 7.1.4). So it is set only when the output will carry an awk_* marker, the
+    // art - ffmpeg cannot write covr beside mdta keys (measured 2026-12-02, jellyfin 8.1.2). So it is set only when the output will carry an awk_* marker, the
     // one tag whose loss makes a sibling redo its work; otherwise the native tags keep their readable form and any other custom key is dropped (`dropped`).
     // A `normalize-` awk_video fence is no such marker: normalize fires only on a mismatch its own encode removes, so video_clean writes none into the mp4
     // family, and one an earlier version wrote lapses on the next flagless mux. `writes` holds the global keys this run sets (an empty value clears one);
@@ -687,8 +687,8 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     // A cover the mp4/mov muxer stores as an iTunes covr atom rather than as a track: a video stream whose ONLY disposition is attached_pic, the muxer's own
     // test - one with another flag beside it (attached_pic+default) is written as a one-frame video track instead, in mov too, and read back as plain video.
     // The mov demuxer reports a covr cover after every track, the chapter and tmcd tracks the muxer writes included, wherever it was mapped; ffmpeg writes the
-    // atom after every track, and only a file whose udta precedes its tracks (another tool's layout) reports its cover first. Measured 2026-10-23 on jellyfin
-    // 7.1.4 in mp4, m4v (the ipod muxer and -f mp4) and mov, with one cover and two.
+    // atom after every track, and only a file whose udta precedes its tracks (another tool's layout) reports its cover first. Measured 2026-12-02 on jellyfin
+    // 8.1.2 in mp4, m4v (the ipod muxer and -f mp4) and mov, with one cover and two.
     const isMp4Cover = (s) => codecTypeOf(s) === 'video' && s.disposition?.attached_pic === 1
         && Object.entries(s.disposition).every(([k, v]) => k === 'attached_pic' || v !== 1);
     // The covers among `kept` (the streams a plugin maps into the output) the container will not store: every one in mov (the QuickTime flavour writes no covr
@@ -727,7 +727,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     // stream (bin_data, one sample per chapter) under its fourcc - 'text' where ffmpeg wrote it, 'tx3g' where GPAC/MP4Box did - and the mp4/mov muxer writes
     // the chapters back as a fresh 'text' track of that shape on every -c copy. So no remux into the mp4 family removes it, and mapping it is worse:
     // mp4/m4v/m4a write the copy as a second, junk 'gpmd' data track (one more each pass), and mov refuses it ("Tag text incompatible with output codec id",
-    // exit 183) - measured for both fourccs on jellyfin 7.1.4, 2026-10-22. Every plugin writing an mp4-family output leaves it unmapped, and clean_and_remux
+    // exit 183) - measured for both fourccs on jellyfin 8.1.2, 2026-12-02. Every plugin writing an mp4-family output leaves it unmapped, and clean_and_remux
     // never counts that as work (a removal the muxer undoes emits the same preset every pass, which Tdarr errors); its remux into Matroska removes it like any
     // data stream, Matroska carrying the chapters natively. The fourcc list stays closed: every other data track is left to the plugin's data rule (the other
     // four copy it; clean_and_remux removes it), and a 'tx3g' track no chapter reference names is demuxed as a mov_text subtitle, not as data. The demuxer is
@@ -747,7 +747,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         return num > 0 && den > 0 ? Math.floor((num + Math.floor(den / 2)) / den) : 0;
     };
     // -=-=-= isTmcdTrack (+ mp4GlobalTimecodeKey, MP4_TIMECODE, mp4TimecodeAccepted, mp4VideoTimecode, mp4TimedVideo) [all five] =-=-=-
-    // A tmcd timecode track. Every rule below measured 2026-10-23 on jellyfin 7.1.4; awk-ffmpeg-test's fmtprobe create:tmcd* rows re-measure them.
+    // A tmcd timecode track. Every rule below measured 2026-12-02 on jellyfin 8.1.2; awk-ffmpeg-test's fmtprobe create:tmcd* rows re-measure them.
     const isTmcdTrack = (s) => codecTypeOf(s) === 'data' && String(s.codec_tag_string || '').toLowerCase() === 'tmcd';
     const mp4GlobalTimecodeKey = () => Object.keys(file?.ffProbeData?.format?.tags || {}).find((k) => k.toLowerCase() === 'timecode');
     // A timecode as libavutil's av_timecode_init_from_string parses it, sscanf "%d:%d:%d%c%d": blanks may lead each number and a sign may lead it, no field is
@@ -774,7 +774,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     // A video the muxer cannot time a tmcd for: above 255 fps it still creates the track, then refuses it at the trailer ("fps 300 is too large", exit 234), so
     // the file errors on every requeue. Judged on a stream as the output writes it (a copy at its avg_frame_rate, an encode at the rate it writes or, marked
     // rateUpTo, the most it can); a rateUpTo encode may run slower than that bound (video_clean's encodeRateUpTo says why), and the remedy applies all the
-    // same, because a missing one fails the mux where a needless one only loses a timecode. Measured 2026-10-23 on jellyfin 7.1.4 in mp4, mov and -f mp4: 255/1
+    // same, because a missing one fails the mux where a needless one only loses a timecode. Measured 2026-12-02 on jellyfin 8.1.2 in mp4, mov and -f mp4: 255/1
     // and 1277/5 write a tmcd, 511/2, 256/1 and 300/1 fail (fmtprobe create:tmcd-fps re-measures it).
     const mp4OverfastVideo = (v) => codecTypeOf(v) === 'video' && mp4TimecodeAccepted(mp4VideoTimecode(v), v.avg_frame_rate, Infinity)
         && mp4TimecodeFps(v.avg_frame_rate) > MP4_TMCD_MAX_FPS;
@@ -838,7 +838,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     // next Input streams line: a chapter track (data, bin_data, 'text') when the file has chapters but no source chapter track (isMp4ChapterTrack), and a tmcd
     // (data, no codec name, 'tmcd') for each one mp4TimecodeCount counts in `kept` beyond the source tmcds it rebuilds. Index -1, so no mediaInfo track joins
     // either. mp4 and mov write both, as do .m4v and .m4a under the -f mp4 outputMuxerArg forces (the ipod muxer an .m4v selects by extension writes no tmcd),
-    // and a copied tmcd (mov) stops the muxer writing any. Measured 2026-10-23 on jellyfin 7.1.4 and mediainfo.js 0.2.0; awk-ffmpeg-test's fmtprobe create:*
+    // and a copied tmcd (mov) stops the muxer writing any. Measured 2026-12-02 on jellyfin 8.1.2 and mediainfo.js 0.2.0; awk-ffmpeg-test's fmtprobe create:*
     // and miprobe mi:menu* rows re-measure it. Summary only: nothing is mapped or counted as work.
     const mp4CreatedTracks = (container, kept) => {
         if (!isMp4Family(container)) return [];
@@ -899,7 +899,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     // The dispositions an output is read back with, as its Expected results line shows them: `list` is the line's items in output order, `streamOf` reads an
     // item's stream, `withStream` makes an item of a changed copy, and `manual` is carriesDisposition's answer. Summary only - no plugin overrides these flags,
     // and only an audio or subtitle token prints a default one. ffmpeg and the mov muxer change flags no plugin asks for, each rule beside the code that
-    // applies it (measured 2026-10-23 on jellyfin 7.1.4; the FFmpeg 7.1 source agrees - fftools set_dispositions, movenc enable_tracks).
+    // applies it (measured 2026-12-02 on jellyfin 8.1.2; the FFmpeg 8.1 source agrees - fftools set_dispositions, movenc enable_tracks).
     const readBackDispositions = (container, list, manual, streamOf = (x) => x, withStream = (x, s) => s, restated = new Set()) => {
         const mp4 = isMp4Family(container);
         if (!mp4 && !isMatroskaFamily(container)) return list;
@@ -920,7 +920,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
             if (pick) out[out.indexOf(pick)] = flagged(pick, { default: 1 });
         }
         // A .webm stores default and forced on every track and, on a subtitle, one WebVTT kind as its codec (D_WEBVTT/CAPTIONS, else DESCRIPTIONS, else
-        // METADATA): every other flag reads back 0, and of two kinds the first alone (measured 2026-11-14 on jellyfin 7.1.4, each flag written on video,
+        // METADATA): every other flag reads back 0, and of two kinds the first alone (measured 2026-12-02 on jellyfin 8.1.2, each flag written on video,
         // audio and a webvtt subtitle and copied once more).
         if (String(container || '').toLowerCase() === 'webm') {
             return out.map((x) => {
@@ -941,10 +941,10 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         // The mov muxer writes every video stream but a cover as an ordinary track, read back with no attached_pic, still_image or timed_thumbnails flag
         // (attached_pic+default, attached_pic+timed_thumbnails - a QuickTime chapter-image track - still_image and timed_thumbnails alike, in mjpeg and png),
         // so there only an image codec still reads as cover art. It stores no original flag either: a copied one and a +original write both read back 0
-        // (audio and subtitle, mp4, m4v and mov; measured 2026-11-09 on jellyfin 7.1.4), so the role survives only as a title keyword. A .mov, which the mov
+        // (audio and subtitle, mp4, m4v and mov; measured 2026-12-02 on jellyfin 8.1.2), so the role survives only as a title keyword. A .mov, which the mov
         // muxer writes (no -f mp4), stores no role flag at all, since only its MP4 mode writes the box that carries them: forced, comment, hearing_impaired,
         // captions, visual_impaired, descriptions and dub written on audio and subtitle read back 0 from .mov, and 1 from .mp4 and from .m4v and .m4a under
-        // -f mp4 (measured 2026-11-14 on jellyfin 7.1.4).
+        // -f mp4 (measured 2026-12-02 on jellyfin 8.1.2).
         const lost = String(container || '').toLowerCase() === 'mov' ? MOV_UNSTORED_ROLES : ['original'];
         return out.map((x) => {
             const d = streamOf(x).disposition || {};
@@ -1066,14 +1066,14 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     // `track` says it was one already) and `dropped` carry the reason, and `leaveOut` is every input stream the map must leave out. No ownership test on the
     // folder: on a CIFS or root-squashed NFS cache every file reads as the mount's owner, and a retry may resume on another node; lstat refuses a symlink, and
     // anyone who can write the work directory can already replace the cache file Tdarr promotes. .webm stores no attachments (its muxer ignores -attach), and
-    // its muxer refuses an image track (only VP8/VP9/AV1 video; exit 234, jellyfin 7.1.4), so there every cover is dropped.
+    // its muxer refuses an image track (only VP8/VP9/AV1 video; exit 234, jellyfin 8.1.2), so there every cover is dropped.
     const stageMatroskaCovers = (container, covers, inputPath, otherArgs, streams) => {
         const path = require('path');
         const fs = require('fs');
         const res = { kept: [], dropped: [], asTrack: [], leaveOut: [] };
         // An attached picture that does not parse as its mimetype's codec (a PNG or WebP labelled image/jpeg, a truncated JPEG)
         // probes at 0x0, and copied as a track it takes the whole Matroska mux down ('dimensions not set', exit 234; measured
-        // 2026-11-09 on jellyfin 7.1.4), so only one with dimensions can stay a track; the other is dropped for that reason. A
+        // 2026-12-02 on jellyfin 8.1.2), so only one with dimensions can stay a track; the other is dropped for that reason. A
         // cover in a codec Matroska stores no track of (COVER_TRACK_CODECS) is dropped too, its line naming both reasons.
         const fail = (it, why, detail = '') => {
             const codec = codecNameOf(it.s);
@@ -1129,7 +1129,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
             + kept.map((it) => `${at(it)} "mimetype=${escMeta(it.mime)}"${it.title ? `${at(it)} "title=${escMeta(it.title)}"` : ''}`).join('')
             + kept.map((it) => `${at(it)} "filename=${escMeta(it.name)}"`).join('');
     };
-    // A kept cover as the next pass reads it back. Measured 2026-10-24 on jellyfin 7.1.4 (jpeg, png, gif and tiff; fonts before, between and after it; one
+    // A kept cover as the next pass reads it back. Measured 2026-12-02 on jellyfin 8.1.2 (jpeg, png, gif and tiff; fonts before, between and after it; one
     // cover and two; mkvmerge- and mkvpropedit-written): its picture comes back byte-identical, with its filename, mimetype and description as escMeta writes
     // them (a double quote becomes ', a backslash /, <io> (io), a control character a space - the keep line names a changed one), read back as attached_pic
     // after every track and every copied attachment, in -attach order.
@@ -1147,7 +1147,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     };
     // Where Matroska reads a cover copied as a track (stageMatroskaCovers' asTrack) back: after the tracks ahead of it in the command and before every
     // attachment, since the demuxer reports every track first - so an attached one that -map 0 copies from among the attachments comes back ahead of them
-    // (measured 2026-11-09 on jellyfin 7.1.4: font then cover in, cover then font out). `list` is an Expected results list in command order.
+    // (measured 2026-12-02 on jellyfin 8.1.2: font then cover in, cover then font out). `list` is an Expected results list in command order.
     const coverTracksAsRead = (list, asTrack, streamOf = (x) => x) => {
         const moved = new Set(asTrack.map((d) => d.s.index));
         const out = [];
@@ -1170,13 +1170,13 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     // ===== SHARED [audio_clean, stream_ordering, sub_worker, video_clean]: mp4 uncopyable streams =====
     // -=-=-= isUnidentifiedStream / mp4UncopyableStreams (+ mp4LostData, mp4UncopyableLog)  [audio_clean, stream_ordering, sub_worker, video_clean] =-=-=-
     // A stream ffmpeg cannot identify at all: ffprobe omits its codec_type (an MPEG-TS private-section PID, stream_type 0x05, as DVB recordings carry), and
-    // ffmpeg refuses any map of it, -map 0 included ("Cannot map stream ... unsupported type", exit 234 on jellyfin 7.1.4; -map 0 -map -0:N exits 0), so a
+    // ffmpeg refuses any map of it, -map 0 included ("Cannot map stream ... unsupported type", exit 234 on jellyfin 8.1.2; -map 0 -map -0:N exits 0), so a
     // remux keeping it fails on every requeue, in any container. clean_and_remux removes it; a run without that meets it here.
     const isUnidentifiedStream = (s) => !['video', 'audio', 'subtitle', 'attachment', 'data'].includes(codecTypeOf(s));
     // The streams a -c copy cannot carry as they are, which each remux here leaves out of its map: in every container a stream ffmpeg cannot identify,
     // and two data streams of the mp4 family. One is a stream ffprobe names no codec for (UNNAMED_CODECS, defined further down but set before any call
     // reaches this) - in practice a camera's tmcd timecode track - in mp4/m4v/m4a: the mp4 muxer refuses it outright ("Could not find tag for codec
-    // none", exit 234 on jellyfin 7.1.4) and takes the whole command down, so a -map 0 copy of such a file fails on every requeue. Its timecode
+    // none", exit 234 on jellyfin 8.1.2) and takes the whole command down, so a -map 0 copy of such a file fails on every requeue. Its timecode
     // survives where the muxer rebuilds it (isMp4RebuiltTimecode). mov copies the track as-is and is left alone. The other is the chapter track, in mov
     // too, which the muxer always rebuilds from the chapters (see isMp4ChapterTrack). clean_and_remux removes every such stream the muxer would not put
     // back, so in the designed stack only a run without it meets a lost one. The log line names each stream left out and says what carries over.
@@ -1232,7 +1232,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         + ' (clean_and_remux does that, or names any codec neither container stores)\n';
     // -=-=-= CONTAINER_REFUSES_COPY (+ containerRefusesCopy, copyRefusedSkipLine)  [audio_clean, stream_ordering, sub_worker, video_clean] =-=-=-
     // The cells where even a STREAM COPY back into the same container is refused: the muxer has no way to store the codec at all, so it refuses at header
-    // write whatever tag the stream carries (measured on jellyfin-ffmpeg 7.1.4, 2026-10-12; .wtv and .mxf 2026-11-14). Only another tool writes such a
+    // write whatever tag the stream carries (measured on jellyfin-ffmpeg 8.1.2, 2026-12-02). Only another tool writes such a
     // file - an AV1 .mov the mp4 muxer wrote, say - and a copy of its video back fails it on every requeue with nothing but ffmpeg's message (exit 234;
     // 255 from .wtv and .mxf). H.264 is no .wtv cell: a .wtv's own H.264 copies back whole, and only an avcC stream from another container is refused.
     // video_clean's CONTAINER_REFUSES_VIDEO holds these cells and more that fail only an ENCODE: avi/asf/wmv write whatever fourcc the stream carries, so an
@@ -1548,20 +1548,20 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     // ===== SHARED [audio_clean, clean_and_remux, stream_ordering, sub_worker, video_clean]: unnamed subtitle codec =====
     // -=-=-= UNNAMED_CODECS / unnamedSub  [all five] =-=-=-
     // A subtitle stream ffmpeg cannot name, which ffprobe's JSON gives no codec_name ('' here; other writers print 'unknown' or 'none'): a Matroska CodecID
-    // this build maps to no codec - mkvmerge's WebVTT (S_TEXT/WEBVTT, common in web-sourced files, which neither jellyfin-ffmpeg 7.1.4 nor mainline 9.0.2
+    // this build maps to no codec - mkvmerge's WebVTT (S_TEXT/WEBVTT, common in web-sourced files, which neither jellyfin-ffmpeg 8.1.2 nor mainline 9.0.2
     // reads) above all, and S_TEXT/USF, S_KATE and S_IMAGE/BMP measured - an AVI txts stream ffmpeg cannot identify, or a NUT subtitle whose tag it does not
     // know. mp4 and mov give an unknown subtitle sample entry no subtitle type at all (it probes as data).
     const UNNAMED_CODECS = ['', 'unknown', 'none'];
     const unnamedSub = (s) => codecTypeOf(s) === 'subtitle' && UNNAMED_CODECS.includes(codecNameOf(s));
     // -=-=-= unnamedSubsRefused  [all five] =-=-=-
-    // The unnamed subtitles in `streams` a copy into `container` fails on (measured on jellyfin-ffmpeg 7.1.4, all six kinds above into every muxer the
+    // The unnamed subtitles in `streams` a copy into `container` fails on (measured on jellyfin-ffmpeg 8.1.2, all six kinds above into every muxer the
     // plugins write). Only the nut muxer keeps one: it writes the stream's own tag back, so a NUT subtitle with a tag ffmpeg does not know copies NUT -> NUT
     // and reads back the same, while one with no tag - every Matroska and AVI one - is refused ("No codec tag defined", exit 234). matroska refuses every
-    // one ("Subtitle codec 0 is not supported", exit 178), as do mp4 ("Could not find tag for codec none", 234), avi ("Subtitle streams other than DivX
-    // XSUB", 176) and webm (234); mov and asf take a tagged one and a .ts or MPEG-PS file any, but each reads it back as data, a video or a DVD subtitle, so
-    // no such file holds one to write back. A refusal takes the whole run down, sidecar outputs included, so every write of the file fails in ffmpeg on every
-    // requeue: each plugin stops a pass that would copy one its output refuses, naming it, and leaves a file it has nothing to write alone. clean_and_remux
-    // writes only matroska and mp4, so its mux gate counts every unnamed subtitle refused.
+    // one ("Subtitle codec none (0) is not supported", exit 178 on macOS, 218 on Linux), as do mp4 ("Could not find tag for codec none", 234), avi ("Subtitle
+    // streams other than DivX XSUB", 176) and webm (234); mov and asf take a tagged one and a .ts or MPEG-PS file any, but each reads it back as data, a video
+    // or a DVD subtitle, so no such file holds one to write back. A refusal takes the whole run down, sidecar outputs included, so every write of the file
+    // fails in ffmpeg on every requeue: each plugin stops a pass that would copy one its output refuses, naming it, and leaves a file it has nothing to write
+    // alone. clean_and_remux writes only matroska and mp4, so its mux gate counts every unnamed subtitle refused.
     const unnamedSubsRefused = (container, streams) => streams.filter((s) => unnamedSub(s) && !(container === 'nut' && Number(s.codec_tag) > 0));
     // -=-=-= codecIdNote  [all five] =-=-=-
     // mediaInfo still reads the CodecID ffmpeg cannot map, which tells the user which format such a subtitle is: ' (S_TEXT/USF)', or '' unread.
@@ -1771,7 +1771,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     const dvNeedsDvFourcc = (s) => String(doviRecord(s)?.dv_bl_signal_compatibility_id) === '0';
     // -=-=-= movLosesDvBox (+ dvLostReadBack, movDvReadBack) [all five] =-=-=-
     // Whether a write into `container` takes this video stream's Dolby Vision box away. The mov muxer (MODE_MOV) writes no dvcC/dvvC box under any fourcc
-    // (0 of 96 readable .mov outputs, jellyfin 7.1.4), so -strict unofficial does not help: an iPhone Profile 8.4 .mov remuxed into .mov reads back as
+    // (0 of 110 readable .mov outputs, jellyfin 8.1.2), so -strict unofficial does not help: an iPhone Profile 8.4 .mov remuxed into .mov reads back as
     // plain HLG HEVC. `-f mp4` is no escape, as the mp4 muxer refuses that file's mebx tracks. clean_and_remux writes only mkv or mp4, so the box survives
     // when it runs first. A fourcc-only signal (a dvhe .mov whose box is gone) counts too, as the stream still reads as Dolby Vision; movDvLossLine says
     // it holds no box. Cover art is never the subject.
@@ -1787,13 +1787,13 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         return { ...s, side_data_list: [], color_transfer: others.length && !HDR_TRANSFERS.includes(trc) ? 'smpte2084' : trc, index: -1 };
     };
     // The same once a .mov write has taken the box. An untagged copy writes a dvh1 stream as hev1 and keeps dvhe, which still reads dv (both measured on
-    // jellyfin 7.1.4).
+    // jellyfin 8.1.2).
     const movDvReadBack = (container, s) => (movLosesDvBox(container, s) ? { ...dvLostReadBack(s),
         codec_tag_string: String(s.codec_tag_string || '').toLowerCase().trim() === 'dvh1' ? 'hev1' : s.codec_tag_string } : s);
     // -=-=-= dvCopyFourcc [all five] =-=-=-
     // The fourcc an mp4/m4v -c copy must give a video to keep its Profile 5 record, or '' where its own serves or none can. The muxer carries the source fourcc
     // through a copy, and under hev1/hvc1 the record is lost (dvNeedsDvFourcc), so each takes the Dolby Vision fourcc that reads its hvcC the same way: hev1
-    // (parameter sets in-band) dvhe, hvc1 dvh1. Both kept the record and decoded on jellyfin 7.1.4, a real Profile 5 copied each way. AV1 under av01 has none:
+    // (parameter sets in-band) dvhe, hvc1 dvh1. Both kept the record and decoded on jellyfin 8.1.2, a real Profile 5 copied each way. AV1 under av01 has none:
     // dav1 keeps the record, but production ffprobe then reads the stream as codec_name=unknown (awk-ffmpeg-test's dvbox:av1-p10-fourcc row re-measures it; its
     // dav1 cell reading av1 means AV1 has a Dolby Vision fourcc too). Nothing in .mov (movLosesDvBox).
     const dvCopyFourcc = (container, s) => {
@@ -2015,7 +2015,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     // irrecoverably - it is exported as a Matroska BUNDLE instead, subtitle plus every font attachment. Matroska is the only container that can: mp4/mov
     // reject ass and carry no attachments, WebM allows only WebVTT, and a fonts-ONLY Matroska writes unreadable. .mks is Matroska's subtitle-only
     // extension (.mkv/.mka mux identically, but a server that scans dotfiles - Emby - would read those as a video/music track). Verified on
-    // jellyfin-ffmpeg 7.1.4: language, title, disposition and the font bytes all survive the round trip. The fixed marker token before the extension is
+    // jellyfin-ffmpeg 8.1.2: language, title, disposition and the font bytes all survive the round trip. The fixed marker token before the extension is
     // what makes a bundle name unambiguous: clean_and_remux's remove_imagesubs=export writes dot-prefixed .mks IMAGE-subtitle sidecars in the same name
     // shape, and importing one of those as a bundle would silently re-add the image subtitle that pass had just removed. clean_and_remux writes the token
     // on its OWN styled bundles, so those DO come back through the import as bundles - the whole point of exporting them in that form.
@@ -2224,14 +2224,14 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     // -=-=-= fileHasBytes  [clean_and_remux, sub_worker] =-=-=-
     // Is ANYTHING at a sidecar's name? The first of two questions both plugins ask before a destructive step - clean_and_remux drops an embedded subtitle
     // only because a sidecar is supposed to hold it, and sub_worker strips one for the same reason. Zero bytes counts as ABSENT: a killed export leaves
-    // one (measured on 7.1.4 - a small srt is still fully buffered when the run dies), and trusting it strips the only copy. Any stat failure is absent
+    // one (measured on 8.1.2 - a small srt is still fully buffered when the run dies), and trusting it strips the only copy. Any stat failure is absent
     // too, so a permission error re-extracts rather than silently dropping. Whether what IS there holds the whole subtitle is the second question, and
     // size cannot answer it (a byte-truncated raw .sup reads as valid - measured): see the subtitle cue span section. Shared so a refinement cannot land
     // on one plugin's copy and leave the other answering differently about the same file.
     const fileHasBytes = (p) => { try { return fs.statSync(p).size > 0; } catch (e) { return false; } };
     // -=-=-= isSymlinkAt  [clean_and_remux, sub_worker] =-=-=-
     // Is the entry at a sidecar's library name a symbolic link? Asked before either question above, because both plugins write a sidecar as an extra output
-    // of Tdarr's ffmpeg run and ffmpeg opens an output THROUGH a link (no O_NOFOLLOW - verified on 7.1.4): one planted at the predictable name, pointing at
+    // of Tdarr's ffmpeg run and ffmpeg opens an output THROUGH a link (no O_NOFOLLOW - verified on 8.1.2): one planted at the predictable name, pointing at
     // a file that does not exist, has the export create that file wherever the link points, as the Tdarr user, holding bytes the media supplier chose.
     // existsSync and stat follow the link, so a dangling one reads as absent - hence lstat. A link found here is refused, never followed or deleted: the
     // name is ours, so a link at it was planted. Only the pre-planted link is closed; one created between the plugin returning and ffmpeg's open() is not.
@@ -2282,15 +2282,16 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     // The subtitle inside a styled .mks bundle, decoded to ASS by ffmpeg into a private temp dir at the times the bundle stores (-copyts: ffmpeg otherwise
     // moves an input back by the start it reads, a bundle's first cue's time wherever it reads one - read so, a complete bundle whose first cue is late
     // reads as ending that much short of its stream), and the codec of each font attachment ffmpeg's input listing names ("Stream #0:1:
-    // Attachment: ttf", measured on 7.1.4; 8.x appends ", start S" on a stream that starts after 0). { state: 'ok', buf, fonts }, or { state:
-    // 'unreadable', opened } when ffmpeg RAN and could not decode it - opened when it got as far as listing the input ("Input #0"), as a bundle does
-    // whose subtitle is not UTF-8 (decode exit 69), and not for what an interrupted export leaves: killed mid-write it ends "File ended prematurely",
-    // and a run whose OTHER output failed at write_header leaves a header with no cluster ("End of file"), both measured on 7.1.4 - or { state:
-    // 'unknown' } when it could not be judged (gone, or not a regular file - ffmpeg blocks on a FIFO's -i until the timeout -, no temp dir, a spawn
-    // error or timeout, a read-out over the cap), where every caller keeps the answer it had before it could look. Whenever ffmpeg ran, each also
-    // carries `start`: the start in seconds ffmpeg read off the bundle, from the input's own "  Duration: ..., start: S" line, which an import adds
-    // back (-itsoffset). ffmpeg reads one only where it reads packets to name a stream - a font under a mimetype it cannot name (font/ttf); under one
-    // it names (ttf) it prints none and moves nothing, read as 0 (both measured on 8.1.2).
+    // Attachment: ttf", measured on 8.1.2; 8.x appends ", start S" on a stream that starts after 0). { state: 'ok', buf, fonts }, or { state: 'unreadable',
+    // opened } when ffmpeg RAN and could not decode it - opened when it got as far as listing the input ("Input #0"), as a bundle does whose subtitle is not
+    // UTF-8 (decode exit 69), and not for a bundle an interrupted export cut short before its cluster data, which never opens: 0 bytes exits 183, a cut inside
+    // the header elements 251 ("File ended prematurely"), a cut at 40 bytes or exactly at the first Cluster 187 ("End of file"; so does the header with no
+    // cluster a run whose OTHER output failed at write_header leaves, on 7.1.4), while a bundle cut inside its cluster data opens with the cues before the cut,
+    // exit 0 (all measured on 8.1.2 bar the write_header case) - or { state: 'unknown' } when it could not be judged (gone, or not a regular file - ffmpeg
+    // blocks on a FIFO's -i until the timeout -, no temp dir, a spawn error or timeout, a read-out over the cap), where every caller keeps the answer it had
+    // before it could look. Whenever ffmpeg ran, each also carries `start`: the start in seconds ffmpeg read off the bundle, from the input's own "  Duration:
+    // ..., start: S" line, which an import adds back (-itsoffset). ffmpeg reads one only where it reads packets to name a stream - a font under a mimetype it
+    // cannot name (font/ttf); under one it names (ttf) it prints none and moves nothing, read as 0 (both measured on 8.1.2).
     const readBundleSubtitle = (p) => {
         let dir = '';
         try { dir = fs.mkdtempSync(path.join(require('os').tmpdir(), 'awk_subbundle_')); } catch (e) { return { state: 'unknown' }; }
@@ -2417,7 +2418,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     // muxer does not store the letters: mov_write_mdhd_tag looks the code up in ffmpeg's legacy Macintosh language table and writes 0x7fff ("unspecified") on
     // a miss, which the demuxer then excludes - so the track reads back with NO language at all, exit 0 and no warning from either side. That table predates
     // ISO 639-2/T and spells 15 of the 20 dual-spelling languages the /B way, so their /T spelling is precisely the one mov throws away (measured on
-    // jellyfin-ffmpeg 7.1.4: nld/deu/zho land 0x7fff, dut/ger/chi land a real code; 106 of the 184 codes to6392T can emit are dropped). It spells four of
+    // jellyfin-ffmpeg 8.1.2: nld/deu/zho land 0x7fff, dut/ger/chi land a real code; 106 of the 184 codes to6392T can emit are dropped). It spells four of
     // the others the /T way, so their /B spellings map back (fre -> fra, cze -> ces, rum -> ron, slo -> slk), and Maori has no row, as the table holds
     // it under no code. Each such row maps a spelling the muxer drops to the one it stores for the same language. Anyone extending this must re-measure
     // against the muxer: the table is a MIXTURE of /T and /B, so the ISO 639-2/B list is not a safe source. mp4/m4v/m4a pack the letters directly and keep
@@ -2431,7 +2432,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         nob: 'nor', nno: 'nor' });
     // -=-=-= MOV_LANG_STORED  [audio_clean, stream_ordering, sub_worker, video_clean] =-=-=-
     // Every code the mov muxer's table holds: written into a .mov, these 97 read back as written and every other code reads back with no language - a census
-    // of all 17,576 lower-case three-letter codes (and ENG, Eng, und and en, none stored) on jellyfin-ffmpeg 7.1.4, 2026-11-15. Swedish and Irish are there
+    // of all 17,576 lower-case three-letter codes (and ENG, Eng, und and en, none stored) on jellyfin-ffmpeg 8.1.2, 2026-12-02. Swedish and Irish are there
     // only as the Mac codes sve and iri, so swe, gle, hrv, srp and fil, among others, land 0x7fff; MOV_LANG respells the ones the table holds another way.
     const MOV_LANG_STORED = new Set(['alb', 'amh', 'ara', 'arm', 'asm', 'aym', 'aze', 'baq', 'bel', 'ben', 'bul', 'bur', 'cat', 'ces', 'chi', 'dan', 'dut',
         'dzo', 'eng', 'epo', 'est', 'fin', 'fra', 'geo', 'ger', 'gre', 'grn', 'guj', 'heb', 'hin', 'hun', 'ice', 'ind', 'iri', 'ita', 'jav', 'jpn', 'kan',
@@ -2441,7 +2442,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     // -=-=-= movLangRespellArgs (+ movLangRespelled, movLangDropped, movLangRespellLog)  [audio_clean, stream_ordering, sub_worker, video_clean] =-=-=-
     // The language writes a remux into .mov owes the tracks it copies or re-encodes: a .mov another tool wrote can hold a spelling the table lacks
     // (AVFoundation stores deu and nld), which the copy would lose, so each such language goes back in MOV_LANG's spelling and nothing else is touched (a
-    // census of 400 spellings on jellyfin-ffmpeg 7.1.4: the muxer drops every key and stores every value). Matched by the language itself - the output stream
+    // census of 400 spellings on jellyfin-ffmpeg 8.1.2: the muxer drops every key and stores every value). Matched by the language itself - the output stream
     // specifier m:language:<code> - so no output index is needed; a track whose language a run writes itself gets the same spelling (movLangCode).
     const movLangRespelled = (container, streams) => (container !== 'mov' ? [] : [...new Set(streams.map((s) => getTagCI(s?.tags, 'language')))]
         .filter((l) => MOV_LANG[l]));
@@ -2847,7 +2848,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     };
     // -=-=-= MOV_HANDLER_MAX_BYTES / movHandlerGrows / cutName / movNameCut / handlerNameFor  [all five] =-=-=-
     // mov stores the handler as a Pascal string, and ffmpeg's reader compares its length byte as a plain char (mov.c mov_read_hdlr), signed on x86 and Apple
-    // arm64: from 128 bytes up it reads the length byte back as part of the name (measured on jellyfin-ffmpeg 7.1.4, Mac arm64), so such a name grows by a byte
+    // arm64: from 128 bytes up it reads the length byte back as part of the name (measured on jellyfin-ffmpeg 8.1.2, Mac arm64), so such a name grows by a byte
     // on every remux, and from 256 the length wraps. 127 is the bound every node shares, so a mov handler is cut there (movNameCut) and the full title goes
     // into udta/name beside it when that box takes it (titleBoxTakes). mp4, m4v and m4a write a C string, which has no such limit.
     const MOV_HANDLER_MAX_BYTES = 127;
@@ -3332,8 +3333,8 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     const EXT_TO_CODEC = Object.fromEntries(TEXT_EXTS.map((ext) => [ext, Object.keys(TEXT_SUB).find((c) => TEXT_SUB[c].ext === ext)]));
     // Sidecar extensions import READS beyond the ones extract writes, each mapped to the extension its codec is written as - parseSidecar reports it under
     // that, so everything downstream treats an .ssa exactly as an .ass. The ass demuxer reads an .ssa as codec 'ass' and it copies into the file unchanged:
-    // measured on 7.1.4, extracting it back gives the sidecar's own text, so the content identity the skip and the cleanup decide on holds. A SAMI .smi is
-    // deliberately NOT here: Matroska cannot store sami (a copy exits 178), so it would import only as a lossy conversion whose text never matches the
+    // measured on 8.1.2, extracting it back gives the sidecar's own text, so the content identity the skip and the cleanup decide on holds. A SAMI .smi is
+    // deliberately NOT here: Matroska cannot store sami (a copy exits 178 on macOS), so it would import only as a lossy conversion whose text never matches the
     // sidecar again - and remove_source would then delete the only original. It is named instead (see NAMED_ONLY_EXTS).
     const IMPORT_ONLY_EXTS = { ssa: 'ass' };
     const IMPORT_EXTS = [...TEXT_EXTS, ...Object.keys(IMPORT_ONLY_EXTS)];
@@ -3349,7 +3350,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     const sameDispositions = (a, b) => a.size === b.size && [...b].every((k) => a.has(k));
     // The flags an mp4-family file stores as one: a subtitle written with either of a pair reads back with both - hearing_impaired with captions,
     // descriptions with visual_impaired - after the write and after a -c copy rewrite; Matroska keeps the other three apart and stores no captions flag
-    // (measured 2026-11-15 on jellyfin 7.1.4). The comparison above stays raw: a sidecar name wants the partner its track carries (retuneFor), as the
+    // (measured on jellyfin 8.1.2, 2026-12-02). The comparison above stays raw: a sidecar name wants the partner its track carries (retuneFor), as the
     // fold's union of same-text tracks already holds both.
     const MP4_PAIRED_FLAGS = [['hearing_impaired', 'captions'], ['descriptions', 'visual_impaired']];
 
@@ -3427,7 +3428,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
 
     // The ffmpeg -disposition name a filename token restores on import. Import-only, so it stays out of the shared 'sidecar name tokens' section. On a .webm
     // sdh is the WebVTT captions kind: the webm muxer stores a subtitle's captions flag as its codec (D_WEBVTT/CAPTIONS) and keeps it through a further
-    // copy, while hearing_impaired reads back 0 (measured on jellyfin 7.1.4) - written so, the role went at every import and the sidecar was kept forever.
+    // copy, while hearing_impaired reads back 0 (measured on jellyfin 8.1.2) - written so, the role went at every import and the sidecar was kept forever.
     const dispFfOf = (token) => (token === 'sdh' && dstContainer === 'webm' ? 'captions'
         : (DISPOSITIONS.concat(EXTRA_DISPOSITIONS).find((d) => d.token === token) || {}).ff);
 
@@ -4131,9 +4132,9 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     const untagged = (t) => t.replace(/<[^<>]*>|\{[^{}]*\}/g, '');
     // How many cues show a viewer any text - the count a sidecar and what ffmpeg kept of it are compared on (deletionLoss). Tags and overrides are taken
     // out first (untagged), and a cue left with nothing is not counted on either side: ffmpeg drops an empty srt cue on the way in, mov_text also one
-    // holding only tags, it keeps an empty ass Dialogue (measured on 7.1.4), and the import leaves an empty WebVTT cue out of Matroska
+    // holding only tags, it keeps an empty ass Dialogue (measured on 8.1.2), and the import leaves an empty WebVTT cue out of Matroska
     // (VTT_EMPTY_CUE_DROP) - none of which shows anything on screen. Nor is a cue that ends no later than it starts: mov_text drops one, Matroska keeps it
-    // (measured on 7.1.4 in srt, vtt and ass: cc_dec writes one last in every caption sidecar).
+    // (measured on 8.1.2 in srt, vtt and ass: cc_dec writes one last in every caption sidecar).
     const textCueCount = (text, ext) => cueTexts(text, ext, true).filter((t) => untagged(t).trim()).length;
     // The cue texts with their tags taken out (untagged), as one sha1: what is left the same when two ffmpeg builds read a tag differently - 8.1.2 keeps
     // the <i> of a WebVTT <i.loud> in mov_text, where 7.1.4 dropped it (goneSinceImport).
@@ -4193,13 +4194,14 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         return ext === 'ass' ? !/^[^\S\r\n\u2028\u2029]*Dialogue\s*:/mi.test(text) : !/-->/.test(text);
     };
 
-    // Subtitle-file bytes as ffmpeg's text reader decodes an srt or ass (ff_text_init_avio, libavformat/subtitles.c, 7.1): a UTF-16 LE or BE byte-order mark
-    // selects UTF-16, a UTF-8 one is dropped, else UTF-8. Its WebVTT demuxer reads raw bytes, so a .vtt is UTF-8 (measured on 7.1.4: a UTF-16 srt or ass
-    // with the mark imports whole; a UTF-16 vtt, or one without the mark, fails to open). A user's edit saved as UTF-16 reads as its text. `readable` is
-    // false when UTF-8 bytes are not valid UTF-8: ffmpeg's subtitle decoder drops every cue holding such a byte and still exits 0, unless more than two
-    // thirds of them fail, when the run exits 69 (-max_error_rate; measured on 7.1.4 with Windows-1252 srt cues, into mkv and mp4 alike). An ass/ssa's
-    // header and Comment lines are no cue: Matroska copies them through as bytes (measured: a Windows-1252 font name and Comment, every Dialogue back whole),
-    // so only its Dialogue lines must be UTF-8 for `readable`. `whole` is the whole file's answer, which mov_text needs (the import's refusal has the why).
+    // Subtitle-file bytes as ffmpeg's text reader decodes an srt or ass (ff_text_init_avio, libavformat/subtitles.c, 8.1): a UTF-16 LE or BE byte-order mark
+    // selects UTF-16, a UTF-8 one is dropped, else UTF-8. Its WebVTT demuxer reads raw bytes, so a .vtt is UTF-8 (measured on 8.1.2: a UTF-16 srt or ass with
+    // the mark imports whole; a UTF-16 vtt, or an srt without the mark, fails to open, exit 183; an ass or vtt without the mark opens, as lrc or webvtt, into
+    // an empty track, exit 0). A user's edit saved as UTF-16 reads as its text. `readable` is false when UTF-8 bytes are not valid UTF-8: ffmpeg's subtitle
+    // decoder drops every cue holding such a byte and still exits 0, unless more than two thirds of them fail, when the run exits 69 (-max_error_rate; measured
+    // on 8.1.2 with Windows-1252 srt cues, into mkv and mp4 alike). An ass/ssa's header and Comment lines are no cue: Matroska copies them through as bytes
+    // (measured: a Windows-1252 font name and Comment, every Dialogue back whole), so only its Dialogue lines must be UTF-8 for `readable`. `whole` is the
+    // whole file's answer, which mov_text needs (the import's refusal has the why).
     const ffmpegText = (buf, ext) => {
         const at = (...mark) => mark.every((x, i) => buf[i] === x);
         if (ext !== 'vtt' && (at(0xff, 0xfe) || at(0xfe, 0xff))) {
@@ -4220,12 +4222,13 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         if (st.size > cap) throw Object.assign(new Error(`it is ${st.size} bytes, over the ${cap}-byte limit`), { overCap: true });
         return ffmpegText(fs.readFileSync(p), path.extname(p).slice(1).toLowerCase()).text;
     };
-    // Whether decoded text holds a NUL beside other text: ffmpeg's text reader ends the subtitle at a NUL (measured on 7.1.4: one in an srt's second cue
-    // imports the first cue alone) and cannot open UTF-16 without the mark, so such a file is never empty, never matched by its text, and never deleted
-    // or written over; under remove_source=true it is not taken by its name either. Text of NULs and whitespace alone holds nothing, as a 0-byte file does,
-    // and is empty. A run of NULs and whitespace that starts after the last line ends is padding - an editor's or a preallocating writer's - and is left
-    // out: 7.1.4 reads every cue before it (measured: 3 srt, vtt and ass cues, then 4 KiB of zeros, into mkv and mp4). NULs straight after a cue's text are
-    // not: an srt loses that cue (measured). An index walk, as nameTextOf's: a /[\0\s]+$/ strip backtracks quadratically on a long interior run.
+    // Whether decoded text holds a NUL beside other text: ffmpeg's text reader ends the subtitle at a NUL (measured on 8.1.2: one in an srt's second cue
+    // imports the first cue alone), and UTF-16 without the mark opens as no srt at all and as an empty ass or vtt track, so such a file is never empty, never
+    // matched by its text, and never deleted or written over; under remove_source=true it is not taken by its name either. Text of NULs and whitespace alone
+    // holds nothing, as a 0-byte file does, and is empty. A run of NULs and whitespace that starts after the last line ends is padding - an editor's or a
+    // preallocating writer's - and is left out: 8.1.2 reads every cue before it (measured: 3 srt, vtt and ass cues, then 4 KiB of zeros, into mkv and mp4).
+    // NULs straight after a cue's text are not: an srt loses that cue (measured). An index walk, as nameTextOf's: a /[\0\s]+$/ strip backtracks quadratically
+    // on a long interior run.
     const unreadableText = (text) => {
         let b = text.length;
         while (b > 0 && (text[b - 1] === '\0' || /\s/.test(text[b - 1]))) b -= 1;
@@ -4290,11 +4293,11 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     const SRT_PROBE_NUM = '[ \\t\\v\\f]*[+-]?\\d+';
     const SRT_PROBE_STAMP = `${SRT_PROBE_NUM}:${SRT_PROBE_NUM}:${SRT_PROBE_NUM}[,.]${SRT_PROBE_NUM}`;
     const SRT_PROBE_STAMPS = new RegExp(`^${SRT_PROBE_STAMP}[ \\t\\v\\f]*-->${SRT_PROBE_STAMP}`);
-    // The format ffmpeg reads a loose sidecar as, by its CONTENT whatever its name, as its probes decide (libavformat 7.1): 'vtt' for WEBVTT after an
+    // The format ffmpeg reads a loose sidecar as, by its CONTENT whatever its name, as its probes decide (libavformat 8.1): 'vtt' for WEBVTT after an
     // optional UTF-8 BOM, then a space, tab, line break, NUL or the end (webvtt_probe, on the raw bytes); on the text as ffmpegText decodes it, after any
     // line breaks, 'ass' for '[Script Info]' (ass_probe), and 'srt' for a line strtol reads as a number not below 0 and then one that starts with a digit
     // (after one optional '-') and holds ' --> ' between two stamps (srt_probe, reading a line at a time of at most 63 bytes, ff_subtitles_read_line); else
-    // the extension's. Measured on 7.1.4, every shape ffmpeg opens agreeing but those another reader claims: an srt named .ass, .ssa or .vtt is read as
+    // the extension's. Measured on 8.1.2, every shape ffmpeg opens agreeing but those another reader claims: an srt named .ass, .ssa or .vtt is read as
     // subrip, an ASS named .srt or .vtt as ass, a WebVTT named .ass as webvtt; an ASS led by [V4+ Styles], or a bare '[Script Info', went to the lrc reader,
     // whose probe and the other text formats' this leaves out.
     const sidecarKind = (buf, ext) => {
@@ -4478,12 +4481,12 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     };
 
     // The empty sample a codec writes between cues, by the codecs where every other packet is one cue: a mov_text gap is a 2-byte zero length (measured
-    // on 7.1.4: 4 cues stored as 8 packets, 4 of them 2 bytes, decoded to 4 frames). eia_608 decodes many packets into one cue, so its count says nothing.
+    // on 8.1.2: 4 cues stored as 8 packets, 4 of them 2 bytes, decoded to 4 frames). eia_608 decodes many packets into one cue, so its count says nothing.
     // A codec missing here (eia_608, the legacy text formats, Matroska's plain 'text') is not counted, and its stream is extracted unchecked.
     const CUE_PACKET_EMPTY_BYTES = { subrip: 0, srt: 0, ass: 0, ssa: 0, webvtt: 0, mov_text: 2 };
     // How many cues of a subtitle stream ffmpeg cannot decode: { lost, cues } by source index, for the streams whose cues it would lose. A loose sidecar is
     // DECODED out of its stream, and the decoder drops a cue that is not UTF-8 text and still exits 0 - the sidecar comes out short and remove_source would
-    // strip the only whole copy (measured on 7.1.4: a Windows-1252 srt muxed into mkv by -c copy holds 4 packets and decodes to 2). With more than two
+    // strip the only whole copy (measured on 8.1.2: a Windows-1252 srt muxed into mkv by -c copy holds 4 packets and decodes to 2). With more than two
     // thirds undecodable the extract run exits 69 and fails the job. One ffprobe pass decodes every subtitle stream and lists each packet's size: a
     // packet larger than its codec's empty sample is a cue that should decode. Memoised; an empty map when the probe cannot run, and the extract then goes
     // ahead unchecked, with a line saying so.
@@ -4522,7 +4525,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         return cueLossCache.get(index) || null;
     };
     // The same listing's count of a stream's cues - its packets larger than its codec's empty sample - or null when the probe could not run or listed no
-    // such stream. It counts what the demuxer reads, so a track whose text ffmpeg cannot decode does not stop it (measured on 7.1.4: an event-less ASS
+    // such stream. It counts what the demuxer reads, so a track whose text ffmpeg cannot decode does not stop it (measured on 8.1.2: an event-less ASS
     // beside a Windows-1252 srt, listed with no packet by an ffprobe that exits 0, where the text read of every track exits 69).
     const cueCount = (index) => { cueLoss(index); return cueCounts.has(index) ? cueCounts.get(index) : null; };
 
@@ -4530,9 +4533,9 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     // Matroska, converted to mov_text for mp4) and extracted back through TEXT_SUB like every embedded track. Its own text cannot stand in for that: ffmpeg
     // re-serialises far more than subTextForHash undoes - trimmed spaces, sorted cues, rewritten timestamps, a dropped vtt header, ass Comment lines moved,
     // every vtt/ass into mp4 back as srt - and each mismatch made the import add the same subtitle as one more track every cycle, never deleting the
-    // sidecar. Re-serialised by ffmpeg itself, the two sides match by construction: on jellyfin-ffmpeg 7.1.4 this matched the real import's embedded copy
-    // on all 34 shapes tried (17 srt/vtt/ass/ssa sidecars x mkv/mp4). The container step is required - decoding and re-encoding with none differed for
-    // mov_text on 2 of them. Two short ffmpeg runs, memoised per target; null when either fails, and callers then have the sidecar's own text alone.
+    // sidecar. Re-serialised by ffmpeg itself, the two sides match by construction: on jellyfin-ffmpeg 8.1.2 this matched the real import's embedded copy
+    // on all 68 shapes tried (34 srt/vtt/ass/ssa sidecars x mkv/mp4). The container step is required - decoding and re-encoding with none differed for
+    // mov_text on 10 of the 34. Two short ffmpeg runs, memoised per target; null when either fails, and callers then have the sidecar's own text alone.
     // roundTripCues keeps, per target, how many text-bearing cues came back (textCueCount), for deletionLoss, and roundTripTiming what came back apart from
     // its timing (timingApart), for shiftedTrack, and roundTripUntagged its cue texts without their tags (untaggedCueKey), for goneSinceImport. Into
     // Matroska the sidecar is copied through VTT_EMPTY_CUE_DROP, as the import copies it.
@@ -4570,7 +4573,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         return roundTripMemo.get(key);
     };
     // Whether ffmpeg ran the round trip's mux - the import's own mux of this sidecar, alone - and refused it, so importing it would fail the whole run: a
-    // file none of ffmpeg's subtitle readers opens (measured on 7.1.4, exit 183: a 0-byte or blank srt, a 0-byte ass, an srt whose cues have no numbers),
+    // file none of ffmpeg's subtitle readers opens (measured on 8.1.2, exit 183: a 0-byte or blank srt, a 0-byte ass, an srt whose cues have no numbers),
     // or into mp4 a cue that ends before it starts - alone, last, or before one that starts earlier (exit 234; one mid-file muxes, as into Matroska any
     // does). A round trip that could not be made (no temp dir, a spawn error or timeout, a bundle) refuses nothing.
     const sidecarMuxRefused = (f, mp4) => {
@@ -4582,7 +4585,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     // bundle and its imported track hash alike by construction - the content test a bundle never had, which left its NAME as the only evidence: a bundle
     // whose subtitle carries a title the name does not spell (clean_and_remux's export writes no title token), or one with no fonts at all, never matched
     // its own imported track and was added again on every pass. The same run lists the bundle's font attachments by codec from ffmpeg's input listing
-    // ("Stream #0:1: Attachment: ttf", measured on 7.1.4), so a deletion knows whether the file must hold fonts for nothing to be lost and an import's
+    // ("Stream #0:1: Attachment: ttf", measured on 8.1.2), so a deletion knows whether the file must hold fonts for nothing to be lost and an import's
     // Expected results show the fonts it restores. Memoised per rel with the read-out's state (readBundleSubtitle); null when the run fails, and callers
     // then fall back to the name (metadataMatchesEmbedded).
     const bundleMemo = new Map();
@@ -4614,7 +4617,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         return memo.start;
     };
     // Whether ffmpeg ran on a bundle and could not read it out - what an interrupted export leaves, and what fails an import's whole mux (exit 183 on a
-    // 0-byte bundle, 251 on one cut off after its header, measured on 7.1.4). The same read as bundleContent's.
+    // 0-byte bundle, 251 on one cut off after its header, measured on 8.1.2). The same read as bundleContent's.
     const bundleUnreadable = (f) => { bundleContent(f); return bundleMemo.get(f.rel).state === 'unreadable'; };
     // Is this bundle's subtitle one of these embedded text hashes? true / false, or null when the bundle could not be read out.
     const bundleInFile = (f, hashes) => {
@@ -4745,7 +4748,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     // remove_source deletes a sidecar only when nothing is lost by it. A 'text' match proves the file holds the whole subtitle; a 'roundtrip' match only
     // that it holds what the import kept, so a sidecar the import strips stays, and this names what deleting it would cost ('' = safe to delete). The
     // round trip reads the sidecar as the import does, so a cue ffmpeg cannot read is missing from both sides of that match - the count of text-bearing
-    // cues is what shows it. Measured on 7.1.4, each short on both sides: a Windows-1252 cue (into mkv and mp4) and every cue after a NUL.
+    // cues is what shows it. Measured on 8.1.2, each short on both sides: a Windows-1252 cue (into mkv and mp4) and every cue after a NUL.
     // A role the name gives that no track holding its text shows (`holders`) - by a flag, or by its words in a title or tag - is gone with the sidecar,
     // whatever the container: a .mov stores no role flag (readBackDispositions), and a file converted out of one keeps none it lost there (measured: a
     // .mov import kept its .sdh sidecar, and once clean_and_remux moved the file to mkv, post-processing deleted it). So it is named as a loss too, and
@@ -5348,11 +5351,12 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     const ccPseudoStream = (videoIdx) => ({ index: videoIdx, codec_name: 'subrip', tags: { language: CC_LANG }, disposition: { hearing_impaired: 1 } });
     // A caption field is read through cc_dec's field selector, -data_field, an input option on the lavfi caption source: 0 reads field 1 (CC1/CC2), 1 reads
     // field 2 (CC3/CC4). Each field is named explicitly - the default (auto) locks onto whichever field it meets first, so a broadcast that pads field 1 reads
-    // empty on it; auto equals 0 on all 13 caption samples (jellyfin-ffmpeg 7.1.4). cc_dec has no channel option: CC2 or CC4 alone is read, two services
+    // empty on it; auto equals 0 on all 13 caption samples (jellyfin-ffmpeg 8.1.2). cc_dec has no channel option: CC2 or CC4 alone is read, two services
     // sharing one field decode interleaved into one garbled sidecar, and CEA-708 is never read (all measured).
     // Each read names the video it decodes, `videoIdx` - the primary, the one the caption probe checks and video_clean encodes and fingerprints - as
-    // stream_index, which movie= hands to av_find_best_stream as the ABSOLUTE stream number. Left to that pick (default flag, then frame count), two
-    // default HEVC videos read the one with more frames (measured on 7.1.4: 0 bytes from it, 204 from stream 0, which carried the captions).
+    // stream_index, which movie= hands to av_find_best_stream as the ABSOLUTE stream number. Left to that pick (default flag, then frames probed), two default
+    // HEVC videos in Matroska tie - the probe stops after 6 frames - and the first stream wins (measured on jellyfin-ffmpeg 8.1.2: 204 bytes from stream 0,
+    // which carried the captions, beside a default video with 1.3x to 13x its frames).
     // The IN-PLUGIN read of one field, as argv - both unmapped routes run it, one placeSidecars call per field (ccReadViaApi). The MAPPED routes' preset
     // forms are built below: they name file.file because Tdarr runs that command against the working file, where this spawn needs the real path the node
     // holds now.
@@ -6121,11 +6125,12 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
                 return { plan: { job: null, note: `☒[embedded_cc=enabled] Could not read ${name} to check it${why ? ` (${why})` : ''} - leaving it alone\n` } };
             }
             // Cue text proves the field carried captions, not that this file holds ALL of them. On the direct-write routes the srt is an extra output of
-            // Tdarr's own ffmpeg run, written progressively (12 of 120 cues after 5 s of a killed 7.1.4 run), so a pass cancelled, killed or failed partway
-            // leaves a well-formed PREFIX while its main output - which carries the read's own memo - is never accepted. So a finished read is exactly the
-            // field's read token on the file, of a read video_clean has not withdrawn and whose video has not changed since; without one this is that
-            // prefix, an outside tool's copy, or another video's captions, and stripping the bitstream or importing on it would lose captions. Where the memos
-            // cannot persist (a marker-hostile container) nothing can tell them apart and a re-read would repeat forever, so the cue text stands there.
+            // Tdarr's own ffmpeg run, written progressively, though only as the file protocol's 256 KiB write buffer fills (a small srt has nothing on disk
+            // until then or the run's end; 12 of 120 cues after 5 s of a killed 7.1.4 run), so a pass cancelled, killed or failed partway leaves a well-formed
+            // PREFIX while its main output - which carries the read's own memo - is never accepted. So a finished read is exactly the field's read token on the
+            // file, of a read video_clean has not withdrawn and whose video has not changed since; without one this is that prefix, an outside tool's copy, or
+            // another video's captions, and stripping the bitstream or importing on it would lose captions. Where the memos cannot persist (a marker-hostile
+            // container) nothing can tell them apart and a re-read would repeat forever, so the cue text stands there.
             const staleWhy = ccReadStaleWhy();
             const finished = (field === 1 ? ccHas(CC_TOKENS.decoded) || ccHas(CC_TOKENS.decoded2) : ccHas(CC_TOKENS.decoded2)) && !ccWithdrawn && !staleWhy;
             const cause = staleWhy ? `the video changed since they were read (${staleWhy})`
@@ -6188,12 +6193,12 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
             if (ccHas(CC_TOKENS.removed))
                 return { job: null, note: '☑[embedded_cc=enabled] The captions were extracted and the bitstream copy removed on an earlier pass\n' };
             // Whether the caption sidecars can be written at all - pure and cheap, so settled ahead of every read decision; '' when they can. The longer CC3
-            // name is the one the filesystem cap bites on: both direct-write routes put the names into one ffmpeg command whose exit 193 would quarantine the
-            // file. The caption SOURCE path needs its own test on the preset route, and the joined paths cannot stand in for it: videoBase strips a quote out
-            // of the NAME, so one living in the video's own filename is invisible there while surviving verbatim in file.file - which the two mapped branches
-            // interpolate into their quoted "movie=..." token. escapeMoviePath answers the filtergraph's parsers, not Tdarr's tokeniser, so a " there closes
-            // the token and turns the rest into fresh argv entries, and an <io> truncates the whole command. The API route hands the same string to spawnSync
-            // as one argv element, so it is exempt.
+            // name is the one the filesystem cap bites on: both direct-write routes put the names into one ffmpeg command whose failure (exit 193 on macOS)
+            // would quarantine the file. The caption SOURCE path needs its own test on the preset route, and the joined paths cannot stand in for it: videoBase
+            // strips a quote out of the NAME, so one living in the video's own filename is invisible there while surviving verbatim in file.file - which the
+            // two mapped branches interpolate into their quoted "movie=..." token. escapeMoviePath answers the filtergraph's parsers, not Tdarr's tokeniser, so
+            // a " there closes the token and turns the rest into fresh argv entries, and an <io> truncates the whole command. The API route hands the same
+            // string to spawnSync as one argv element, so it is exempt.
             const nameWhy = (() => {
                 const nameBytes = Buffer.byteLength(ccName2, 'utf8');
                 if (nameBytes > NAME_BYTE_CAP) {
@@ -6640,7 +6645,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
             };
             // A stream ffmpeg cannot read whole (cueLoss) is neither written to a sidecar nor taken out of the file, and a styled one's
             // fonts stay with it. A bundle copies the packets as they are, but the import reads its subtitle out and refuses one it cannot
-            // decode, so a bundle is no exception (measured on 7.1.4: a Windows-1252 ASS bundled and stripped with its font was refused on
+            // decode, so a bundle is no exception (measured on 8.1.2: a Windows-1252 ASS bundled and stripped with its font was refused on
             // every import). Asked under remove_source=true before anything is renamed or replaced for the stream, and otherwise only
             // where a sidecar is about to be written, so a finished extract whose subtitles stay in the file pays no probe.
             const refuseUnreadable = (s) => {
@@ -6658,7 +6663,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
                 const n = cueCount(s.index);
                 return n === null ? 'unknown' : n > 0 ? 'some' : 'none';
             };
-            // A styled subtitle with no cue is never bundled: a Matroska file of a subtitle track with no events reads as "End of file" (measured on 7.1.4:
+            // A styled subtitle with no cue is never bundled: a Matroska file of a subtitle track with no events reads as "End of file" (measured on 8.1.2:
             // the bundle of such a track and its font, 774 kB, failed every import), so the fonts would leave the video in a file nothing reads. Under
             // remove_source=true it goes as an empty track, as deduplicate=enabled_checkmedia takes one out; otherwise it stays, said. One whose cues
             // cannot be counted is kept with its fonts, unbundled, for a later pass. True when this has dealt with the stream. Kept under
@@ -6826,10 +6831,10 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
                 // The byte budget is checked on the FINISHED name, not just on the title encodeTitleCapped trims: an untitled stream skips that call
                 // entirely, and even with a title the fit loop can only trim to empty, so a video whose own basename runs past ~244 bytes overflows on its
                 // own. The sidecar and the strip are outputs of ONE ffmpeg command, so an over-long name does not merely lose the sidecar - ffmpeg answers
-                // "File name too long" (exit 193, verified on jellyfin-ffmpeg 7.1.4) and the whole extract dies, quarantining a file that re-fails on every
-                // requeue while the log line above it claims the extract was queued. Refused per sidecar, exactly as an unsafe path is. NOT fixed by trimming
-                // videoBase: parseSidecar anchors on it (startsWith(`${videoBase}.`), then slices at videoBase.length + 1), so a trimmed name would extract,
-                // strip the embedded track, and then be unrecognisable for reimport - a quiet round-trip break in place of a loud refusal.
+                // "File name too long" (exit 193 on macOS, verified on jellyfin-ffmpeg 8.1.2) and the whole extract dies, quarantining a file that re-fails on
+                // every requeue while the log line above it claims the extract was queued. Refused per sidecar, exactly as an unsafe path is. NOT fixed by
+                // trimming videoBase: parseSidecar anchors on it (startsWith(`${videoBase}.`), then slices at videoBase.length + 1), so a trimmed name would
+                // extract, strip the embedded track, and then be unrecognisable for reimport - a quiet round-trip break in place of a loud refusal.
                 if (Buffer.byteLength(name, 'utf8') > NAME_BYTE_CAP) {
                     refused += 1;
                     response.infoLog += `☒${streamTag(s.index)} Sidecar name would be ${Buffer.byteLength(name, 'utf8')} bytes, over the `
@@ -6849,7 +6854,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
                 // An existing sidecar is preserved (never overwrite the user's edits). The 0-byte-means-absent test guards ONE thing: an extract ffmpeg
                 // aborted mid-write leaves a 0-byte file, and trusting it before stripping the embedded source would lose the subtitle - so re-extract. But
                 // that protection only matters when the source WILL be stripped (removeSource). ffmpeg also writes a genuinely 0-byte srt for a cue-less
-                // subtitle stream (measured on jellyfin-ffmpeg 7.1.4), so with removeSource=false the stream is never removed and a cue-less srt would
+                // subtitle stream (measured on jellyfin-ffmpeg 8.1.2), so with removeSource=false the stream is never removed and a cue-less srt would
                 // re-extract the identical 0-byte sidecar every pass - Tdarr errors the second identical preset as an infinite transcode loop. When nothing
                 // will be stripped, plain existence is enough to mean "already handled", which breaks that loop. On the API route an UNCONFIRMED answer
                 // is neither: extracting would upload over a sidecar that may be there, so the stream waits - for this job's next cycle when this pass runs a
@@ -8027,10 +8032,11 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         });
         // A sidecar ffmpeg cannot read whole (sidecarContent's unreadable) is never muxed. Not UTF-8: the track would hold only the cues ffmpeg could
         // decode - into mp4 at once, into Matroska as raw bytes every later read drops - and with more than two thirds undecodable the job fails. A NUL:
-        // the track ends at it, and UTF-16 without its mark fails the job (measured on 7.1.4, exit 183). Refused, never converted: no character set can be
-        // told from the bytes alone. Nothing records it, so it stays on disk and is named on every pass until it is re-saved.
+        // the track ends at it, and UTF-16 without its mark fails the job as an srt (exit 183) and imports as an empty track as an ass or vtt (exit 0; both
+        // measured on 8.1.2). Refused, never converted: no character set can be told from the bytes alone. Nothing records it, so it stays on disk and is named
+        // on every pass until it is re-saved.
         // Into mp4 the whole file must be UTF-8 (unreadableMp4): mov_text puts an ass font name into every cue it gives back, so a legacy byte in one is a
-        // cue's (measured on 7.1.4: each cue extracted back as <font face="Fr\xe9d">, and that srt re-read loses all three, exit 69).
+        // cue's (measured on 8.1.2: each cue extracted back as <font face="Fr\xe9d">, and that srt re-read loses all three, exit 69).
         let refusedText = 0;
         withdraw((f) => (f.bundle ? '' : sidecarContent(f)?.[isMp4 ? 'unreadableMp4' : 'unreadable']), (f, why) => {
             refusedText += 1;
@@ -8039,7 +8045,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         });
         // A webm stores only WebVTT, and subWebmFits can judge only the name, before any fetch. A loose sidecar named .vtt that ffmpeg reads as another
         // format (sidecarKind: an srt or ASS saved as .vtt) goes in as that and the webm muxer refuses it at header write, failing the whole import on
-        // every requeue (measured on 7.1.4: exit 234). Refused as the name gate refuses one; nothing records it, so it stays on disk, named every pass.
+        // every requeue (measured on 8.1.2: exit 234). Refused as the name gate refuses one; nothing records it, so it stays on disk, named every pass.
         withdraw((f) => (dstContainer === 'webm' && !f.bundle && sidecarContent(f) && sidecarContent(f).kind !== 'vtt' ? sidecarContent(f).kind : ''),
             (f, kind) => {
                 refusedText += 1;
@@ -8048,9 +8054,9 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
                     + ' to WebVTT, or remux to mkv (clean_and_remux does that) and run import again\n';
             });
         // A sidecar ffmpeg will not mux (sidecarMuxRefused), or a bundle it cannot open (bundleUnreadable: an empty, event-less or cut-short
-        // one - exit 183, 187 or 251 measured on 7.1.4), would fail the whole import run, every other sidecar with it, on every requeue. A
+        // one - exit 183, 187 or 251 measured on 8.1.2), would fail the whole import run, every other sidecar with it, on every requeue. A
         // bundle it opens but whose subtitle it cannot decode (not UTF-8) muxes, but every read of the track it makes fails (exit 0, then 69,
-        // measured on 7.1.4), so it is refused like a loose sidecar that is not UTF-8. A loose sidecar with no cue (sidecarContent's noCues: a
+        // measured on 8.1.2), so it is refused like a loose sidecar that is not UTF-8. A loose sidecar with no cue (sidecarContent's noCues: a
         // 0-byte or header-only .vtt or .ass, or a WebVTT whose cues are all empty) muxes, as a track with nothing in it that no content can
         // ever confirm. A bundle ffmpeg could not be run on gives no start (bundleStart), which its import needs: gone since the scan, or a read that failed
         // or ran out of time, it would fail the run or go in early. Each is left out and named, and the others go in; nothing records it, so it stays on

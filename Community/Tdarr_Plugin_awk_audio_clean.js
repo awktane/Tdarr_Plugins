@@ -15,7 +15,7 @@ const details = () => ({
                   closed captions); stream_ordering last.\n\n
                   Because it can delete and re-encode audio, set the options deliberately - this can be destructive, especially with incorrectly
                   tagged audio tracks`,
-    Version: '4.999.118',
+    Version: '4.999.119',
     Tags: 'pre-processing,ffmpeg,audio_only,configurable',
     Inputs: [
         {
@@ -767,7 +767,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     // video stream - so a dispositionless mjpeg/jpeg2000 video stream reads as real video, the fail-safe direction. nb_frames cannot substitute for the
     // disposition test: in mkv it is N/A for real MJPEG video AND for cover art. A Matroska image attachment that a plain -map 0 -c copy has written out as a
     // one-frame video track carries no flag, and in mjpeg no image codec either, but it keeps the attachment's filename and mimetype tags (image/jpeg,
-    // image/png; measured 2026-10-23 on jellyfin 7.1.4). No real video track carries an image mimetype, so the mimetype clause names it cover art.
+    // image/png; measured 2026-12-02 on jellyfin 8.1.2). No real video track carries an image mimetype, so the mimetype clause names it cover art.
     const IMAGE_CODECS = ['png', 'apng', 'gif', 'bmp', 'webp', 'tiff', 'qoi'];
     const COVER_FLAGS = ['attached_pic', 'still_image', 'timed_thumbnails'];
     // Reads ffprobe fields only - the raw flags, on a video stream as dispositionTypes scopes them, never hasDisposition, whose
@@ -864,7 +864,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     const isMp4Family = (container) => ['mp4', 'm4v', 'mov', 'm4a'].includes(String(container || '').toLowerCase());
     // -=-=-= MP4_NATIVE_TAGS (+ MP4_REGENERATED_TAGS) [all five] =-=-=-
     // The global tags the mov muxer stores WITHOUT use_metadata_tags - as iTunes atoms in mp4/m4v/m4a, as QuickTime udta strings in mov - measured on jellyfin
-    // 7.1.4 by writing each and reading it back (awk-ffmpeg-test's fmtprobe tag:native re-measures it per node). A flagless mux drops every other key.
+    // 8.1.2 by writing each and reading it back (awk-ffmpeg-test's fmtprobe tag:native re-measures it per node). A flagless mux drops every other key.
     const MP4_NATIVE_TAGS = {
         mp4: ['title', 'artist', 'album_artist', 'composer', 'album', 'date', 'comment', 'genre', 'copyright', 'grouping', 'lyrics', 'description', 'synopsis',
             'show', 'episode_id', 'network', 'keywords', 'track', 'disc', 'compilation', 'gapless_playback', 'hd_video', 'media_type', 'episode_sort',
@@ -877,7 +877,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     // Whether an mp4-family output needs `-movflags use_metadata_tags`, and what a mux without it leaves behind. The flag is the ONLY way such a file keeps a
     // custom global key, but it is not free: the muxer then writes EVERY global tag as a QuickTime mdta key instead of its native form, which iTunes-style
     // readers (mutagen, so Picard and beets) and Apple's own players cannot read while ffprobe still shows every tag, and mp4/m4v/m4a lose their covr cover
-    // art - ffmpeg cannot write covr beside mdta keys (measured 2026-10-01, jellyfin 7.1.4). So it is set only when the output will carry an awk_* marker, the
+    // art - ffmpeg cannot write covr beside mdta keys (measured 2026-12-02, jellyfin 8.1.2). So it is set only when the output will carry an awk_* marker, the
     // one tag whose loss makes a sibling redo its work; otherwise the native tags keep their readable form and any other custom key is dropped (`dropped`).
     // A `normalize-` awk_video fence is no such marker: normalize fires only on a mismatch its own encode removes, so video_clean writes none into the mp4
     // family, and one an earlier version wrote lapses on the next flagless mux. `writes` holds the global keys this run sets (an empty value clears one);
@@ -910,8 +910,8 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     // A cover the mp4/mov muxer stores as an iTunes covr atom rather than as a track: a video stream whose ONLY disposition is attached_pic, the muxer's own
     // test - one with another flag beside it (attached_pic+default) is written as a one-frame video track instead, in mov too, and read back as plain video.
     // The mov demuxer reports a covr cover after every track, the chapter and tmcd tracks the muxer writes included, wherever it was mapped; ffmpeg writes the
-    // atom after every track, and only a file whose udta precedes its tracks (another tool's layout) reports its cover first. Measured 2026-10-23 on jellyfin
-    // 7.1.4 in mp4, m4v (the ipod muxer and -f mp4) and mov, with one cover and two.
+    // atom after every track, and only a file whose udta precedes its tracks (another tool's layout) reports its cover first. Measured 2026-12-02 on jellyfin
+    // 8.1.2 in mp4, m4v (the ipod muxer and -f mp4) and mov, with one cover and two.
     const isMp4Cover = (s) => codecTypeOf(s) === 'video' && s.disposition?.attached_pic === 1
         && Object.entries(s.disposition).every(([k, v]) => k === 'attached_pic' || v !== 1);
     // The covers among `kept` (the streams a plugin maps into the output) the container will not store: every one in mov (the QuickTime flavour writes no covr
@@ -950,7 +950,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     // stream (bin_data, one sample per chapter) under its fourcc - 'text' where ffmpeg wrote it, 'tx3g' where GPAC/MP4Box did - and the mp4/mov muxer writes
     // the chapters back as a fresh 'text' track of that shape on every -c copy. So no remux into the mp4 family removes it, and mapping it is worse:
     // mp4/m4v/m4a write the copy as a second, junk 'gpmd' data track (one more each pass), and mov refuses it ("Tag text incompatible with output codec id",
-    // exit 183) - measured for both fourccs on jellyfin 7.1.4, 2026-10-22. Every plugin writing an mp4-family output leaves it unmapped, and clean_and_remux
+    // exit 183) - measured for both fourccs on jellyfin 8.1.2, 2026-12-02. Every plugin writing an mp4-family output leaves it unmapped, and clean_and_remux
     // never counts that as work (a removal the muxer undoes emits the same preset every pass, which Tdarr errors); its remux into Matroska removes it like any
     // data stream, Matroska carrying the chapters natively. The fourcc list stays closed: every other data track is left to the plugin's data rule (the other
     // four copy it; clean_and_remux removes it), and a 'tx3g' track no chapter reference names is demuxed as a mov_text subtitle, not as data. The demuxer is
@@ -970,7 +970,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         return num > 0 && den > 0 ? Math.floor((num + Math.floor(den / 2)) / den) : 0;
     };
     // -=-=-= isTmcdTrack (+ mp4GlobalTimecodeKey, MP4_TIMECODE, mp4TimecodeAccepted, mp4VideoTimecode, mp4TimedVideo) [all five] =-=-=-
-    // A tmcd timecode track. Every rule below measured 2026-10-23 on jellyfin 7.1.4; awk-ffmpeg-test's fmtprobe create:tmcd* rows re-measure them.
+    // A tmcd timecode track. Every rule below measured 2026-12-02 on jellyfin 8.1.2; awk-ffmpeg-test's fmtprobe create:tmcd* rows re-measure them.
     const isTmcdTrack = (s) => codecTypeOf(s) === 'data' && String(s.codec_tag_string || '').toLowerCase() === 'tmcd';
     const mp4GlobalTimecodeKey = () => Object.keys(file?.ffProbeData?.format?.tags || {}).find((k) => k.toLowerCase() === 'timecode');
     // A timecode as libavutil's av_timecode_init_from_string parses it, sscanf "%d:%d:%d%c%d": blanks may lead each number and a sign may lead it, no field is
@@ -997,7 +997,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     // A video the muxer cannot time a tmcd for: above 255 fps it still creates the track, then refuses it at the trailer ("fps 300 is too large", exit 234), so
     // the file errors on every requeue. Judged on a stream as the output writes it (a copy at its avg_frame_rate, an encode at the rate it writes or, marked
     // rateUpTo, the most it can); a rateUpTo encode may run slower than that bound (video_clean's encodeRateUpTo says why), and the remedy applies all the
-    // same, because a missing one fails the mux where a needless one only loses a timecode. Measured 2026-10-23 on jellyfin 7.1.4 in mp4, mov and -f mp4: 255/1
+    // same, because a missing one fails the mux where a needless one only loses a timecode. Measured 2026-12-02 on jellyfin 8.1.2 in mp4, mov and -f mp4: 255/1
     // and 1277/5 write a tmcd, 511/2, 256/1 and 300/1 fail (fmtprobe create:tmcd-fps re-measures it).
     const mp4OverfastVideo = (v) => codecTypeOf(v) === 'video' && mp4TimecodeAccepted(mp4VideoTimecode(v), v.avg_frame_rate, Infinity)
         && mp4TimecodeFps(v.avg_frame_rate) > MP4_TMCD_MAX_FPS;
@@ -1061,7 +1061,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     // next Input streams line: a chapter track (data, bin_data, 'text') when the file has chapters but no source chapter track (isMp4ChapterTrack), and a tmcd
     // (data, no codec name, 'tmcd') for each one mp4TimecodeCount counts in `kept` beyond the source tmcds it rebuilds. Index -1, so no mediaInfo track joins
     // either. mp4 and mov write both, as do .m4v and .m4a under the -f mp4 outputMuxerArg forces (the ipod muxer an .m4v selects by extension writes no tmcd),
-    // and a copied tmcd (mov) stops the muxer writing any. Measured 2026-10-23 on jellyfin 7.1.4 and mediainfo.js 0.2.0; awk-ffmpeg-test's fmtprobe create:*
+    // and a copied tmcd (mov) stops the muxer writing any. Measured 2026-12-02 on jellyfin 8.1.2 and mediainfo.js 0.2.0; awk-ffmpeg-test's fmtprobe create:*
     // and miprobe mi:menu* rows re-measure it. Summary only: nothing is mapped or counted as work.
     const mp4CreatedTracks = (container, kept) => {
         if (!isMp4Family(container)) return [];
@@ -1122,7 +1122,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     // The dispositions an output is read back with, as its Expected results line shows them: `list` is the line's items in output order, `streamOf` reads an
     // item's stream, `withStream` makes an item of a changed copy, and `manual` is carriesDisposition's answer. Summary only - no plugin overrides these flags,
     // and only an audio or subtitle token prints a default one. ffmpeg and the mov muxer change flags no plugin asks for, each rule beside the code that
-    // applies it (measured 2026-10-23 on jellyfin 7.1.4; the FFmpeg 7.1 source agrees - fftools set_dispositions, movenc enable_tracks).
+    // applies it (measured 2026-12-02 on jellyfin 8.1.2; the FFmpeg 8.1 source agrees - fftools set_dispositions, movenc enable_tracks).
     const readBackDispositions = (container, list, manual, streamOf = (x) => x, withStream = (x, s) => s, restated = new Set()) => {
         const mp4 = isMp4Family(container);
         if (!mp4 && !isMatroskaFamily(container)) return list;
@@ -1143,7 +1143,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
             if (pick) out[out.indexOf(pick)] = flagged(pick, { default: 1 });
         }
         // A .webm stores default and forced on every track and, on a subtitle, one WebVTT kind as its codec (D_WEBVTT/CAPTIONS, else DESCRIPTIONS, else
-        // METADATA): every other flag reads back 0, and of two kinds the first alone (measured 2026-11-14 on jellyfin 7.1.4, each flag written on video,
+        // METADATA): every other flag reads back 0, and of two kinds the first alone (measured 2026-12-02 on jellyfin 8.1.2, each flag written on video,
         // audio and a webvtt subtitle and copied once more).
         if (String(container || '').toLowerCase() === 'webm') {
             return out.map((x) => {
@@ -1164,10 +1164,10 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         // The mov muxer writes every video stream but a cover as an ordinary track, read back with no attached_pic, still_image or timed_thumbnails flag
         // (attached_pic+default, attached_pic+timed_thumbnails - a QuickTime chapter-image track - still_image and timed_thumbnails alike, in mjpeg and png),
         // so there only an image codec still reads as cover art. It stores no original flag either: a copied one and a +original write both read back 0
-        // (audio and subtitle, mp4, m4v and mov; measured 2026-11-09 on jellyfin 7.1.4), so the role survives only as a title keyword. A .mov, which the mov
+        // (audio and subtitle, mp4, m4v and mov; measured 2026-12-02 on jellyfin 8.1.2), so the role survives only as a title keyword. A .mov, which the mov
         // muxer writes (no -f mp4), stores no role flag at all, since only its MP4 mode writes the box that carries them: forced, comment, hearing_impaired,
         // captions, visual_impaired, descriptions and dub written on audio and subtitle read back 0 from .mov, and 1 from .mp4 and from .m4v and .m4a under
-        // -f mp4 (measured 2026-11-14 on jellyfin 7.1.4).
+        // -f mp4 (measured 2026-12-02 on jellyfin 8.1.2).
         const lost = String(container || '').toLowerCase() === 'mov' ? MOV_UNSTORED_ROLES : ['original'];
         return out.map((x) => {
             const d = streamOf(x).disposition || {};
@@ -1300,14 +1300,14 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     // `track` says it was one already) and `dropped` carry the reason, and `leaveOut` is every input stream the map must leave out. No ownership test on the
     // folder: on a CIFS or root-squashed NFS cache every file reads as the mount's owner, and a retry may resume on another node; lstat refuses a symlink, and
     // anyone who can write the work directory can already replace the cache file Tdarr promotes. .webm stores no attachments (its muxer ignores -attach), and
-    // its muxer refuses an image track (only VP8/VP9/AV1 video; exit 234, jellyfin 7.1.4), so there every cover is dropped.
+    // its muxer refuses an image track (only VP8/VP9/AV1 video; exit 234, jellyfin 8.1.2), so there every cover is dropped.
     const stageMatroskaCovers = (container, covers, inputPath, otherArgs, streams) => {
         const path = require('path');
         const fs = require('fs');
         const res = { kept: [], dropped: [], asTrack: [], leaveOut: [] };
         // An attached picture that does not parse as its mimetype's codec (a PNG or WebP labelled image/jpeg, a truncated JPEG)
         // probes at 0x0, and copied as a track it takes the whole Matroska mux down ('dimensions not set', exit 234; measured
-        // 2026-11-09 on jellyfin 7.1.4), so only one with dimensions can stay a track; the other is dropped for that reason. A
+        // 2026-12-02 on jellyfin 8.1.2), so only one with dimensions can stay a track; the other is dropped for that reason. A
         // cover in a codec Matroska stores no track of (COVER_TRACK_CODECS) is dropped too, its line naming both reasons.
         const fail = (it, why, detail = '') => {
             const codec = codecNameOf(it.s);
@@ -1363,7 +1363,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
             + kept.map((it) => `${at(it)} "mimetype=${escMeta(it.mime)}"${it.title ? `${at(it)} "title=${escMeta(it.title)}"` : ''}`).join('')
             + kept.map((it) => `${at(it)} "filename=${escMeta(it.name)}"`).join('');
     };
-    // A kept cover as the next pass reads it back. Measured 2026-10-24 on jellyfin 7.1.4 (jpeg, png, gif and tiff; fonts before, between and after it; one
+    // A kept cover as the next pass reads it back. Measured 2026-12-02 on jellyfin 8.1.2 (jpeg, png, gif and tiff; fonts before, between and after it; one
     // cover and two; mkvmerge- and mkvpropedit-written): its picture comes back byte-identical, with its filename, mimetype and description as escMeta writes
     // them (a double quote becomes ', a backslash /, <io> (io), a control character a space - the keep line names a changed one), read back as attached_pic
     // after every track and every copied attachment, in -attach order.
@@ -1381,7 +1381,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     };
     // Where Matroska reads a cover copied as a track (stageMatroskaCovers' asTrack) back: after the tracks ahead of it in the command and before every
     // attachment, since the demuxer reports every track first - so an attached one that -map 0 copies from among the attachments comes back ahead of them
-    // (measured 2026-11-09 on jellyfin 7.1.4: font then cover in, cover then font out). `list` is an Expected results list in command order.
+    // (measured 2026-12-02 on jellyfin 8.1.2: font then cover in, cover then font out). `list` is an Expected results list in command order.
     const coverTracksAsRead = (list, asTrack, streamOf = (x) => x) => {
         const moved = new Set(asTrack.map((d) => d.s.index));
         const out = [];
@@ -1404,13 +1404,13 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     // ===== SHARED [audio_clean, stream_ordering, sub_worker, video_clean]: mp4 uncopyable streams =====
     // -=-=-= isUnidentifiedStream / mp4UncopyableStreams (+ mp4LostData, mp4UncopyableLog)  [audio_clean, stream_ordering, sub_worker, video_clean] =-=-=-
     // A stream ffmpeg cannot identify at all: ffprobe omits its codec_type (an MPEG-TS private-section PID, stream_type 0x05, as DVB recordings carry), and
-    // ffmpeg refuses any map of it, -map 0 included ("Cannot map stream ... unsupported type", exit 234 on jellyfin 7.1.4; -map 0 -map -0:N exits 0), so a
+    // ffmpeg refuses any map of it, -map 0 included ("Cannot map stream ... unsupported type", exit 234 on jellyfin 8.1.2; -map 0 -map -0:N exits 0), so a
     // remux keeping it fails on every requeue, in any container. clean_and_remux removes it; a run without that meets it here.
     const isUnidentifiedStream = (s) => !['video', 'audio', 'subtitle', 'attachment', 'data'].includes(codecTypeOf(s));
     // The streams a -c copy cannot carry as they are, which each remux here leaves out of its map: in every container a stream ffmpeg cannot identify,
     // and two data streams of the mp4 family. One is a stream ffprobe names no codec for (UNNAMED_CODECS, defined further down but set before any call
     // reaches this) - in practice a camera's tmcd timecode track - in mp4/m4v/m4a: the mp4 muxer refuses it outright ("Could not find tag for codec
-    // none", exit 234 on jellyfin 7.1.4) and takes the whole command down, so a -map 0 copy of such a file fails on every requeue. Its timecode
+    // none", exit 234 on jellyfin 8.1.2) and takes the whole command down, so a -map 0 copy of such a file fails on every requeue. Its timecode
     // survives where the muxer rebuilds it (isMp4RebuiltTimecode). mov copies the track as-is and is left alone. The other is the chapter track, in mov
     // too, which the muxer always rebuilds from the chapters (see isMp4ChapterTrack). clean_and_remux removes every such stream the muxer would not put
     // back, so in the designed stack only a run without it meets a lost one. The log line names each stream left out and says what carries over.
@@ -1466,7 +1466,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         + ' (clean_and_remux does that, or names any codec neither container stores)\n';
     // -=-=-= CONTAINER_REFUSES_COPY (+ containerRefusesCopy, copyRefusedSkipLine)  [audio_clean, stream_ordering, sub_worker, video_clean] =-=-=-
     // The cells where even a STREAM COPY back into the same container is refused: the muxer has no way to store the codec at all, so it refuses at header
-    // write whatever tag the stream carries (measured on jellyfin-ffmpeg 7.1.4, 2026-10-12; .wtv and .mxf 2026-11-14). Only another tool writes such a
+    // write whatever tag the stream carries (measured on jellyfin-ffmpeg 8.1.2, 2026-12-02). Only another tool writes such a
     // file - an AV1 .mov the mp4 muxer wrote, say - and a copy of its video back fails it on every requeue with nothing but ffmpeg's message (exit 234;
     // 255 from .wtv and .mxf). H.264 is no .wtv cell: a .wtv's own H.264 copies back whole, and only an avcC stream from another container is refused.
     // video_clean's CONTAINER_REFUSES_VIDEO holds these cells and more that fail only an ENCODE: avi/asf/wmv write whatever fourcc the stream carries, so an
@@ -1538,7 +1538,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     // ===== END SHARED: output muxer =====
     // ===== SHARED [audio_clean, stream_ordering]: mka cover-art refusal =====
     // -=-=-= mkaCarriesCoverArt + mkaCoverArtSkipLine  [audio_clean, stream_ordering] =-=-=-
-    // An audio-medium .mka with cover art is left untouched by audio_clean and stream_ordering alike. Production ffprobe (jellyfin 7.1.4) reports Matroska's
+    // An audio-medium .mka with cover art is left untouched by audio_clean and stream_ordering alike. Production ffprobe (jellyfin 8.1.2) reports Matroska's
     // image attachment as an attached_pic VIDEO stream - video/mjpeg, avg_frame_rate 0/0, probed last - so any video-typed stream in one is cover art. A plain
     // -c copy would write it back as a real V_MJPEG video TRACK, after which Tdarr reads the music file as a video and clean_and_remux renames it to .mkv; a
     // remux by these plugins keeps it an attachment only by copying the image out and attaching it again (matroskaCovers), which needs Tdarr's work directory
@@ -1950,20 +1950,20 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     // ===== SHARED [audio_clean, clean_and_remux, stream_ordering, sub_worker, video_clean]: unnamed subtitle codec =====
     // -=-=-= UNNAMED_CODECS / unnamedSub  [all five] =-=-=-
     // A subtitle stream ffmpeg cannot name, which ffprobe's JSON gives no codec_name ('' here; other writers print 'unknown' or 'none'): a Matroska CodecID
-    // this build maps to no codec - mkvmerge's WebVTT (S_TEXT/WEBVTT, common in web-sourced files, which neither jellyfin-ffmpeg 7.1.4 nor mainline 9.0.2
+    // this build maps to no codec - mkvmerge's WebVTT (S_TEXT/WEBVTT, common in web-sourced files, which neither jellyfin-ffmpeg 8.1.2 nor mainline 9.0.2
     // reads) above all, and S_TEXT/USF, S_KATE and S_IMAGE/BMP measured - an AVI txts stream ffmpeg cannot identify, or a NUT subtitle whose tag it does not
     // know. mp4 and mov give an unknown subtitle sample entry no subtitle type at all (it probes as data).
     const UNNAMED_CODECS = ['', 'unknown', 'none'];
     const unnamedSub = (s) => codecTypeOf(s) === 'subtitle' && UNNAMED_CODECS.includes(codecNameOf(s));
     // -=-=-= unnamedSubsRefused  [all five] =-=-=-
-    // The unnamed subtitles in `streams` a copy into `container` fails on (measured on jellyfin-ffmpeg 7.1.4, all six kinds above into every muxer the
+    // The unnamed subtitles in `streams` a copy into `container` fails on (measured on jellyfin-ffmpeg 8.1.2, all six kinds above into every muxer the
     // plugins write). Only the nut muxer keeps one: it writes the stream's own tag back, so a NUT subtitle with a tag ffmpeg does not know copies NUT -> NUT
     // and reads back the same, while one with no tag - every Matroska and AVI one - is refused ("No codec tag defined", exit 234). matroska refuses every
-    // one ("Subtitle codec 0 is not supported", exit 178), as do mp4 ("Could not find tag for codec none", 234), avi ("Subtitle streams other than DivX
-    // XSUB", 176) and webm (234); mov and asf take a tagged one and a .ts or MPEG-PS file any, but each reads it back as data, a video or a DVD subtitle, so
-    // no such file holds one to write back. A refusal takes the whole run down, sidecar outputs included, so every write of the file fails in ffmpeg on every
-    // requeue: each plugin stops a pass that would copy one its output refuses, naming it, and leaves a file it has nothing to write alone. clean_and_remux
-    // writes only matroska and mp4, so its mux gate counts every unnamed subtitle refused.
+    // one ("Subtitle codec none (0) is not supported", exit 178 on macOS, 218 on Linux), as do mp4 ("Could not find tag for codec none", 234), avi ("Subtitle
+    // streams other than DivX XSUB", 176) and webm (234); mov and asf take a tagged one and a .ts or MPEG-PS file any, but each reads it back as data, a video
+    // or a DVD subtitle, so no such file holds one to write back. A refusal takes the whole run down, sidecar outputs included, so every write of the file
+    // fails in ffmpeg on every requeue: each plugin stops a pass that would copy one its output refuses, naming it, and leaves a file it has nothing to write
+    // alone. clean_and_remux writes only matroska and mp4, so its mux gate counts every unnamed subtitle refused.
     const unnamedSubsRefused = (container, streams) => streams.filter((s) => unnamedSub(s) && !(container === 'nut' && Number(s.codec_tag) > 0));
     // -=-=-= codecIdNote  [all five] =-=-=-
     // mediaInfo still reads the CodecID ffmpeg cannot map, which tells the user which format such a subtitle is: ' (S_TEXT/USF)', or '' unread.
@@ -2100,7 +2100,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     // muxer does not store the letters: mov_write_mdhd_tag looks the code up in ffmpeg's legacy Macintosh language table and writes 0x7fff ("unspecified") on
     // a miss, which the demuxer then excludes - so the track reads back with NO language at all, exit 0 and no warning from either side. That table predates
     // ISO 639-2/T and spells 15 of the 20 dual-spelling languages the /B way, so their /T spelling is precisely the one mov throws away (measured on
-    // jellyfin-ffmpeg 7.1.4: nld/deu/zho land 0x7fff, dut/ger/chi land a real code; 106 of the 184 codes to6392T can emit are dropped). It spells four of
+    // jellyfin-ffmpeg 8.1.2: nld/deu/zho land 0x7fff, dut/ger/chi land a real code; 106 of the 184 codes to6392T can emit are dropped). It spells four of
     // the others the /T way, so their /B spellings map back (fre -> fra, cze -> ces, rum -> ron, slo -> slk), and Maori has no row, as the table holds
     // it under no code. Each such row maps a spelling the muxer drops to the one it stores for the same language. Anyone extending this must re-measure
     // against the muxer: the table is a MIXTURE of /T and /B, so the ISO 639-2/B list is not a safe source. mp4/m4v/m4a pack the letters directly and keep
@@ -2114,7 +2114,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         nob: 'nor', nno: 'nor' });
     // -=-=-= MOV_LANG_STORED  [audio_clean, stream_ordering, sub_worker, video_clean] =-=-=-
     // Every code the mov muxer's table holds: written into a .mov, these 97 read back as written and every other code reads back with no language - a census
-    // of all 17,576 lower-case three-letter codes (and ENG, Eng, und and en, none stored) on jellyfin-ffmpeg 7.1.4, 2026-11-15. Swedish and Irish are there
+    // of all 17,576 lower-case three-letter codes (and ENG, Eng, und and en, none stored) on jellyfin-ffmpeg 8.1.2, 2026-12-02. Swedish and Irish are there
     // only as the Mac codes sve and iri, so swe, gle, hrv, srp and fil, among others, land 0x7fff; MOV_LANG respells the ones the table holds another way.
     const MOV_LANG_STORED = new Set(['alb', 'amh', 'ara', 'arm', 'asm', 'aym', 'aze', 'baq', 'bel', 'ben', 'bul', 'bur', 'cat', 'ces', 'chi', 'dan', 'dut',
         'dzo', 'eng', 'epo', 'est', 'fin', 'fra', 'geo', 'ger', 'gre', 'grn', 'guj', 'heb', 'hin', 'hun', 'ice', 'ind', 'iri', 'ita', 'jav', 'jpn', 'kan',
@@ -2124,7 +2124,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     // -=-=-= movLangRespellArgs (+ movLangRespelled, movLangDropped, movLangRespellLog)  [audio_clean, stream_ordering, sub_worker, video_clean] =-=-=-
     // The language writes a remux into .mov owes the tracks it copies or re-encodes: a .mov another tool wrote can hold a spelling the table lacks
     // (AVFoundation stores deu and nld), which the copy would lose, so each such language goes back in MOV_LANG's spelling and nothing else is touched (a
-    // census of 400 spellings on jellyfin-ffmpeg 7.1.4: the muxer drops every key and stores every value). Matched by the language itself - the output stream
+    // census of 400 spellings on jellyfin-ffmpeg 8.1.2: the muxer drops every key and stores every value). Matched by the language itself - the output stream
     // specifier m:language:<code> - so no output index is needed; a track whose language a run writes itself gets the same spelling (movLangCode).
     const movLangRespelled = (container, streams) => (container !== 'mov' ? [] : [...new Set(streams.map((s) => getTagCI(s?.tags, 'language')))]
         .filter((l) => MOV_LANG[l]));
@@ -2270,7 +2270,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     const dvNeedsDvFourcc = (s) => String(doviRecord(s)?.dv_bl_signal_compatibility_id) === '0';
     // -=-=-= movLosesDvBox (+ dvLostReadBack, movDvReadBack) [all five] =-=-=-
     // Whether a write into `container` takes this video stream's Dolby Vision box away. The mov muxer (MODE_MOV) writes no dvcC/dvvC box under any fourcc
-    // (0 of 96 readable .mov outputs, jellyfin 7.1.4), so -strict unofficial does not help: an iPhone Profile 8.4 .mov remuxed into .mov reads back as
+    // (0 of 110 readable .mov outputs, jellyfin 8.1.2), so -strict unofficial does not help: an iPhone Profile 8.4 .mov remuxed into .mov reads back as
     // plain HLG HEVC. `-f mp4` is no escape, as the mp4 muxer refuses that file's mebx tracks. clean_and_remux writes only mkv or mp4, so the box survives
     // when it runs first. A fourcc-only signal (a dvhe .mov whose box is gone) counts too, as the stream still reads as Dolby Vision; movDvLossLine says
     // it holds no box. Cover art is never the subject.
@@ -2286,13 +2286,13 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         return { ...s, side_data_list: [], color_transfer: others.length && !HDR_TRANSFERS.includes(trc) ? 'smpte2084' : trc, index: -1 };
     };
     // The same once a .mov write has taken the box. An untagged copy writes a dvh1 stream as hev1 and keeps dvhe, which still reads dv (both measured on
-    // jellyfin 7.1.4).
+    // jellyfin 8.1.2).
     const movDvReadBack = (container, s) => (movLosesDvBox(container, s) ? { ...dvLostReadBack(s),
         codec_tag_string: String(s.codec_tag_string || '').toLowerCase().trim() === 'dvh1' ? 'hev1' : s.codec_tag_string } : s);
     // -=-=-= dvCopyFourcc [all five] =-=-=-
     // The fourcc an mp4/m4v -c copy must give a video to keep its Profile 5 record, or '' where its own serves or none can. The muxer carries the source fourcc
     // through a copy, and under hev1/hvc1 the record is lost (dvNeedsDvFourcc), so each takes the Dolby Vision fourcc that reads its hvcC the same way: hev1
-    // (parameter sets in-band) dvhe, hvc1 dvh1. Both kept the record and decoded on jellyfin 7.1.4, a real Profile 5 copied each way. AV1 under av01 has none:
+    // (parameter sets in-band) dvhe, hvc1 dvh1. Both kept the record and decoded on jellyfin 8.1.2, a real Profile 5 copied each way. AV1 under av01 has none:
     // dav1 keeps the record, but production ffprobe then reads the stream as codec_name=unknown (awk-ffmpeg-test's dvbox:av1-p10-fourcc row re-measures it; its
     // dav1 cell reading av1 means AV1 has a Dolby Vision fourcc too). Nothing in .mov (movLosesDvBox).
     const dvCopyFourcc = (container, s) => {
@@ -2978,7 +2978,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     };
     // -=-=-= MOV_HANDLER_MAX_BYTES / movHandlerGrows / cutName / movNameCut / handlerNameFor  [all five] =-=-=-
     // mov stores the handler as a Pascal string, and ffmpeg's reader compares its length byte as a plain char (mov.c mov_read_hdlr), signed on x86 and Apple
-    // arm64: from 128 bytes up it reads the length byte back as part of the name (measured on jellyfin-ffmpeg 7.1.4, Mac arm64), so such a name grows by a byte
+    // arm64: from 128 bytes up it reads the length byte back as part of the name (measured on jellyfin-ffmpeg 8.1.2, Mac arm64), so such a name grows by a byte
     // on every remux, and from 256 the length wraps. 127 is the bound every node shares, so a mov handler is cut there (movNameCut) and the full title goes
     // into udta/name beside it when that box takes it (titleBoxTakes). mp4, m4v and m4a write a C string, which has no such limit.
     const MOV_HANDLER_MAX_BYTES = 127;
@@ -3387,15 +3387,17 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         return tb > 0 ? `~${kbpsToken(tb)}` : 'unknown bitrate';
     };
 
-    // Per-codec ceiling (bps) so a lossless or very-high-bitrate source (e.g. TrueHD ~4 Mbps) can't drag the transcode target absurdly high. AC3/EAC3 cap
-    // at their hard 640k limit; AAC/Opus cap generously per channel - well above transparent for any real content, but bounded.
+    // Per-codec ceiling (bps) so a lossless or very-high-bitrate source (e.g. TrueHD ~4 Mbps) can't drag the transcode target absurdly high. AC3 caps at
+    // its hard 640k limit and EAC3 at the same 640k by choice (its own limit is 6144k); AAC/Opus cap generously per channel - well above transparent for
+    // any real content, but bounded.
     const codecCeiling = (codec, channels) => {
         const ch = Math.max(1, Number(channels) || 1);
         // These only ever apply to tracks at or below each codec's channel maximum (the force/downmix paths block higher counts before encoding), but the
         // per-channel form stays correct regardless of channel count. Opus's ceiling (128k/ch) is deliberately half of ffmpeg's hard libopus limit (256k/ch)
-        // so a resolved Opus target can never be rejected by the encoder. AAC 160k/ch is generous but bounded. Limits verified on Linux/Windows/Mac
-        // jellyfin-ffmpeg 7.1.4: ac3 clamps at exactly 640k; eac3 clamps at 6144k (640k is our efficient near-transparent 5.1 target); native aac clamps
-        // ~185-208k/ch; libopus hard-ERRORS above 256k/ch (so 128k/ch is safe).
+        // so a resolved Opus target can never be rejected by the encoder. AAC 160k/ch is generous but bounded. Limits measured on jellyfin-ffmpeg 8.1.2
+        // (Linux/Windows/Mac; the eac3 refusal and the aac edges on the Mac): ac3 clamps at exactly 640k; eac3 does not clamp but hard-ERRORS above 6144k (exit
+        // 234, 'invalid bit rate. must be 3008 to 6144000'; 640k is our efficient near-transparent 5.1 target); native aac clamps at 184-205k/ch on 2-8
+        // channels and 214-215k mono; libopus hard-ERRORS above 256k/ch (so 128k/ch is safe).
         if (codec === 'ac3' || codec === 'eac3') return 640000;
         if (aacFamily(codec) === 'aac') return ch * 160000;   // 160k/ch (stereo 320k, 5.1 960k, 7.1 1.28M)
         if (codec === 'opus') return ch * 128000;   // 128k/ch (stereo 256k, 5.1 768k)
@@ -3435,14 +3437,15 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
 
     // The highest rate a re-encode may actually ASK each encoder for. Distinct from codecCeiling, which bounds a CONVERGENCE target (a foreign source landing
     // on one of our codecs) well below what the encoder would accept; this is the encoder's own limit, and applies where the rate we want is simply the
-    // source's. Verified on jellyfin-ffmpeg 7.1.4 (Linux/Windows/Mac): ac3 clamps at exactly 640k, eac3 at 6144k, native aac silently clamps around
-    // 185-208k/ch - but libopus HARD-ERRORS above 256k/ch, so for opus this is a real limit that aborts the job rather than a courtesy clamp.
+    // source's. Measured on jellyfin-ffmpeg 8.1.2 (see codecCeiling): ac3 clamps at exactly 640k and native aac silently around 184-205k/ch (214-215k mono) -
+    // but eac3 above 6144k and libopus above 256k/ch HARD-ERROR (exit 234), so for those two this is a real limit that aborts the job rather than a courtesy
+    // clamp.
     const encoderLimit = (codec, channels) => {
         const ch = Math.max(1, Number(channels) || 1);
         if (codec === 'ac3') return 640000;
         if (codec === 'eac3') return 6144000;
         if (codec === 'opus') return ch * 256000;   // libopus errors above this - never exceed it
-        return ch * 208000;                         // aac: the top of native aac's own clamp range (exceeding it is graceful, but pointless)
+        return ch * 208000;                         // aac: about native aac's own clamp (184-205k/ch, 215k mono), which takes a higher ask gracefully
     };
 
     // How far above the transparent point a matched source rate may sit before we stop believing it. A source ALREADY carrying more than this in the codec we
@@ -3867,8 +3870,8 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         const ac3Rematrix = (codec, stream) => ((codec === 'ac3' || codec === 'eac3') ? AC3_REMATRIXED.get(layoutKeyOf(stream)) : undefined);
         const encodedChannels = (codec, stream, channels) => ac3Rematrix(codec, stream)?.channels ?? channels;
         // The re-matrix as an explicit filter, so a loudness analysis and its correction measure the mix the encoder writes rather than the source's. Measured
-        // on jellyfin-ffmpeg 7.1.4 with uncorrelated noise on each speaker, under tv into ac3 and eac3: corrected on its own channels a 3.1.2 landed 1.26 LU
-        // under target and a 6.0 or hexagonal 0.85 LU over; behind this filter all three landed within 0.14 LU, the 3.1.2 with its LFE band-limited as real LFE
+        // on jellyfin-ffmpeg 8.1.2 with uncorrelated noise on each speaker, under tv into ac3 and eac3: corrected on its own channels a 3.1.2 landed 1.25 LU
+        // under target and a 6.0 or hexagonal 0.91 LU over; behind this filter all three landed within 0.14 LU, the 3.1.2 with its LFE band-limited as real LFE
         // content is. A full-band LFE still lands about 1 LU under: loudnorm counts a 4-channel input's index-3 LFE as a surround, and ac3/eac3 band-limit it
         // after the measurement. Byte-identical to the encoder's own re-matrix (6.0, 6.0(front), hexagonal and 3.1.2 into ac3 and eac3). '' for every other
         // encode.
@@ -3894,7 +3897,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         const LAYOUT_LOG_MAX = 60;   // a layout's echo: the longest real one, a 12-channel custom order, runs 54 characters
         // Why `codec` cannot take this track at its own channel count, as the clause a skip line ends on ('' when it can); the track is then left as it is
         // rather than encoded. Native aac refuses AAC_REFUSED_LAYOUTS and every custom order (exit 234 on every requeue). ac3/eac3 take a custom order but
-        // re-matrix it to a layout nobody measured - on jellyfin-ffmpeg 7.1.4 '4 channels (FL+FR+TFL+TFR)' came out stereo at -18.20 LUFS and '6 channels
+        // re-matrix it to a layout nobody measured - on jellyfin-ffmpeg 8.1.2 '4 channels (FL+FR+TFL+TFR)' came out stereo at -18.19 LUFS and '6 channels
         // (FL+FR+FC+LFE+FLC+FRC)' as 3.1 - so the written count, the loudness and the stamp would all be guesses. A fold to stereo or 5.1 is not refused
         // here: speakerPrefold says what swresample makes of a custom order.
         const layoutRefusal = (codec, stream) => {
@@ -3908,13 +3911,15 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         // An aac track with no ffprobe channel_layout carries an AAC program config element (PCE): ffmpeg's native aac writes 3.1, quad(side), 4.1, 5.0(side),
         // 5.1(side), 6.0, hexagonal, 6.1, 7.0, 7.1(wide), octagonal and their (front)/(back)/(wide-side) twins that way, so every ffmpeg aac 5.1 made from
         // ac3/eac3/dts has one. ffmpeg decodes it in the layout's own channel order but unlabelled, and only MediaInfo reads which layout it is. These are
-        // Tdarr's mediainfo.js 0.2.0 spellings (ChannelLayout, which carries the element order, then ChannelPositions) of the PCE jellyfin-ffmpeg 7.1.4 writes
-        // for each layout, measured 2026-11-06. No entry for 6.0 and hexagonal, which spell alike though their PCEs differ, nor for 6.0(front), which ffmpeg
+        // Tdarr's mediainfo.js 0.2.0 spellings (ChannelLayout, which carries the element order, then ChannelPositions) of the PCE jellyfin-ffmpeg 8.1.2 writes
+        // for each layout, measured 2026-12-02. No entry for 6.0 and hexagonal, which spell alike though their PCEs differ, nor for 6.0(front), which ffmpeg
         // decodes with its two front pairs swapped. Two residuals are accepted. A 5.0(back) written with a forced PCE (-aac_pce 1) spells exactly as the native
         // 5.0(side) one, so it is relabelled side: every channel stays at its index, only the surround pair's label moves, and dropping the row would leave
-        // every common 5.0(side) aac unconverted. In a .mov MediaInfo reads the chan atom instead, which ffmpeg writes by channel count alone (5.1(side), 6.0,
-        // 6.0(front) and hexagonal all read as 5.1, 3.1 and quad(side) as 4.0), and a .ts gives no positions, so no row can name a PCE there: those tracks take
-        // the unplaceable skip, and a stack is unaffected because clean_and_remux writes mkv or mp4 first. A Map, so probe text never reads a prototype member.
+        // every common 5.0(side) aac unconverted. In a .mov MediaInfo reads the chan atom instead: copied in, a PCE track gets one ffmpeg writes by channel
+        // count alone (5.1(side), 6.0, 6.0(front) and hexagonal all read as 5.1, 3.1 and quad(side) as 4.0), so no row names it and it takes the unplaceable
+        // skip - a stack is unaffected, because clean_and_remux writes mkv or mp4 first - while one ENCODED straight into a .mov carries its layout, so 3.1,
+        // quad(side) and 5.0(side) match their rows. A .ts gives the PCE's positions as an .mka does, and every row matches there (both measured on 8.1.2,
+        // every row copied and encoded). A Map, so probe text never reads a prototype member.
         const AAC_PCE_LAYOUTS = new Map([
             ['L R Ls Rs / Front: L R, Side: L R', 'quad(side)'],
             ['L R C LFE / Front: L C R, LFE', '3.1'],
@@ -3942,7 +3947,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         // in Matroska). Its 5.1.4 has side surrounds (SL/SR), as CANON_LAYOUTS lists it.
         const PREFOLD_COUNT_DEFAULT = new Map([[10, '5.1.4'], [12, '7.1.4'], [14, '9.1.4'], [16, '9.1.6'], [24, '22.2']]);
         // A non-aac track with no ffprobe layout whose decode no encoder or fold can place: an opus above two channels (mapping family 255, whose channels
-        // carry no meaning at all - measured on jellyfin-ffmpeg 7.1.4, a 6ch one to native aac exits 234 'Unsupported channel layout "6 channels"', and a 3ch
+        // carry no meaning at all - measured on jellyfin-ffmpeg 8.1.2, a 6ch one to native aac exits 234 'Unsupported channel layout "6 channels"', and a 3ch
         // one to ac3 behind loudnorm comes out with its third channel silent), and any codec at 3 or 7 channels, whose count default puts an LFE where a
         // full-range speaker sits (3 decodes as 2.1, so a 3.0's centre - its dialogue - is taken as LFE, and 7 as 6.1, so a 7.0's back left is): measured on
         // PCM in Matroska, a stereo fold drops that channel, a 5.1 fold puts it on the LFE, and at 3 channels ac3 and native aac write it silent. At 4, 5, 6
@@ -3959,22 +3964,22 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         // swresample refuses outright ("Input channel layout 'ambisonic 1' is not supported", exit 234).
         const layoutUnplaceable = (s) => (unlabelledPce(s) && !pceLayoutOf(s)) || noLayoutGuess(s) || /^ambisonic\b/i.test(String(s.channel_layout || ''));
         // The one decode layoutUnplaceable must not stop: an opus with no layout re-encoded to opus in place, which keeps its mapping family 255 (the encode
-        // carries -mapping_family 255). Measured on jellyfin-ffmpeg 7.1.4 through loudnorm at 3 to 8 channels, in mkv and mp4: exit 0, every channel at its
+        // carries -mapping_family 255). Measured on jellyfin-ffmpeg 8.1.2 through loudnorm at 3 to 8 channels, in mkv and mp4: exit 0, every channel at its
         // own index, and the output still reads no layout, so a later pass stops it from the same conversions. libopus's default mapping instead takes the
         // count's Vorbis layout: it moved channels at 5 and 7 (5.0, 6.1) and labelled every count, which a later pass would then convert or fold by. At 1 and
         // 2 channels that default is right: measured the same way, it keeps both channels in place and labels the track mono or stereo, where family 255
         // writes it unlabelled again, so a mono or stereo opus takes the default mapping.
         const opusInPlace = (s, targetCodec) => aacFamily(targetCodec) === 'opus' && codecFamilyOf(s) === 'opus' && noLayout(s) && s.awkChannels > 2;
         // Every decode of a named PCE that feeds an encoder or a fold starts with this relabel, `filter` chained behind it. Without it the decode takes the
-        // channel count's default layout and every encoder and fold places the speakers by that: measured 2026-11-11 on jellyfin-ffmpeg 7.1.4, one tone per
+        // channel count's default layout and every encoder and fold places the speakers by that: measured 2026-12-02 on jellyfin-ffmpeg 8.1.2, one tone per
         // speaker, ac3/eac3 put 3.1's centre and LFE and 4.1's LFE and back centre on the surrounds, libopus takes 4.1, 7.0, 7.1(wide) and octagonal as
         // layouts it accepts (octagonal's back left lands on the LFE), and a stereo or 5.1 fold of 7.0 or octagonal loses the back left. channelmap
-        // renames without mixing: measured 2026-11-06 on every AAC_PCE_LAYOUTS layout, an aac encode behind it writes back a byte-identical
+        // renames without mixing: measured 2026-12-02 on every AAC_PCE_LAYOUTS layout, an aac encode behind it writes back a byte-identical
         // AudioSpecificConfig with every channel's content at its position. Rejected: -ac N relabels to the count's default, which moves or loses a speaker
         // on 3.1, quad(side), 4.1, 6.0, hexagonal, 7.0, 7.1(wide) and octagonal (a 6.0 back centre becomes an LFE the encoder band-limits away), and
         // -ch_layout behind the correction's aresample remixes from that default (quad(side) loses a side channel).
         // A QuickTime Lt/Rt track (a .mov PCM 'downmix', DL+DR) is renamed stereo the same way: native aac and libopus refuse 'downmix' (exit 234), and
-        // ac3, eac3 and aac_at write it mono. Measured on jellyfin-ffmpeg 7.1.4 with a different tone on each side: behind the rename every one of them
+        // ac3, eac3 and aac_at write it mono. Measured on jellyfin-ffmpeg 8.1.2 with a different tone on each side: behind the rename every one of them
         // writes stereo with DL on FL and DR on FR, nothing mixed.
         const pceRelabel = (s, filter = '') => {
             const lay = pceLayoutOf(s) || (layoutKeyOf(s) === 'downmix' ? 'stereo' : '');
@@ -3993,8 +3998,8 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         };
 
         // The layouts libopus writes with every speaker in place. It HARD-ERRORS on a layout outside its RFC mappings, failing the whole job (2.1, 4.0,
-        // 5.0(side), 6.1(back) and quad(side) among them; re-verified 2026-10-12 via `anullsrc=channel_layout=X -c:a libopus` on jellyfin-ffmpeg 7.1.4), and it
-        // encodes 5.0 and 6.1 with speakers moved: measured 2026-11-11 on 7.1.4 with one tone per speaker, decoded by ffmpeg and by libopus itself, a 5.0
+        // 5.0(side), 6.1(back) and quad(side) among them; verified 2026-12-02 via `anullsrc=channel_layout=X -c:a libopus` on jellyfin-ffmpeg 8.1.2), and it
+        // encodes 5.0 and 6.1 with speakers moved: measured 2026-12-02 on 8.1.2 with one tone per speaker, decoded by ffmpeg and by libopus itself, a 5.0
         // comes back with FC heard in BR, BL in FC and BR in BL, and a 6.1 with FC heard in BC, BC in SL and SL in FC, while 3.0, quad, 5.1, 5.1(side) and 7.1
         // come back in place. So 5.0 and 6.1 are treated as refused. Rejected: a channelmap that pre-permutes them to cancel the move (it would move them
         // silently the day ffmpeg fixes the mapping), and padding them to 5.1 / 7.1 (it changes the channel count that titles, dedup and encodedChannels read).
@@ -4090,7 +4095,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
             // when guard_lossless is disabled). hasKnownRate still gates the rate DISPLAY below (a lossless track with no bitrate simply shows no "@ N kb/s").
             const trustedRate = (s) => hasKnownRate(s) || s.awkLossless;
             // The containers whose header stores a native aac fold's nominal rate, which the next pass reads back exactly: a 256k fold read back at 256000 (a
-            // 320k one at 320000) from avi, divx, wmv and asf on every source measured on jellyfin-ffmpeg 7.1.4. The rest store none, and what ffprobe reads
+            // 320k one at 320000) from avi, divx, wmv and asf on every source measured on jellyfin-ffmpeg 8.1.2. The rest store none, and what ffprobe reads
             // back instead follows the content, for a 256k encode of real program content often well below it: a probe-window parser average from MPEG-TS
             // (69349-254178, six sources), a whole-file average from 3gp (133916-230725, three; 256909 and 256006 on pink noise only) and the track's sample
             // sizes over its duration from the mp4 family (124937-267552, nineteen encodes of real program content, read alike from mp4, m4v, m4a and mov;
@@ -4102,7 +4107,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
             // at 2 channels, with none of the source's lossless, object-audio or Dolby Surround EX flags. It is priced at the rate its encode asks for only
             // where the next pass has been measured to read that rate back: an ac3 or eac3 fold on every container, whose frame headers carry it (a 224k fold
             // read back at 224000 by ffprobe from each container that holds it - mkv, mka, ts, avi, mpg, asf, wtv and the mp4 family - and by mediainfo.js
-            // 0.2.0 from all but wtv, within 0.04% from the mp4 family, measured on 7.1.4), and a native aac fold on AAC_FOLD_RATED. One measured exception:
+            // 0.2.0 from all but wtv, within 0.04% from the mp4 family, measured on 8.1.2), and a native aac fold on AAC_FOLD_RATED. One measured exception:
             // eac3 from a 44.1 kHz source is written at 223715, which ffprobe reads back from mkv, ts and the mp4 family and mediainfo.js from mov (224044
             // from mp4, m4v and m4a), so that fold is priced 0.13% above its read-back. Every other fold is judged with no rate: Matroska and Ogg read an aac
             // or opus fold back with none, AAC_FOLD_RATED says why a native aac fold is unpriced elsewhere, an opus fold is a VBR encode whose average follows
@@ -4603,7 +4608,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         // widenings this exists to catch were +1.8 to +5.5 LU. Below 0.5 a near-flat track's verdict turns on 0.1 LU of that jitter, and under codec_force or
         // a downmix a decline costs it a second lossy generation when the next pass corrects it.
         const LOUDNORM_LRA_ALLOWANCE_LU = 0.5;
-        // A trial runs loudnorm twice in dynamic mode (the correction, then the analysis) where the first pass runs it once: measured on jellyfin-ffmpeg 7.1.4
+        // A trial runs loudnorm twice in dynamic mode (the correction, then the analysis) where the first pass runs it once: measured on jellyfin-ffmpeg 8.1.2
         // at 2.2 to 2.4 times the first pass's wall time, so its kill-switch is the first pass's budget scaled by this, keeping the same headroom. The
         // check of a limited trim (buildLoudnormFilter) is the same pass with a gain and a limiter added, and takes the same budget.
         const LOUDNORM_TRIAL_TIMEOUT_FACTOR = 2.5;
@@ -4672,7 +4677,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
                 return { error: `ffmpeg exceeded the ${Math.round(timeoutMs / 60000)} min ${pass} timeout for this file's duration` };
             if (result.error) return { error: `could not start ffmpeg (${result.error.message})` };
             if (result.signal) return { error: `ffmpeg was killed from outside (signal ${result.signal})` };
-            // A codec this build has no decoder for is named, in ffmpeg's own words, so the quarantine says why (jellyfin-ffmpeg 7.1.4 on MPEG-H: '[aist#0:0/
+            // A codec this build has no decoder for is named, in ffmpeg's own words, so the quarantine says why (jellyfin-ffmpeg 8.1.2 on MPEG-H: '[aist#0:0/
             // mpegh_3d_audio @ 0x...] Decoding requested, but no decoder found for: mpegh_3d_audio', exit 234). Read only from a line of ffmpeg's own, which
             // starts with its bracketed context: a track title the input dump echoes is indented, so it cannot name a codec here.
             if (result.status !== 0) {
@@ -4705,7 +4710,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
                 // stream dumps echo every title and global tag at the same INFO level and land between the reports (an output whose track is shorter than
                 // loudnorm's ~3 s lookahead dumps at EOF, after a sibling has reported), but a dump indents every value and re-indents after an embedded
                 // newline, so no tag can put a marker or a brace at the start of a line. Read any looser way - from the first mention of the name, or the
-                // last block after it - a title carrying the marker text and a forged block was taken as a track's stats on jellyfin 7.1.4, passed
+                // last block after it - a title carrying the marker text and a forged block was taken as a track's stats on jellyfin 8.1.2, passed
                 // LOUDNORM_MEASURED_SHAPE, and set a +29 LU correction. \r?\n so a stderr written with CRLF line ends (Windows text mode) still matches.
                 const found = batch.map((idx, k) => {
                     let stats = null;
@@ -4788,7 +4793,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
                         + 'method_loudnorm=disabled for it');
             // loudnorm honours linear=true only while the measured LRA fits the target and linear gain keeps the peak under TP; otherwise it falls back to
             // dynamic mode, which OUTPUTS 192 kHz, and the encoder then picks the supported rate nearest that - native aac (and libfdk_aac, which lists the
-            // same rates) take 96 kHz, which many TV and hardware decoders refuse. Measured on jellyfin-ffmpeg 7.1.4: a 48 kHz source at measured_LRA 17
+            // same rates) take 96 kHz, which many TV and hardware decoders refuse. Measured on jellyfin-ffmpeg 8.1.2: a 48 kHz source at measured_LRA 17
             // under tv came out 96000 Hz on aac and 48000 on ac3/eac3/libopus/aac_at, and a 44.1 kHz one moved to 48000 even on ac3. The trailing
             // aresample returns every encoder to the source rate - or to 48 kHz, the video-standard rate, when neither probe reports one - and is a no-op in
             // linear mode.
@@ -4799,9 +4804,9 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
             // The applied chain, with `trim` (a level trim after the correction) ahead of the trailing aresample.
             const chain = (trim = '') => `${preFilter ? `${preFilter},` : ''}${correction}${trim},aresample=${srcRate}`;
             // loudnorm's own linear-mode test, mirrored exactly: the gain keeps the peak at or under TP, the range fits the preset's LRA, and no measured value
-            // sits at loudnorm's unset default (tp 99, thresh -70, lra 0, i 0). Proved on jellyfin-ffmpeg 7.1.4 by running the correction itself and reading
+            // sits at loudnorm's unset default (tp 99, thresh -70, lra 0, i 0). Proved on jellyfin-ffmpeg 8.1.2 by running the correction itself and reading
             // its normalization_type on both sides of the TP and LRA edges under all three presets, at each unset default, and at ten pairs whose
-            // floating-point sum lands either side of TP: 25 of 25 agree. A linear correction is a pure gain, lands on target and moves the range by at most a
+            // floating-point sum lands either side of TP: 26 of 26 agree. A linear correction is a pure gain, lands on target and moves the range by at most a
             // bin, so a trial could never decline it, nor a trim move it. (loudnorm also runs linear on an input under 3 s; such a track takes the trial.)
             const [mI, mTp, mLra, mThresh] = [stats.input_i, stats.input_tp, stats.input_lra, stats.input_thresh].map(Number);
             const linear = mTp !== 99 && mThresh !== -70 && mLra !== 0 && mI !== 0 && mTp + (preset.I - mI) <= preset.TP && mLra <= preset.LRA;
@@ -4917,11 +4922,11 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         const AUDIO_DIGEST_TIMEOUT_MS = 20000;
         const AUDIO_DIGEST_BUDGET_MS = 60000;
         let audioDigestMs = 0;
-        // The packet MD5s of a track's first `packets` packets, or null: field 5 of `-f framemd5 -format_version 1`. At that version neither 7.1.4 nor 9.0.2
-        // prints side data; the default version 2 appends it after the hash (of the codecs measured: 9.0.2 on the first line of an ac3, eac3, aac, opus or mp3
-        // track, both builds on the last line of an opus or mp3 track), so field 5 is read, never the last field. A synthetic node (__awkCap) answers from
-        // __awkCap.audioDigest[<absolute stream index>] - raw framemd5 text, a missing key being a failed read - and never spawns; the slice stands in for
-        // -frames:a, so the widening runs on it too. SIGKILL because ffmpeg ignores a SIGTERM once it is running.
+        // The packet MD5s of a track's first `packets` packets, or null: field 5 of `-f framemd5 -format_version 1`. At that version neither 8.1.2 nor 9.0.2
+        // prints side data; the default version 2 appends it after the hash (of the codecs measured: both builds on the first line of an ac3, eac3, aac, opus
+        // or mp3 track, and on the last line of an opus or mp3 track - 8.1.2 in mkv, not mp4), so field 5 is read, never the last field. A synthetic node
+        // (__awkCap) answers from __awkCap.audioDigest[<absolute stream index>] - raw framemd5 text, a missing key being a failed read - and never spawns; the
+        // slice stands in for -frames:a, so the widening runs on it too. SIGKILL because ffmpeg ignores a SIGTERM once it is running.
         const audioPacketHashes = (absIndex, packets) => {
             const cap = otherArguments && otherArguments.__awkCap;
             let text = null;
@@ -5229,7 +5234,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
             return buildPanMatrix(channelList);
         };
 
-        // Every fold sums channels, and on a hot mix that lands above full scale. Measured on jellyfin-ffmpeg 7.1.4 with three hot corpus samples (eac3
+        // Every fold sums channels, and on a hot mix that lands above full scale. Measured on jellyfin-ffmpeg 8.1.2 with three hot corpus samples (eac3
         // 5.1.2, DTS-HD 7.1, DTS:X 7.1.4): a stereo fold peaked +2.30/+4.37/+2.85 dBFS, the default fold exactly as hot as the dialogue pan, because
         // swresample normalises its matrix only for INTEGER output and every stereo encoder here takes float; the dialogue pan on a 24-bit (s32p) source ran
         // in the integer domain and hard-clipped at 0.00 dBFS instead; and the 5.1 fold from 7.1 peaked +1.83 dBFS. So every fold runs in float and ends in
@@ -5871,10 +5876,11 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
                             const guarded = guardBlocks(ffstream, codecStereo, 2, channels);
                             const two = stereoArg(guarded ? newStreamOutputIdx : outputAudioIdx, ffstream, true);
                             // The fold's verdict is cached in the route-scoped 'f' stamp, never the 'c' one: stereoArg measured the stereo FOLD, which this
-                            // track never becomes here. A fold reads 0.95-3.0 LU quieter than the track natively (0.12 LU only on pure dialogue; measured on
-                            // jellyfin-ffmpeg 7.1.4), past LOUDNORM_TOLERANCE_LU, so a 'c' stamp would claim the surround content is at target and, once the
-                            // settings stop routing the track through the remix, suppress its correction for good; the 'f' stamp is trusted only on this route
-                            // (loudnormStampSkips). A container that keeps no stamp pays one analysis per pass, and a trial when the fold is declined.
+                            // track never becomes here. A fold reads from 3.29 LU quieter to 2.61 LU louder than the track natively (19 public multichannel
+                            // samples, 0.00 on FC-only dialogue; measured on jellyfin-ffmpeg 8.1.2), so it can differ by more than LOUDNORM_TOLERANCE_LU either
+                            // way, and a 'c' stamp would claim the surround content is at target and, once the settings stop routing the track through the
+                            // remix, suppress its correction for good; the 'f' stamp is trusted only on this route (loudnormStampSkips). A container that keeps
+                            // no stamp pays one analysis per pass, and a trial when the fold is declined.
                             if (!two.changed) {
                                 // A correction its trial declined has said why already (buildLoudnormFilter).
                                 if (!two.declined) {
@@ -5959,7 +5965,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
                         ac3FoldNote(targetCodec, ffstream, record.channels, channels)].filter(Boolean);
                     workDone += `☐${streamTag(ffstream.index)}[method_loudnorm=${methodLoudnorm}] Normalizing ${ffstreamCodec} ${channels}ch @ ${srcRateStr} → `
                         + `${targetCodec} ${record.channels}ch @ ${kbpsToken(dstBps)}${notes.length ? ` (${notes.join('; ')})` : ''}\n`;
-                    // The PCE or Lt/Rt rename (pceRelabel) goes ahead of the correction, not into its analysis: measured 2026-11-06 on jellyfin-ffmpeg 7.1.4
+                    // The PCE or Lt/Rt rename (pceRelabel) goes ahead of the correction, not into its analysis: measured 2026-12-02 on jellyfin-ffmpeg 8.1.2
                     // on every AAC_PCE_LAYOUTS layout, the loudness it measures is unchanged, so the prefetch serves the track. An opus relabel or an ac3
                     // re-matrix is already the filter's start.
                     replaceInPlace(outputAudioIdx, `${audioEncoder(targetCodec)}${dstBitArg} -filter:a:${outputAudioIdx} `
@@ -5972,7 +5978,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
 
 
         // An ENCODED appended track after the file's attachment streams fails the Matroska mux ('Received a packet for an attachment stream', exit 234,
-        // measured on jellyfin 7.1.4 with one font), so attachments are mapped after the appended tracks, and summarised there. They are not audio, so every
+        // measured on jellyfin 8.1.2 with one font), so attachments are mapped after the appended tracks, and summarised there. They are not audio, so every
         // a:N index holds.
         const attachLast = appendedAudio.length > 0 && isMatroskaFamily(dstContainer)
             && file.ffProbeData.streams.some((s) => codecTypeOf(s) === 'attachment');
