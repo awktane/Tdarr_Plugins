@@ -36,7 +36,7 @@ const details = () => ({
                      -Embedded fonts are kept while a styled subtitle that uses them (ASS/SSA) survives, and removed once orphaned. Unidentifiable
                          attachments are left untouched on mkv, and dropped for an mp4 target (which cannot carry any attachment) when
                          guard_container_loss is disabled.\n\n`,
-    Version: '4.999.112',
+    Version: '4.999.113',
     Tags: 'pre-processing,ffmpeg,configurable',
     Inputs: [
         {
@@ -2237,13 +2237,14 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     // this build can encode, or that exists as a real sample, is testable at all, and matroska accepted nearly everything offered (every lossless video
     // codec, wmav1/wmav2, the adpcm family bar the two above, aac_latm, VVC, DTS, TrueHD). rawvideo is judged by its pixel format instead (below).
     const MKV_UNMUXABLE = ['mpegh_3d_audio'];
-    // The pixel formats matroska stores rawvideo in: a census of all 185 this build can output, each copied into mkv on 7.1.4, kept these 14 and refused the
-    // other 171 with "Raw RGB is not supported Natively in Matroska" (exit 234) - not just RGB (rgba is kept), but 4:4:4, every high-bit-depth format, gray16
-    // and pal8 too. So rawvideo counts as refused by matroska only when its pix_fmt is read and is not one of these: listing the codec would refuse every
-    // storable file (a wrong row costs the user their file, a missing one only a diagnosis). Not -allow_raw_vfw: that mode round-trips bgr24 alone (170 other
-    // formats read back as bgr24), and a track it writes does not copy back without the flag (exit 234), so every write-back plugin would need it.
+    // The pixel formats matroska stores rawvideo in: a census of all 204 this build can output, each copied into mkv (jellyfin-ffmpeg 8.1.2, 2026-12-02),
+    // kept these 22 and refused the other 182 with "Raw RGB is not supported Natively in Matroska" (exit 234) - not just RGB (rgba is kept), but yuv444p,
+    // every planar high-bit-depth format, gray16 and pal8 too; of 4:4:4 and above 8 bits only the packed formats pass (ayuv, uyva, vyu444, v30xle, xv30le,
+    // xv48le, y210le, y216le). So rawvideo counts as refused by matroska only when its pix_fmt is read and is not one of these: listing the codec would
+    // refuse every storable file (a wrong row costs the user their file, a missing one only a diagnosis). Not -allow_raw_vfw: it round-trips bgr24 alone
+    // (181 other formats read back as bgr24), and a track it writes does not copy back without the flag (exit 234), so every write-back plugin would need it.
     const MKV_RAWVIDEO_PIX_FMTS = ['yuv420p', 'yuvj420p', 'yuv422p', 'yuvj422p', 'yuv410p', 'yuv411p', 'yuyv422', 'uyvy422', 'yvyu422', 'nv12', 'nv21', 'gray',
-        'rgba', 'vuya'];
+        'rgba', 'vuya', 'ayuv', 'uyva', 'vyu444', 'v30xle', 'xv30le', 'xv48le', 'y210le', 'y216le'];
     // The one codec mp4 gates rather than refuses: it answers "truehd in MP4 support is experimental, add '-strict -2'" (rc 88), and an OUTPUT-side -strict
     // experimental / -2 does satisfy it (-strict unofficial does not). That flag is deliberately NOT used to force a conversion - it writes a valid but
     // non-standard file most players cannot decode, trading a loud diagnosable failure for a quiet unplayable one - so a truehd mkv bound for mp4 is gated
