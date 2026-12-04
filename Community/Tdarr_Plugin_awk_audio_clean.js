@@ -15,7 +15,7 @@ const details = () => ({
                   closed captions); stream_ordering last.\n\n
                   Because it can delete and re-encode audio, set the options deliberately - this can be destructive, especially with incorrectly
                   tagged audio tracks`,
-    Version: '4.999.119',
+    Version: '4.999.120',
     Tags: 'pre-processing,ffmpeg,audio_only,configurable',
     Inputs: [
         {
@@ -4690,12 +4690,16 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         };
 
         // Distinct tracks measured by ONE ffmpeg instead of one each: a -map/-af/null output per track, every loudnorm named loudnorm@rN so its block is
-        // tied back by name - the outputs print in no stable order. Measured 2026-10-13 on jellyfin 7.1.4 against a real 737 s TrueHD 7.1 + ac3 + eac3 + ac3
-        // remux: four tracks took 150-187 s against 299-363 s one by one, from local disk and SMB alike, with byte-identical stats - the outputs decode and
-        // filter in parallel and the file is read once. The SAME track measured twice (a 7.1 and its stereo fold) gained nothing (100-143 s against 108-144
-        // s), so the downmix / codec_force / remix sites keep one pass each and only the leftovers loop - distinct tracks, all known before it emits - is
+        // tied back by name - the outputs print in no stable order. Measured on jellyfin-ffmpeg 8.1.2 against a 94 s TrueHD 7.1 + ac3 + eac3 + ac3 remux:
+        // four tracks took 15.5-16.8 s against 28.7-33.7 s one by one (1.76-2.01x faster), with identical stats - the outputs decode and filter on parallel
+        // threads for the same CPU (a two-track batch: 30.1 s against 29.5 s one by one) and the file is read once, where a NAS cache is read whole by every
+        // pass. Why not batch the downmix / codec_force / remix sites too: each is decided only as the main loop reaches its track, so batching them would
+        // split that loop into a plan and an emit phase, for less - a 7.1 and its folds are the SAME track, which batched costs the same CPU (0.93-1.01x one
+        // by one's) and runs only 1.14-1.46x faster, on idle cores (nothing once a node's other workers keep them busy), while the read it saves counts only
+        // when several workers share the NAS link. So they keep one pass each, and only the leftovers loop - distinct tracks, all known before it emits - is
         // batched. A batch that fails in any way measures nothing: each track then takes its own pass, which names the culprit. Its kill-switch is the
-        // sequential total, one per-track budget each under the same cap. LOUDNORM_BATCH_MAX bounds the parallel filter instances (~217 MB each) to ~1.7 GB.
+        // sequential total, one per-track budget each under the same cap. LOUDNORM_BATCH_MAX bounds the parallel filter instances: on 8.1.2 (Linux) one
+        // 8-channel analysis peaks at 212-221 MB and a batch of eight at 1.5 GB.
         const LOUDNORM_BATCH_MAX = 8;
         const prefetchLoudness = (srcAudioIdxs, preset) => {
             for (let at = 0; srcAudioIdxs.length - at >= 2; at += LOUDNORM_BATCH_MAX) {
@@ -4838,7 +4842,11 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
             // has a loudness cost of its own, and on dense transients it takes more than the gain adds - measured on jellyfin-ffmpeg 8.1.2 on pink noise
             // bursts, a trial at -16.87 LUFS trimmed +0.87 dB read -16.97, and was written -17.04 by native aac and -17.05 by ac3 where untrimmed it was
             // written -16.95 - so a limited trim is measured once more as it will be applied, the same pass as the trial with a gain and a limiter added.
-            // A trial wider than its source gets no trim: a gain cannot narrow it.
+            // Every limited trim is checked, however small. On jellyfin-ffmpeg 8.1.2 13 of 14 dynamic trials of real tracks landed 0.00-0.09 LU short with
+            // the peak past the limiter, so every trim after them was limited, and its check took 28-41% of the loudness CPU; but where the peak is a steady
+            // tone (a 5.1 with a 40 Hz LFE sine) the limiter took 0.38-0.55 LU off a 0.14-0.22 dB trim, which applied unmeasured lands 0.24-0.38 LU further
+            // from target than the untrimmed trial the check keeps (0.18-0.41 as written by ac3 and aac). A trial wider than its source gets no trim: a gain
+            // cannot narrow it.
             const raw = Number.isFinite(t.i) && !t.wider ? Math.round((preset.I - t.i) * 100) / 100 : 0;
             const trim = Math.abs(raw) < LOUDNORM_TRIM_MIN_DB ? 0 : raw;
             const ceiling = preset.TP - LOUDNORM_TRIM_PEAK_MARGIN_DB;
@@ -4870,12 +4878,12 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
                         + `loudnorm stays "${methodLoudnorm}"` : ''}\n`;
                 return { filter: preFilter, changed: false, measured: false, declined: true, recorded };
             }
-            // What is written still differs from target by the limiter's own cost (0.17-0.24 LU on synthetic edge and dense tracks, at most 0.02 on real
-            // film) and encoder drift, whose sign depends on the track: on jellyfin-ffmpeg 8.1.2, native aac wrote a 180 s stereo film track 0.13 LU louder
-            // and 0.5 LU wider than its trial at 256k (0.29 / 1.4 at 128k) and aac_at 0.07 quieter, but the 5.1 film above 0.33 LU quieter at 512k with its
-            // range unchanged; libopus within 0.03 LU of its trial over 90 corrections of six real tracks, bar a 5.1 at 131k (0.44 LU quieter at worst). On
-            // 7.1.4 ac3 stayed within 0.1 LU of its trial on five real tracks and 0.34 on a 16 s clip, and eac3 within 0.05. Native aac 5.1 at 96k-256k lands
-            // 0.4 to 1.1 LU over target (worst 1.10, at 96k).
+            // What is written still differs from target by the limiter's own cost (on jellyfin-ffmpeg 8.1.2, 0.00-0.05 LU over nine trims of six real tracks
+            // and up to 0.74 on pink-noise bursts, where a 0.82 dB trim its check kept moved the track 0.08 LU) and encoder drift, whose sign depends on the
+            // track: on 8.1.2, native aac wrote a 180 s stereo film track 0.13 LU louder and 0.5 LU wider than its trial at 256k (0.29 / 1.4 at 128k) and
+            // aac_at 0.07 quieter, but the 5.1 film above 0.33 LU quieter at 512k with its range unchanged; libopus within 0.03 LU of its trial over 90
+            // corrections of six real tracks, bar a 5.1 at 131k (0.44 LU quieter at worst); ac3 and eac3 within 0.12 LU of it over nine corrections of six
+            // real tracks at 640k (5.1) and 224k (stereo). Native aac 5.1 at 96k-256k lands 0.4 to 1.1 LU over target (worst 1.10, at 96k).
             return { filter: best.filter, changed: true, measured: true };
         };
 
