@@ -46,7 +46,7 @@ const details = () => ({
                 Embedded closed captions are why this plugin goes before video_clean: re-encoding the video is the one thing that can destroy them. Extract
                 with remove_source stops the file in a library that writes its output to another folder (folder-to-folder), since the sidecars would land
                 beside the source, where the output never sees them.`,
-    Version: '3.999.142',
+    Version: '3.999.143',
     Tags: 'pre-processing,post-processing,ffmpeg,subtitle only,configurable',
     Inputs: [
         {
@@ -68,8 +68,10 @@ const details = () => ({
                 \\nextract: pull embedded text subtitles out of the video into sidecar files beside it.
                 \\nimport: mux sidecar files sitting beside the video back into it. A sidecar ffmpeg cannot read whole (a legacy character set such as
                 Windows-1252) stays on disk with a line saying so; save it as UTF-8 to import it. So does one it cannot read at all - an empty .srt or
-                .ass, or an srt whose cues have no numbers - while the others still go in. A sidecar it imported that something later removed from
-                the file - clean_and_remux's language_sub or remove_sub_sdh, say - is not imported again, and stays on disk; rename it to bring it back.
+                .ass, or an srt whose cues have no numbers - while the others still go in. So does a sidecar whose cues are the first ones of the track
+                it was extracted from, still in the file, ending over 1 s early - what an extract cut short leaves, or an edit that trimmed the end; give
+                it a title of its own to import it. A sidecar it imported that something later removed from the file - clean_and_remux's language_sub
+                or remove_sub_sdh, say - is not imported again, and stays on disk; rename it to bring it back.
                 Matching only_languages to language_sub skips that one wasted import. While deduplicate compares text, a sidecar whose cues are an embedded
                 track's, every one moved by the same amount of at most 0.1 s - what converting an mp4 to mkv does to a sidecar extracted with
                 remove_source=false - counts as that track: it is not imported and stays on disk, so a sidecar you re-timed by less than 0.1 s is not
@@ -3747,6 +3749,11 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     };
     // Parse each scanned path as a sidecar, carrying its relative path along as the identity everything downstream keys on.
     const parseSidecarRel = (rel) => { const p = parseSidecar(relBasename(rel)); return p ? { ...p, rel } : null; };
+    // Sidecar name n with its s<N> token at index i - the name the same track has at another index - or null when n has none.
+    const atIndex = (n, i) => {
+        const p = parseSidecar(n); const bare = ownSidecarBare(n);
+        return p && p.index !== null ? `${n.slice(0, n.length - bare.length)}${videoBase}.s${i}.${bare.slice(`${videoBase}.s${p.index}.`.length)}` : null;
+    };
     // ====== END SUBTITLE SIDECAR HELPERS ======
 
     // ====== UNMAPPED-NODE LIBRARY ACCESS (method_unmapped) ======
@@ -4409,6 +4416,8 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     const embeddedCues = new Map();
     // And its text apart from its timing (timingApart): what shiftedTrack holds a sidecar to.
     const embeddedTiming = new Map();
+    // And its cue texts one by one (cueTexts): what existingSidecarVerdict holds a copy's to before calling it cut short (cueTimesFit).
+    const embeddedTexts = new Map();
     // And its cue texts without their tags (untaggedCueKey): what goneSinceImport holds an unchanged sidecar to.
     const embeddedUntagged = new Map();
 
@@ -4472,6 +4481,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
                     embeddedSpan.set(idx, cueSpan(text, ext));
                     embeddedCues.set(idx, cueTextKey(text, ext));
                     embeddedTiming.set(idx, timingApart(buf, ext));
+                    embeddedTexts.set(idx, cueTexts(text, ext));
                     embeddedUntagged.set(idx, untaggedCueKey(text, ext));
                     // A track that decoded to no cues is EMPTY, not a duplicate. It gets no hash deliberately: every empty track would otherwise hash
                     // alike and be reported as a copy of the others, which describes the wrong problem and leaves one empty track standing.
@@ -4612,6 +4622,9 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
             span: cueSpan(text, 'ass'),
             // Its subtitle apart from its timing (timingApart): an earlier import's track that holds it at other times (goneSinceImport).
             timing: timingApart(b.buf, 'ass'),
+            // Its cue texts, as one key (cueTextKey) and one by one (cueTexts), which with the three above are what existingSidecarVerdict judges it on.
+            cues: cueTextKey(text, 'ass'),
+            texts: cueTexts(text, 'ass'),
         };
         return memo.content;
     };
@@ -4714,6 +4727,32 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
             }
         }
         return best;
+    };
+    // Whether cue times `copy` are track's (timingApart's, in ms), every cue moved by one shift of at most SHIFT_MAX_MS, to within 10 ms (ASS's centisecond):
+    // all of them (`all`), or its first ones, the copy's last end left out as a cut mid-cue can take it. Tried in the order each side is written, then in start
+    // order, ties as written: a run killed partway leaves a sidecar cut in the order ffmpeg writes it, an ass in script order, while a run that fails partway
+    // and a bundle's cut keep the cues that start first, and ffmpeg reads a bundle's out in script order (measured on 8.1.2: a plain ass written to 30 s, as a
+    // run failing there finalises it, held the sign at 28.5 s but not the 30 s line typeset ahead of it; a bundle cut inside its cluster data held 198 of 400
+    // lines and two signs typeset after them, which index by index were no prefix of the track's; in start order a plain ass cut ahead of a sign typeset after
+    // its dialogue was none, nor, ties sorted by end, a copy cut after the first of two cues starting together). Matched to its first ones, the copy must hold
+    // the track's cue texts there too (cueTexts, each side's paired by position with its own times, so the text a cut inside a timing line leaves pairs with
+    // none), its last cue only the start of the track's - a cut mid-cue keeps that, with U+FFFD where it fell inside a character, and none where it fell among
+    // an ass Dialogue line's fields, which timingApart reads as a cue and cueTexts does not - as cue times alone prove no cut (measured on 8.1.2: an untitled
+    // eng track whose 10 cues start where the other's first 10 do read as that one's cut copy, its only copy held back with advice to delete it).
+    const cueTimesFit = (copy, track, all, copyTexts = [], trackTexts = []) => {
+        if (!copy?.length || !track?.length || copy.length > track.length || (all && copy.length !== track.length)) return false;
+        const holds = (c, t, last) => (last && c === undefined)
+            || (typeof c === 'string' && typeof t === 'string' && (last ? t.startsWith(c.replace(/\uFFFD$/, '')) : c === t));
+        const fits = (order) => {
+            const [a, b] = [[copy, copyTexts], [track, trackTexts]].map(([x, t]) => order(x.map(([s, e], i) => [s, e, t[i]])));
+            if (!all && !a.every(([, , c], i) => holds(c, b[i][2], i === a.length - 1))) return false;
+            let lo = Infinity; let hi = -Infinity;
+            a.forEach(([s, e], i) => {
+                for (const d of (all || i < a.length - 1 ? [b[i][0] - s, b[i][1] - e] : [b[i][0] - s])) { lo = Math.min(lo, d); hi = Math.max(hi, d); }
+            });
+            return hi - lo <= 10 && Math.max(-lo, hi) <= SHIFT_MAX_MS;
+        };
+        return fits((r) => r) || fits((r) => r.sort((p, q) => p[0] - q[0]));
     };
     // The delays, in whole milliseconds, an audio stream of the file being judged starts with: its start (ffprobe's start_time, else mediaInfo's Delay, in
     // seconds) and its encoder's padding (initial_padding samples at sample_rate). The ffmpeg command line takes a file's start off every packet, so on 8.1.2
@@ -4932,33 +4971,47 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         && !holders.some((s) => s.disposition?.original === 1)
         ? `☒[remove_source=true] The original-language role ${logSafe(f.rel)} named is lost with it - ${isMp4Family(dstContainer)
             ? `${dstContainer} stores no original flag` : 'no track holding its text has the flag'}\n` : '');
-    // What a sidecar already at an extract's name is worth when remove_source is about to strip the stream it copies - an earlier run's file there would
-    // otherwise become the ONLY copy, unexamined. { state }: 'whole' when it holds this stream's text exactly, or when its last cue starts no more than
-    // CUE_SPAN_SLACK_S before the stream's own (an edit that kept the timeline - trusted, as it always was); 'aborted' when it is empty, cue-less, or a
-    // bundle ffmpeg cannot decode while the stream has cues - what an interrupted run leaves (readBundleSubtitle); 'short' (+ last, streamLast) when its
-    // last cue starts earlier than that - a run that failed partway still finalises its outputs, and an edit can cut the tail, so neither may take the
-    // only copy, and a cue held past the cut leaves the end where it was (cueSpan); 'unreadable'
-    // when its text holds a NUL beside other text (unreadableText); 'unknown' when either side could not be read, and the caller keeps its old answer. p is
-    // the file read: the library's, or a copy the file API route downloaded (existingSidecarVerdictRemote); rel names it, for its extension.
-    const existingSidecarVerdict = (s, rel, bundle, subs, p = libPathOf(rel)) => {
+    // What a sidecar is worth against stream s, which it may have been extracted from: a file at the name of a stream remove_source is about to strip would
+    // otherwise become the ONLY copy, unexamined, and the import holds back a copy cut short of a stream still in the file. { state }: 'whole' when it holds
+    // the stream's text, its cue texts at other times (cueTextKey: a re-timed edit) or its cue times with other text (cueTimesFit: a text edit), or the stream
+    // has no cue; 'aborted' when it is empty, cue-less, or a bundle ffmpeg cannot decode while the stream has cues - what an interrupted run leaves
+    // (readBundleSubtitle); 'short' (+ last, streamLast) when its cues are the stream's first ones, by their times and texts (cueTimesFit), and its last starts
+    // more than CUE_SPAN_SLACK_S before the stream's - a run that failed partway still finalises its outputs, and an edit can cut the tail, so neither may take
+    // the only copy, and a cue held past the cut leaves the end where it was (cueSpan); 'other' when it is none of these: another subtitle's copy a renumbering
+    // left at the name, or an edit of both text and timing (measured on 8.1.2: of two untitled eng srt tracks, the 4000-cue one, moved up to the index of the
+    // 40-cue one an earlier cycle stripped, was stripped on that one's copy, whose last cue starts 0.8 s before its own, and its whole text kept nowhere);
+    // 'unreadable' when its text holds a NUL beside other text (unreadableText); 'unknown' when either side could not be read, and the caller keeps its old
+    // answer. p is the file read: the library's, or a copy the file API route downloaded (existingSidecarVerdictRemote); rel names it, for its extension;
+    // `read` is a bundle's subtitle as bundleContent read it out, so the import reads no bundle twice.
+    const existingSidecarVerdict = (s, rel, bundle, subs, p = libPathOf(rel), read = null) => {
         const hashes = embeddedTextHashes(subs);
         const span = embeddedSpan.get(s.index);
         if (!hashes || !span) return { state: 'unknown' };
         const ext = bundle ? 'ass' : path.extname(rel).slice(1).toLowerCase();
-        let buf = null;   // the copy's decoded text; null = a bundle ffmpeg could not decode
-        if (bundle) {
-            const b = readBundleSubtitle(p);
-            if (b.state === 'unknown') return { state: 'unknown' };
-            if (b.state === 'ok') ({ buf } = b);
-        } else {
-            try { buf = Buffer.from(readTextCapped(p, SIDECAR_HASH_MAX), 'utf8'); } catch (e) { return { state: 'unknown' }; }
-            if (unreadableText(buf.toString('utf8'))) return { state: 'unreadable' };
+        let copy = read;   // the copy's { sha1, span, cues, timing, texts }; none for a bundle ffmpeg could not decode
+        if (!copy) {
+            let buf = null;
+            if (bundle) {
+                const b = readBundleSubtitle(p);
+                if (b.state === 'unknown') return { state: 'unknown' };
+                if (b.state === 'ok') ({ buf } = b);
+            } else {
+                try { buf = Buffer.from(readTextCapped(p, SIDECAR_HASH_MAX), 'utf8'); } catch (e) { return { state: 'unknown' }; }
+                if (unreadableText(buf.toString('utf8'))) return { state: 'unreadable' };
+            }
+            const text = buf ? buf.toString('utf8') : '';
+            copy = buf ? { sha1: subTextHash(buf, `.${ext}`), span: cueSpan(text, ext), cues: cueTextKey(text, ext), timing: timingApart(buf, ext),
+                texts: cueTexts(text, ext) } : { span: { cues: 0, end: 0, last: 0 } };
         }
         const own = hashes.get(s.index);
-        if (buf && own && subTextHash(buf, `.${ext}`) === own) return { state: 'whole' };
-        const copy = buf ? cueSpan(buf.toString('utf8'), ext) : { cues: 0, end: 0, last: 0 };
-        if (!copy.cues) return { state: span.cues ? 'aborted' : 'whole' };   // an empty copy of an empty stream is a copy
-        return copy.last < span.last - CUE_SPAN_SLACK_S ? { state: 'short', last: copy.last, streamLast: span.last } : { state: 'whole' };
+        if (own && copy.sha1 === own) return { state: 'whole' };
+        if (!copy.span.cues) return { state: span.cues ? 'aborted' : 'whole' };   // an empty copy of an empty stream is a copy
+        const times = embeddedTiming.get(s.index)?.times;
+        if (!span.cues || copy.cues === embeddedCues.get(s.index) || cueTimesFit(copy.timing?.times, times, true)) return { state: 'whole' };
+        if (copy.span.last < span.last - CUE_SPAN_SLACK_S && cueTimesFit(copy.timing?.times, times, false, copy.texts, embeddedTexts.get(s.index))) {
+            return { state: 'short', last: copy.span.last, streamLast: span.last };
+        }
+        return { state: 'other' };
     };
     // Whether that verdict says an interrupted run left the file: nothing decodable where the stream has cues, or unreadable and empty.
     const leftIncomplete = (verdict, rel) => verdict.state === 'aborted' || (verdict.state === 'unknown' && !fileHasBytes(libPathOf(rel)));
@@ -5101,9 +5154,15 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     // Under remove_source=true, the files that rule leaves at this stream's own index, language and format under a spelling other than `keep` (the name
     // the extract keeps): a file whose cues are another stream's is that stream's to take and left out, and so is one of this stream's text, which its own
     // text decides. What is left the import brings back beside the track: { name, shared } - shared when it holds this stream's text and another stream's
-    // too, so neither can take it; else text no stream holds, a user's edit under a name the track had before. Cue-less and unreadable files are left out.
+    // too, so neither can take it; else text no stream holds, a user's edit under a name the track had before - unless its name gives other role flags
+    // than the track's, or a title the track's lacks, which makes it another subtitle's, brought back as a track of its own (measured on 8.1.2: moved to
+    // the index of a stripped forced track, the plain track was held on that track's only copy and told to rename it to its own name, dropping the forced
+    // flag, or delete it), or it is cut short of another stream (existingSidecarVerdict's 'short'), which that stream's own hold names (measured on 8.1.2:
+    // a forced, and a titled, track held on the cut copy of the plain track beside it, told to take it by a rename). What is left can be a stripped
+    // track's only copy as well, so its line never says to delete it. Cue-less and unreadable files are left out.
     const strayAtIndex = (s, keep, bundle, subs, claimed) => {
         const want = parseSidecar(keep);
+        const flags = (x) => [...new Set(x.disp)].sort().join();
         let listed = [];
         try { listed = fs.readdirSync(workLibDir()).sort(); } catch (e) { return []; }
         const out = [];
@@ -5117,6 +5176,9 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
             const key = cueTextKey(text, ext);
             const owners = [...embeddedCues].filter(([i, k]) => k === key && !droppedDuplicates.has(i)).map(([i]) => i);
             if (owners.length && (!owners.includes(s.index) || textDecides(s, subs))) continue;
+            if (!owners.length && (flags(p) !== flags(want) || (p.title && p.title !== want.title))) continue;
+            const read = { span: cueSpan(text, ext), cues: key, timing: timingApart(Buffer.from(text, 'utf8'), ext), texts: cueTexts(text, ext) };
+            if (subs.some((x) => x !== s && isTextSub(x) && existingSidecarVerdict(x, n, bundle, subs, undefined, read).state === 'short')) continue;
             out.push({ name: n, shared: owners.length > 0 });
         }
         return out;
@@ -6780,7 +6842,8 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
                     if (!x.shared) oldLeft.push(x.name);
                     response.infoLog += x.shared ? `${tag} this track's text, which another track holds too, so neither takes it - left as it is\n`
                         : `${tag} text this track does not (an edit?), and the import would bring it back beside the track - rename it to ${name} to make it`
-                        + ' this track\'s sidecar, or delete it, and requeue; keeping the embedded subtitle until then\n';
+                        + ' this track\'s sidecar, or give it a title of its own to bring it back as a track of its own, and requeue;'
+                        + ' keeping the embedded subtitle until then\n';
                 }
                 // The bytes the title had are the 255-byte cap's leftover before any role token took its share.
                 if (name === cutSpelling) {
@@ -6893,19 +6956,46 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
                     if (!replaceLeftover('empty')) continue;
                     alreadyExtracted = false;
                 }
+                // The hold a copy cut short of this stream (existingSidecarVerdict's 'short') puts on it, the copy on disk named as `shown`.
+                const holdShort = (shown, verdict) => {
+                    held += 1;
+                    response.infoLog += `☒${streamTag(s.index)}[remove_source=true] ${shown} already on disk has its last cue at`
+                        + ` ${verdict.last.toFixed(2)} s but this subtitle's is at ${verdict.streamLast.toFixed(2)} s - a run that failed partway, or an`
+                        + ' edit that cut the end, so it cannot be trusted with the only copy; keeping the embedded subtitle - delete it, or move it out of'
+                        + ' the library if the cut is your own edit, and requeue to extract the whole subtitle\n';
+                };
+                // A stream ahead of this one that an earlier cycle stripped moves it up, leaving that cycle's copy of it under its old index: a file whose name
+                // differs from this one only in its s<N> token (atIndex), at another subtitle's own name too unless it holds that one's whole subtitle. One
+                // cut short holds the stream as at the name, so the import still finds the track to hold the copy back against, where it took it in as a
+                // partial track without a word (measured on 8.1.2: a killed extract's bundle holding 98 of 1200 cues, renumbered once the empty srt ahead of
+                // it was extracted and stripped; of two untitled eng srt tracks, the 4000-cue one's cut copy at the 40-cue one's name, once the 4000-cue
+                // track was stripped beside it). One that is a stripped track's only copy is 'other' and holds nothing. Only a node that can list the library
+                // looks: the file API route's own placement uploads only a finished extract, which the server renames into place.
+                if (removeSource && !remote && !fileHasBytes(full)) {
+                    let listed = [];
+                    try { listed = fs.readdirSync(workLibDir()).sort(); } catch (e) { listed = []; }
+                    const ownerOf = (n) => (claimedBy.has(n) ? streams.find((x) => x.index === claimedBy.get(n)) : null);
+                    const cut = listed.filter((n) => n !== name && atIndex(n, s.index) === name && !isSymlinkAt(libPathOf(n)) && fileHasBytes(libPathOf(n)))
+                        .map((n) => [n, existingSidecarVerdict(s, n, bundle, streams), ownerOf(n)]).find(([n, v, o]) => v.state === 'short'
+                            && (!o || (o !== s && isTextSub(o) && existingSidecarVerdict(o, n, bundle, streams).state !== 'whole')));
+                    if (cut) { holdShort(cut[0], cut[1]); continue; }
+                }
                 // remove_source is about to strip the stream this name copies, so a file already there must HOLD it (existingSidecarVerdict; on the file API
                 // route, a copy downloaded to judge). An interrupted run's leftover is replaced - deleted first on the direct-write route, since ffmpeg aborts
-                // the whole run rather than overwrite an output, and uploaded over through a read-only mount or the file API - and one cut short or unreadable
-                // keeps the stream. Unjudged, when either side cannot be read, a file with bytes keeps the trust it always had.
+                // the whole run rather than overwrite an output, and uploaded over through a read-only mount or the file API - and one cut short, unreadable or
+                // another subtitle's keeps the stream. The last can be that subtitle's only copy, so its line never says to delete it: given a title of its
+                // own it is no stream's name, the next extract writes this one whole, and the import brings both back. Unjudged, when either side cannot be
+                // read, a file with bytes keeps the trust it always had.
                 if (removeSource && (remote ? remote.state === 'present' : fs.existsSync(full))) {
                     const verdict = !remote ? existingSidecarVerdict(s, name, bundle, streams)
                         : remoteVerdict && remoteVerdict.name === name ? remoteVerdict.verdict : existingSidecarVerdictRemote(s, name, bundle, streams);
-                    if (verdict.state === 'short') {
+                    if (verdict.state === 'short') { holdShort(onDiskName(name), verdict); continue; }
+                    if (verdict.state === 'other') {
                         held += 1;
-                        response.infoLog += `☒${streamTag(s.index)}[remove_source=true] ${onDiskName(name)} already on disk has its last cue at`
-                            + ` ${verdict.last.toFixed(2)} s but this subtitle's is at ${verdict.streamLast.toFixed(2)} s - a run that failed partway, or an`
-                            + ' edit that cut the end, so it cannot be trusted with the only copy; keeping the embedded subtitle - delete it, or move it out of'
-                            + ' the library if the cut is your own edit, and requeue to extract the whole subtitle\n';
+                        response.infoLog += `☒${streamTag(s.index)}[remove_source=true] ${onDiskName(name)} already on disk holds neither this subtitle's text`
+                            + ' nor its cue times - another subtitle\'s copy, or an edit of both, so it cannot be trusted with the only copy;'
+                            + ' keeping the embedded subtitle - give it a title of its own to import it as a track of its own, or move it out of the library,'
+                            + ' and requeue\n';
                         continue;
                     }
                     if (verdict.state === 'unreadable') {
@@ -7489,9 +7579,9 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         });
         // A sidecar written with remove_source=false left the track it came from IN the file, so importing it adds a SECOND copy of that subtitle.
         // That is not a mistake to correct - it is the point of an edit round trip, where the sidecar on disk is deliberately no longer what was extracted -
-        // and this pass cannot tell an edited sidecar from an untouched one without decoding the embedded track, so it must not drop either. But it can SAY
-        // so: the name carries the source stream index, and finding that stream still present, still matching, is real provenance rather than a metadata
-        // guess, matched through metaMatchesStream.
+        // so an edit goes in, said so, unless its cues are the track's first ones by times and texts and it ends early, which is what an extract cut short
+        // leaves and an edit that only cut the end cannot be told from (held back below, by the extract's own 'short'). The name carries the source stream
+        // index, and finding that stream still present, still matching, is real provenance rather than a metadata guess, matched through metaMatchesStream.
         const stillEmbedded = (m) => m.index !== null && embeddedSubs.some((s) => s.index === m.index && metaMatchesStream(s, m, isMp4));
         // Only the unsafe-name check filters INDIVIDUAL sidecars here. The marker skip deliberately waits until they have been grouped by content, because
         // it is a per-file test on a metadata match and would otherwise split an identical-text group: with two copies of one subtitle under different names,
@@ -8086,6 +8176,30 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
                         : 'ffmpeg cannot open this styled-subtitle bundle (a bundle of a subtitle with no events, or an export cut short), and muxing it would'
                         + ' fail the whole import; mkvextract can still take out any fonts it holds - then delete it';
             response.infoLog += `☒Not importing ${f.members.map((m) => logSafe(m.rel)).join(', ')} - ${what}\n`;
+        });
+        // A copy cut short of a subtitle the file still holds is held back: muxed, it went in as a partial second track of the same language and title, which
+        // no player tells from the whole one, and under remove_source=true post-processing then deleted it (measured on 8.1.2: an srt and a bundle cut to 20
+        // of their 40 cues, a killed extract's bundle holding 98 of 1200, renumbered or not). Its candidates are the text tracks whose own sidecar name it is
+        // at their index (atIndex) - a bundle's styled, a caption sidecar's (ccCaptionNames) none - and the extract's own 'short' decides, so the line may
+        // say to delete it. Nothing records it, so it stays on disk, named every pass; a title of its own makes it no track's, and it goes in.
+        withdraw((f) => {
+            for (const m of f.members) {
+                const read = m.bundle ? bundleContent(m) : null;
+                const origins = ccCaptionNames.includes(m.name) || (m.bundle && !read) ? [] : embeddedSubs.filter((s) => isTextSub(s)
+                    && (!m.bundle || isStyledSub(s.codec_name)) && atIndex(m.name, s.index) === sidecarBasename(s, m.bundle));
+                for (const s of origins) {
+                    const verdict = existingSidecarVerdict(s, m.rel, m.bundle, embeddedSubs, libPathOf(m.rel), read);
+                    if (verdict.state === 'short') return { ...verdict, index: s.index };
+                }
+            }
+            return '';
+        }, (f, cut) => {
+            refusedText += 1;
+            const n = f.members.length; const it = plural(n, 'it', 'them'); const its = plural(n, 'its', 'their');
+            response.infoLog += `☒${streamTag(cut.index)} Not importing ${f.members.map((m) => logSafe(m.rel)).join(', ')} - ${its} last cue is at`
+                + ` ${cut.last.toFixed(2)} s but the subtitle ${plural(n, 'it was', 'they were')} extracted from, still in the file, has its last at`
+                + ` ${cut.streamLast.toFixed(2)} s: an extract cut short, or an edit that cut the end; delete ${it}, or give ${it} a title of ${its} own if the`
+                + ' cut is your own edit\n';
         });
         // A group no one title covers (apart) goes in as one track per sidecar, each under its own name as deduplicate=disabled imports it, and each is
         // consumed as a merged group's members are.
