@@ -14,7 +14,7 @@ const details = () => ({
                      -Stack order: clean_and_remux first; video_clean / audio_clean / sub_worker in any order (sub_worker before video_clean when the video
                      carries closed captions); stream_ordering last. Embedded closed captions are why sub_worker goes first: re-encoding is the one thing that
                      can destroy them (see guard_captions).\n\n`,
-    Version: '3.999.116',
+    Version: '3.999.117',
     Tags: 'pre-processing,ffmpeg,video only,hevc,h265,h264,av1,configurable',
     Inputs: [
         {
@@ -287,8 +287,10 @@ const details = () => ({
                 are honoured, and the DV layer is dropped or flattened as asked.
                 \\nOnly an HEVC source qualifies: libx265 is the sole encoder that carries the RPU, and only from HEVC, so DV in any other codec (AV1,
                 say) is not protected here. Since every hardware HEVC encoder drops the RPU, a GPU or auto node falls back to the CPU for these files.
-                \\nNeither HDR10+ nor HDR Vivid can be carried, there being no ffmpeg-native path for either. A no-base DV that libx265 cannot re-encode,
-                such as an IPT-C2 profile 5, is skipped rather than corrupted.`,
+                \\nNeither HDR10+ nor HDR Vivid can be carried, there being no ffmpeg-native path for either.
+                \\nA video on IPT-C2, Dolby Vision's own colour matrix, is treated as Dolby Vision even when the file does not declare it, and is skipped
+                rather than corrupted when its frames carry no RPU to decode it. A multi-layer (3D) Dolby Vision bound for mp4 is skipped too, as ffmpeg
+                writes its re-encode there as a file nothing can open; elsewhere the re-encode keeps only the first of its two views.`,
         },
         {
             name: 'guard_encode_hours',
@@ -1142,7 +1144,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     // is dvCopyLossLine's.
     const movDvLossLine = (container, streams, act = 'remux') => streams.filter((s) => movLosesDvBox(container, s)).map((s) => {
         const tag = String(s.codec_tag_string || '').toLowerCase().trim();
-        if (!isDolbyVisionVideo({ ...s, codec_tag_string: '' }, mediaInfoFor(s))) {
+        if (!dvDeclared({ ...s, codec_tag_string: '' }, mediaInfoFor(s))) {
             return `☒${streamTag(s.index)} The video is tagged ${tag} but holds no Dolby Vision box${tag === 'dvhe' ? ' - run clean_and_remux first to move the'
                 + ' file to mp4 or mkv, which drops the stale tag' : ''}\n`;
         }
@@ -2368,15 +2370,21 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     // Non-global, so `.test()` on one shared instance is stateless.
     const DV_FOURCC_RE = /^(dvhe|dvh1|dvav|dva1|dav1)$/;
 
-    // -=-=-= isDolbyVisionVideo [all five] =-=-=-
-    // Both-probe DV test: the fourcc, a mediaInfo HDR_Format naming Dolby Vision, or an ffprobe DOVI configuration record / dolby-vision side_data. Drives
-    // the -c copy plugins' `-strict unofficial` (mp4StrictArg) and the summariseStream dv token. video_clean's guard_dv ENCODE routing deliberately uses
-    // the NARROWER dvSignal instead - libx265 -dolbyvision hard-requires a real RPU (see the note there). Pass the stream's paired mediaInfo
-    // (mediaInfoFor(stream)); a single-probe false negative would silently lose the boxes.
-    const isDolbyVisionVideo = (ffstream, mi) => DV_FOURCC_RE.test((ffstream?.codec_tag_string || '').toLowerCase().trim())
+    // -=-=-= dvDeclared (+ isIptC2Video, isDolbyVisionVideo) [all five] =-=-=-
+    // The Dolby Vision the file declares for a stream, both probes: the fourcc, a mediaInfo HDR_Format naming Dolby Vision, or an ffprobe DOVI configuration
+    // record / dolby-vision side_data. A write keeps or drops what is declared, so the box and fourcc logic reads this (mp4StrictArg's -strict unofficial,
+    // movLosesDvBox). Pass the stream's paired mediaInfo (mediaInfoFor(stream)); a single-probe false negative would silently lose the boxes.
+    const dvDeclared = (ffstream, mi) => DV_FOURCC_RE.test((ffstream?.codec_tag_string || '').toLowerCase().trim())
         || String(mi?.HDR_Format || mi?.HDR_Format_Compatibility || '').toLowerCase().includes('dolby vision')
         || (Array.isArray(ffstream?.side_data_list) ? ffstream.side_data_list : [])
             .some((sd) => /dovi configuration record|dolby vision/i.test(String(sd?.side_data_type || '')));
+    // A video on IPT-C2, Dolby Vision's own colour matrix (the Profile 5 and 20 base): its picture is Dolby Vision whether or not the file declares it, as a
+    // copy can drop the record while the frames keep the RPU (ffmpeg and mkvmerge write no Profile 20 record into Matroska). ffprobe alone names it:
+    // mediainfo.js 0.2.0 gives no matrix_coefficients for it (MediaInfoLib 26.10 spells it IPT-PQ-C2; both read 2026-12-03).
+    const isIptC2Video = (ffstream) => String(ffstream?.color_space || '').toLowerCase().trim() === 'ipt-c2';
+    // Whether a stream is Dolby Vision: declared, or on the IPT-C2 matrix. Drives the summariseStream dv token, colourRestate and sub_worker's caption-strip
+    // refusal. video_clean's guard_dv ENCODE routing uses its own dvSignal instead - libx265 -dolbyvision hard-requires a real RPU (see the note there).
+    const isDolbyVisionVideo = (ffstream, mi) => dvDeclared(ffstream, mi) || isIptC2Video(ffstream);
     // ===== END SHARED: dolby vision detection =====
     // ===== SHARED [audio_clean, clean_and_remux, stream_ordering, sub_worker, video_clean]: dolby vision record =====
     // -=-=-= doviRecord [all five] =-=-=-
@@ -2388,7 +2396,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     // encode stamp (setparams) and a copy's restatement (colourRestate's -color_* options) take the same names. Only HDR values are listed, so neither ever
     // writes an SDR tag over the stream's own. ipt-c2, Dolby Vision's own matrix, is left out on purpose: a tonemap relabels it bt2020nc, without which both
     // GPU islands refuse the frame (their format negotiation has no ipt-c2 - a real Profile 20 clip exited 178 on videotoolbox and OpenCL, jellyfin-ffmpeg
-    // 8.1.2) while tonemapx renders the same pixels either way; a tonemap is the only re-encode such a stream gets (video_clean's dvNoBaseLayer).
+    // 8.1.2) while tonemapx renders the same pixels either way. A guard_dv preserve needs no matrix stamp: libx265 writes ipt-c2 on every Profile 5 it encodes.
     const STAMP_PRIMARIES = { bt2020: 'bt2020', 'bt.2020': 'bt2020', smpte431: 'smpte431', 'dci p3': 'smpte431', smpte432: 'smpte432',
         'display p3': 'smpte432' };
     const STAMP_TRANSFERS = { smpte2084: 'smpte2084', pq: 'smpte2084', 'arib-std-b67': 'arib-std-b67', hlg: 'arib-std-b67' };
@@ -2441,9 +2449,9 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     // (0 of 110 readable .mov outputs, jellyfin 8.1.2), so -strict unofficial does not help: an iPhone Profile 8.4 .mov remuxed into .mov reads back as
     // plain HLG HEVC. `-f mp4` is no escape, as the mp4 muxer refuses that file's mebx tracks. clean_and_remux writes only mkv or mp4, so the box survives
     // when it runs first. A fourcc-only signal (a dvhe .mov whose box is gone) counts too, as the stream still reads as Dolby Vision; movDvLossLine says
-    // it holds no box. Cover art is never the subject.
+    // it holds no box. A stream only its IPT-C2 matrix calls Dolby Vision has no box to lose (dvDeclared). Cover art is never the subject.
     // awk-ffmpeg-test's dvbox:p5-fourcc row measures it (its mov-annexb-hvc1 cell): that cell turning present means .mov can carry the box and this is stale.
-    const movLosesDvBox = (container, s) => container === 'mov' && codecTypeOf(s) === 'video' && !isCoverArt(s) && isDolbyVisionVideo(s, mediaInfoFor(s));
+    const movLosesDvBox = (container, s) => container === 'mov' && codecTypeOf(s) === 'video' && !isCoverArt(s) && dvDeclared(s, mediaInfoFor(s));
     // Stream s as the next pass reads it once a write has dropped its Dolby Vision record, for an Expected results token: the record gone and mediaInfo
     // detached (index -1, summariseStream joins by index), its transfer kept so the hdr token stands. Where mediaInfo's HDR_Format names a static layer
     // beside the Dolby Vision and the transfer names no HDR curve (none, or a loose bt2020-10), that layer is what the next pass reads ('Dolby Vision /
@@ -2546,7 +2554,8 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     //   experimental - a TrueHD stream copied INTO mp4, which the muxer otherwise refuses outright (rc 88); `unofficial` does NOT satisfy it. Matched on
     //                  the raw codec_name, not resolveCodecName, whose refined truehdatmos would not equal 'truehd'.
     //   unofficial   - a Dolby Vision video stream, so the mov muxer keeps its dvcC/dvvC boxes; a plain copy drops them, demoting DV to plain HEVC/AV1
-    //                  (verified on real HEVC + AV1 DV samples). Cover art is excluded so a leading cover-art stream cannot mask a real DV stream.
+    //                  (verified on real HEVC + AV1 DV samples). Only what the file declares (dvDeclared) has a box to keep. Cover art is excluded so a
+    //                  leading cover-art stream cannot mask a real DV stream.
     //                  Or a video with a projection (sphericalMapping): mp4 and m4v (-f mp4) write one only under it - in an sv3d box, or Apple's vexu box
     //                  alone for a half equirectangular, fisheye or rectilinear one, which has no sv3d form - so any other write, a copy or an encode, from
     //                  mkv or mp4, loses it. .mov writes only the vexu box, at any level: an equirectangular projection without its pose, and no cubemap or
@@ -2567,7 +2576,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         const kept = Array.isArray(copied) ? copied : list;
         if (kept.some((s) => codecTypeOf(s) === 'audio' && codecNameOf(s) === 'truehd')) return ' -strict experimental';
         const lowRateMp3 = kept.some((s) => codecTypeOf(s) === 'audio' && codecNameOf(s) === 'mp3' && (Number(s.sample_rate) || 16000) < 16000);
-        return lowRateMp3 || list.some((s) => codecTypeOf(s) === 'video' && !isCoverArt(s) && (isDolbyVisionVideo(s, mediaInfoFor(s)) || sphericalMapping(s)))
+        return lowRateMp3 || list.some((s) => codecTypeOf(s) === 'video' && !isCoverArt(s) && (dvDeclared(s, mediaInfoFor(s)) || sphericalMapping(s)))
             ? ' -strict unofficial' : '';
     };
     // -=-=-= poseLossLine [all five] =-=-=-
@@ -3880,8 +3889,8 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     // the shared nvdecPreset helper) so one CPU scale filter and -pix_fmt path work uniformly across families; VAAPI is the exception - it needs its frames
     // uploaded, so it carries an explicit device (the candidate's render node) + format,hwupload filter.
     const buildVideoArgs = ({ family, encoderName, device, targetCodec, qNorm, speed, want10Bit, willDownscale, outHeight, dstContainer, file, srcCodec,
-        tonemap, tonemapBackend, colourStamp, chromaSiting, tonemapNoRpu, preserveDv, preserveDvNoBase, deintFilter, dropCaptions, sliceDecode, oddSize,
-        preferPacket }) => {
+        tonemap, tonemapBackend, colourStamp, chromaSiting, tonemapNoRpu, preserveDv, preserveDvNoBase, iptC2Relabel, deintFilter, dropCaptions, sliceDecode,
+        oddSize, preferPacket }) => {
         const vaDevice = device || VAAPI_DEVICE;
         const { getNvenc10BitFormatArg } = require('../methods/nvdecPreset');
         const qualityArg = nativeQuality(targetCodec, family, qNorm);
@@ -3921,6 +3930,19 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         // (0.97-1.03x). bitexact gives the same pixels but is FFmpeg's regression switch, kept for measuring. A 10-bit -> 8-bit conversion with no resize is
         // node-identical under every flag (measured 2026-10-21), so the format conversion needs none.
         if (willDownscale) vf.push(`scale=-2:${outHeight}:flags=bicubic+accurate_rnd`);
+        // An IPT-C2 Dolby Vision keeps its matrix through a guard_dv encode, but swscale has no ipt-c2: a downscale, and the converter ffmpeg inserts around a
+        // filter with fewer pixel formats (the telecine arm's fieldmatch), stop the encode at filter setup (exit 178, 'Impossible to convert between the
+        // formats supported by the filter', jellyfin-ffmpeg 8.1.2). So every filter after the stamp runs on frames labelled colorspace=unknown, and the chain
+        // ends in the 10-bit format guard_dv forces, relabelled ipt-c2 - which x265 needs to write a Profile 5 record (left unknown it cannot determine the
+        // profile; relabelled bt2020nc it picks Profile 8.1 and asks for an MDCV). The bare scale after the relabel pins the conversion inside it: without one,
+        // a test encode's mid-file window (-ss before -i) put fieldmatch's converter ahead of the stamp and exited 178, while the same chain from the start
+        // ran; with it both run, and the filtered frames are bit-identical to the chain without it (framemd5, bwdif, downscale and telecine). The stamp names
+        // no matrix for ipt-c2, so the two set disjoint fields. Measured 2026-12-03 on every chain this can build (downscale, odd-size crop, bwdif, the
+        // telecine arm, alone and together): DV 5 kept with the RPU on the frames, in mp4 and mkv. A chain of the stamp alone needs none of it.
+        if (iptC2Relabel && vf.length > (colourStamp ? 1 : 0)) {
+            vf.splice(colourStamp ? 1 : 0, 0, 'setparams=colorspace=unknown', 'scale');
+            vf.push('format=yuv420p10le', 'setparams=colorspace=ipt-c2');
+        }
 
         if (family === 'nvenc') {
             inputSide = useGpuTm ? tmDevice : nvencDecodeArgs(file, srcCodec);
@@ -4444,12 +4466,16 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
             : name === 'luminance' ? `${num(m[p], 10000)}-${num(m[q], 10000)} cd/m2` : `(${num(m[p], 50000)}, ${num(m[q], 50000)})`);
         return MDCV_PARTS.filter(([, p, q]) => !agree(p) || !agree(q)).map((part) => `${part[0]} ${show(a, part)}${sep}${show(b, part)}`).join(', ');
     };
-    // The decoder's copies of a video's static HDR10 metadata, from one first-frame read -> { mdcv, cll } (hdrCopiesOf), or null when the read failed or
-    // decoded no frame. It shows the stream's copy of each type wherever the stream has one and the container's otherwise - what a re-encode takes without
-    // -side_data_prefer_packet. frame_side_data is the spelling that prints the entries: frame=side_data_list prints empty objects (8.1.2). 0.08-0.13 s on
-    // a 4K HEVC. The harness answers from __awkCap.frameSideData[<absolute stream index>] - the read's stdout, or a function given the argv and spawn options
-    // that returns it - and never spawns; a missing key reads as a failed read.
+    // The decoder's copies of a video's static HDR10 metadata, from one first-frame read -> { mdcv, cll } (hdrCopiesOf) and rpu, whether that frame carries
+    // a Dolby Vision RPU - or null when the read failed or decoded no frame. It shows the stream's copy of each type wherever the stream has one and the
+    // container's otherwise - what a re-encode takes without -side_data_prefer_packet. frame_side_data is the spelling that prints the entries:
+    // frame=side_data_list prints empty objects (8.1.2). 0.08-0.13 s on a 4K HEVC, read once per stream (frameReads), so the Dolby Vision RPU gate and
+    // hdrCopyPlan share it. The harness answers from __awkCap.frameSideData[<absolute stream index>] - the read's stdout, or a function given the argv and
+    // spawn options that returns it - and never spawns; a missing key reads as a failed read.
+    const frameReads = new Map();
     const frameHdrCopies = (filePath, absIndex) => {
+        const key = `${absIndex} ${filePath}`;
+        if (frameReads.has(key)) return frameReads.get(key);
         const args = ['-v', 'error', '-select_streams', String(absIndex), '-read_intervals', '%+#1', '-show_entries', 'frame_side_data', '-of', 'json',
             filePath];
         const opts = { encoding: 'utf8', maxBuffer: HDR_COPY_PROBE_MAX_BYTES, timeout: HDR_COPY_PROBE_TIMEOUT_MS, killSignal: 'SIGKILL',
@@ -4465,11 +4491,14 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
                 if (r && !r.error && r.status === 0) stdout = r.stdout;
             } catch (e) { stdout = null; }
         }
-        if (typeof stdout !== 'string') return null;
+        let copies = null;
         try {
-            const frame = (JSON.parse(stdout).frames || [])[0];
-            return frame ? hdrCopiesOf(frame.side_data_list) : null;
-        } catch (e) { return null; }
+            const frame = typeof stdout === 'string' ? (JSON.parse(stdout).frames || [])[0] : null;
+            const types = (Array.isArray(frame?.side_data_list) ? frame.side_data_list : []).map((sd) => String(sd?.side_data_type || '').trim());
+            if (frame) copies = { ...hdrCopiesOf(frame.side_data_list), rpu: types.some((t) => /^dolby vision (rpu data|metadata)$/i.test(t)) };
+        } catch (e) { copies = null; }
+        frameReads.set(key, copies);
+        return copies;
     };
     // ====== END HDR10 STATIC METADATA COPIES ======
 
@@ -4587,9 +4616,14 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         // wherever there is one, so it survives intact only where that copy is usable, and hdrCopyPlan takes the container's where it is not. The colour
         // stamp (colourStamp) restores any primaries, transfer or matrix the decoder dropped.
         // Dynamic metadata (Dolby Vision / HDR10+ / HDR Vivid) cannot survive a normal re-encode - detected from BOTH probes (mediaInfo HDR_Format + ffprobe
-        // DOVI/HDR10+ side_data or a DV codec tag); a single-probe false negative is destructive. isHdr (any HDR incl. static) gates tonemapping and the
-        // colour stamp; dvSignal is DV specifically (excludes HDR10+).
+        // DOVI/HDR10+ side_data or a DV codec tag, or Dolby Vision's own IPT-C2 matrix); a single-probe false negative is destructive. isHdr (any HDR incl.
+        // static) gates tonemapping and the colour stamp; dvSignal is DV specifically (excludes HDR10+).
         const hdrFmt = String(mi?.HDR_Format || mi?.HDR_Format_Compatibility || '').toLowerCase();
+        // IPT-C2 is Dolby Vision's own colour matrix (isIptC2Video), so the picture is Dolby Vision even where the file declares none: an ffmpeg or mkvmerge
+        // copy into Matroska drops a Profile 20's record, and an hvc1 or hev1 copy a Profile 5's, while the frames keep the RPU. guard_dv preserves such a
+        // file as it does a declared one (DV 5 with the RPU on the frames, mkv and mp4, jellyfin-ffmpeg 8.1.2); read as plain HDR10 it would be re-encoded
+        // with the RPU dropped, leaving an IPT picture no player shows in correct colour.
+        const srcIsIptC2 = isIptC2Video(primary);
         const dvCodecTag = DV_FOURCC_RE.test(String(primary.codec_tag_string || '').toLowerCase().trim());
         const ffprobeDynamicHdr = sideDataList
             .some((sd) => /dovi|dolby vision|smpte ?2094|hdr dynamic metadata/.test(String(sd?.side_data_type || '').toLowerCase())) || dvCodecTag;
@@ -4598,7 +4632,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         // a local, not a shared helper: every other consumer wants ONE format (HDR10+ has a lossless strip path, HDR Vivid has none) and must reach for the
         // narrower test.
         const DYNAMIC_HDR_RE = new RegExp(`${HDR10P_RE.source}|${VIVID_HDR_RE.source}`);
-        const isDynamicHdr = hdrFmt.includes('dolby vision') || DYNAMIC_HDR_RE.test(hdrFmt) || ffprobeDynamicHdr;
+        const isDynamicHdr = hdrFmt.includes('dolby vision') || DYNAMIC_HDR_RE.test(hdrFmt) || ffprobeDynamicHdr || srcIsIptC2;
         // DOVI configuration record (ffprobe side_data) -> profile-aware logging: dvLabel names the profile, and 8.x carries a compat id (8.1 HDR10 / 8.4 HLG).
         const doviRec = sideDataList.find((sd) => /dovi configuration record/i.test(String(sd?.side_data_type || '')));
         const dovi = doviRec
@@ -4608,11 +4642,13 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
             ? `Dolby Vision Profile ${dovi.profile}${dovi.profile === 8 && Number.isFinite(dovi.compatId)
                 ? `.${dovi.compatId}` : ''}${dovi.elPresent ? ' (dual-layer)' : ''}`
             : 'Dolby Vision';
-        // dvSignal is DELIBERATELY narrower than the shared isDolbyVisionVideo (which this file carries for the summary token and mp4StrictArg): on the
-        // side_data leg it needs a PARSED DOVI record (!!dovi), where the helper also accepts a bare "dolby vision" side_data_type. dvSignal routes the
-        // guard_dv ENCODE (libx265 -dolbyvision), which hard-requires a real RPU, so a record-less DV tag must NOT reach it. Do not collapse dvSignal into
-        // isDolbyVisionVideo.
-        const dvSignal = !!dovi || dvCodecTag || hdrFmt.includes('dolby vision');   // Dolby Vision specifically (excludes HDR10+)
+        // dvSignal is DELIBERATELY narrower than the shared isDolbyVisionVideo (which this file carries for the summary token): on the side_data leg it needs
+        // a PARSED DOVI record (!!dovi), where the helper also accepts a bare "dolby vision" side_data_type. dvSignal routes the guard_dv ENCODE (libx265
+        // -dolbyvision), which hard-requires a real RPU, so a record-less DV tag must NOT reach it. Do not collapse dvSignal into isDolbyVisionVideo. The
+        // IPT-C2 matrix counts, its RPU checked on the frames before an encode (dvMatrixOnly).
+        const dvSignal = !!dovi || dvCodecTag || hdrFmt.includes('dolby vision') || srcIsIptC2;   // Dolby Vision specifically (excludes HDR10+)
+        // A Dolby Vision only its matrix names: no record, no Dolby Vision fourcc, no HDR_Format. Nothing but its frames shows whether it carries the RPU.
+        const dvMatrixOnly = srcIsIptC2 && !dovi && !dvCodecTag && !hdrFmt.includes('dolby vision');
         // The two non-DV dynamic formats, kept APART because their strip paths differ: HDR10+ has one (hevc_metadata=remove_hdr10plus, HEVC only)
         // and HDR Vivid has none - no bitstream filter in this build removes a CUVA block, verified against a real pure-Vivid file (the HDR10+
         // half went, every CUVA frame stayed). A file can carry both, so these are independent flags rather than a single "which format is it".
@@ -4636,14 +4672,11 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         // naming a format (a bare ffprobe side-data hit).
         const dynLabel = ([dvSignal ? dvLabel : '', isHdr10Plus ? 'HDR10+' : '', isHdrVivid ? 'HDR Vivid' : ''].filter(Boolean).join(' + ') || 'dynamic HDR');
         const srcXfer = videoTransferOf(primary, mi);
-        // IPT-C2 is Dolby Vision profile 5's own colour matrix, and libx265 cannot re-encode it. Read from the source alone, independent of guard_dv, so the
-        // guard's skip below and the "enable guard_dv" advice on the dynamic-HDR skip key on one fact and can never send a file round the two of them.
-        const srcIsIptC2 = (primary.color_space || mi?.matrix_coefficients || '').toLowerCase().trim() === 'ipt-c2';
         // isHdr is the summary's own HDR test (isHdrVideo) or a dynamic layer.
         const isHdr = isHdrVideo(primary, mi) || isDynamicHdr;
         // A single-layer DV with no HDR10 or HLG base to fall back to, so neither a lossless strip nor a normal re-encode keeps a valid picture: a base with no
         // standard HDR transfer (profile 5's IPT-PQ base with its colour unlabelled), or one on DV's own IPT-C2 matrix whatever its transfer says (a profile
-        // 20 reads PQ under ipt-c2: libx265 refuses that matrix, and the strip writes the IPT picture without the RPU that decodes it). The colour, not the
+        // 20 reads PQ under ipt-c2): the strip, or an encode without the RPU, writes the IPT picture without the RPU that decodes it. The colour, not the
         // DOVI compat id, is the signal: a compat-0 stream under a PQ transfer and a bt2020 matrix re-encodes fine; profile 7/8/10 carry smpte2084/HLG.
         const dvNoBaseLayer = dvSignal && (!HDR_TRANSFERS.includes(srcXfer) || srcIsIptC2);
         // The HDR curve hdrFmt implies, for the three sites that stamp one when the stream's resolved transfer is not a known HDR curve: the colour stamp under
@@ -4741,7 +4774,8 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         };
         // A predicted output stream that has lost its dynamic HDR layer must not still read 'dv' or 'hdr10+', so both predictions (the lossless strip and the
         // transcode) clear every carrier summariseStream's dynamic tests read: the dvhe/dvh1 fourcc, the DOVI side-data record, and the mediaInfo HDR_Format
-        // (detached by dropping the joined index). The HDR10/HLG base keeps its own transfer. A carrier the shared DV/HDR10+ detection gains belongs here too.
+        // (detached by dropping the joined index). The HDR10/HLG base keeps its own transfer. A carrier the shared DV/HDR10+ detection gains belongs here too,
+        // bar the IPT-C2 matrix: a re-encode keeps it (only a tonemap writes another, bt709), so such an output still reads as Dolby Vision, as it is.
         const clearDynamicHdrCarriers = (s) => Object.assign(s, { codec_tag_string: '', side_data_list: [], index: -1 });
         // Every preset below writes the SAME container the file came from, so an mp4-family output needs the mov muxer's -strict level wherever mp4StrictArg
         // names a reason: a TrueHD copy is refused outright without it, and a 360-degree video loses its spherical mapping, the re-encoded one included (the
@@ -5224,9 +5258,22 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
                 + `${willDownscale ? 'downscale' : (tonemap ? 'tonemap' : 'interlace repair')}`
                 + `; set codec=hevc/h264/av1 to convert it\n`);
         }
-        if (preserveDv && srcIsIptC2 && realTranscode()) {
-            return skip(`☒${pTag}[guard_dv=enabled] ${dvLabel} uses the IPT-C2 colour matrix that libx265 cannot re-encode`
-                + ` - left untouched; set guard_dv=disabled and hdr_mode=tonemap_sdr to flatten it to SDR\n`);
+        // A Dolby Vision only its matrix names (dvMatrixOnly) is decoded by the RPU on its frames, and the first frame's read says whether there is one. With
+        // none, libx265 -dolbyvision exits 183 on the first frame ('a frame reached the encoder without its Dolby Vision RPU') and fails the file on every
+        // requeue, while a tonemap or a plain encode has nothing to turn the IPT picture into correct colour. A read that fails decides nothing.
+        if (dvMatrixOnly && realTranscode() && frameHdrCopies(file.file, primary.index)?.rpu === false) {
+            return skip(`☒${pTag} The video is on Dolby Vision's IPT-C2 colour matrix but its frames carry no Dolby Vision RPU to decode it - left`
+                + ' untouched, as no re-encode can give it a correct picture\n');
+        }
+        // A multi-layer (MV-HEVC, 3D) source whose second layer still decodes (disposition multilayer): its re-encode into mp4 or m4v under dvh1 (or hev1)
+        // exits 0 with an empty lhvC box, and then neither ffmpeg nor ffprobe can open the file (jellyfin-ffmpeg 8.1.2, a real Profile 20 and its
+        // record-less dvh1 copy). The layer, not the profile or the matrix, is the cause: the multilayer-0 copy of the same Profile 20 preserves fine, and a
+        // plain hvc1 encode writes no lhvC. No multi-layer Dolby Vision with an HDR10 base (encoded under hvc1) was there to measure, so every guard_dv
+        // encode of one is refused; a no-base one bound for .mov meets the refusal below. mediainfo.js 0.2.0 shows no trace of the second layer, so ffprobe
+        // is the one probe.
+        if (preserveDv && primary.disposition?.multilayer === 1 && ['mp4', 'm4v'].includes(dstContainer) && realTranscode()) {
+            return skip(`☒${pTag}[guard_dv=enabled] ${dvLabel} is a multi-layer (3D) stream, and ffmpeg writes its re-encode into .${dstContainer} as a file`
+                + ' nothing can open - left untouched; set guard_dv=disabled and hdr_mode=tonemap_sdr to flatten it to SDR\n');
         }
         // A .mov cannot hold such an encode: its muxer refuses dvh1 (exit 183 at header write, after the test encodes, on every requeue), and under hvc1
         // the picture is written with no Dolby Vision box and reads mis-coloured (both measured on jellyfin-ffmpeg 8.1.2 with a real Profile 5 sample).
@@ -5241,12 +5288,14 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         // a transcode would drop the unprotected dynamic layer - protect it by skipping
         if (isDynamicHdr && !preserveDv && effHdrMode === 'preserve' && realTranscode()) {
             // Only offer guard_dv when turning it on would actually change this file's outcome: it needs an HEVC source (libx265 is the only encoder that
-            // carries the RPU), it must not already be on, and it must not use the IPT-C2 matrix libx265 cannot re-encode - that file skips again on the very
-            // next pass with the opposite advice. Naming a setting that cannot help reads as the plugin not knowing its own state.
-            const guardDvWouldHelp = dvSignal && !guardDvLive && srcCodecName === 'hevc' && !srcIsIptC2;
+            // carries the RPU), it must not already be on, and it must not be the multi-layer mp4 that guard_dv refuses above - that file skips again on the
+            // very next pass with the opposite advice. Nor is strip_dynamic offered for a Dolby Vision with no HDR10 base: it meets the no-base refusal. Naming
+            // a setting that cannot help reads as the plugin not knowing its own state.
+            const guardDvWouldHelp = dvSignal && !guardDvLive && srcCodecName === 'hevc'
+                && !(primary.disposition?.multilayer === 1 && ['mp4', 'm4v'].includes(dstContainer));
             return skip(`☒${pTag}[hdr_mode=preserve] ${dynLabel} can't survive a re-encode - left untouched to protect it; `
                 + `${guardDvWouldHelp ? 'enable guard_dv to carry the Dolby Vision through, or ' : ''}`
-                + `set hdr_mode=strip_dynamic (keep the HDR10 base) or hdr_mode=tonemap_sdr (flatten to SDR)\n`);
+                + `set ${dvNoBaseLayer ? '' : 'hdr_mode=strip_dynamic (keep the HDR10 base) or '}hdr_mode=tonemap_sdr (flatten to SDR)\n`);
         }
         // No refusal answered for the file, so a size pass the awk_video fence cannot record is declined here (see fenceUnstorable).
         if (fenceUnstorable) {
@@ -5482,7 +5531,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         const predictTranscodedVideoToken = () => {
             const outStream = { ...primary, codec_name: targetCodecName, height: outHeight, width: outWidth,
                 bits_per_raw_sample: want10Bit ? 10 : 8, pix_fmt: '', profile: '' };
-            if (tonemap) { outStream.color_transfer = 'bt709'; outStream.index = -1; }
+            if (tonemap) { outStream.color_transfer = 'bt709'; outStream.color_space = 'bt709'; outStream.index = -1; }
             // Unless guard_dv carried it, the re-encode DISCARDS the dynamic HDR layer (DV RPU and HDR10+ SEI alike - no encoder this plugin drives
             // carries either), so the prediction clears its carriers (see clearDynamicHdrCarriers). The surviving HDR10/HLG base still shows 'hdr' from the
             // stream's own transfer - or, when neither probe reported one, from the curve inferred off HDR_Format and stamped here (the inference the colour
@@ -5745,8 +5794,8 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
                 const tm0 = tonemap ? tonemapBackendFor(c.family) : null;
                 const build = (tonemapBackend) => buildVideoArgs({ family: c.family, encoderName: c.encoderName, device: c.device, targetCodec: targetCodecName,
                     qNorm, speed, want10Bit, willDownscale, outHeight, dstContainer, file, srcCodec: srcCodecName, tonemap, tonemapBackend, colourStamp,
-                    chromaSiting, tonemapNoRpu, preserveDv, preserveDvNoBase, deintFilter: resolveDeintFilter(), dropCaptions: ccExported, sliceDecode,
-                    oddSize: srcWidth % 2 === 1 || srcHeight % 2 === 1, preferPacket: hdrCopyPlan().prefer.join(',') });
+                    chromaSiting, tonemapNoRpu, preserveDv, preserveDvNoBase, iptC2Relabel: preserveDv && srcIsIptC2, deintFilter: resolveDeintFilter(),
+                    dropCaptions: ccExported, sliceDecode, oddSize: srcWidth % 2 === 1 || srcHeight % 2 === 1, preferPacket: hdrCopyPlan().prefer.join(',') });
                 let enc = build(tm0);
                 if (!canTest) return { ok: true, enc, tm: tm0, tmWhy: '', mem };
                 const runOne = (e) => runTestEncode({ ...testFacts, inputArgv: e.inputArgv, videoArgv: e.videoArgv, isCpu, logOnly,
@@ -5926,6 +5975,15 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
             const lostWithDv = preserveDv ? [isHdr10Plus ? 'HDR10+' : '', isHdrVivid ? 'HDR Vivid' : ''].filter(Boolean).join(' and ') : '';
             if (lostWithDv) response.infoLog += `☒${pTag}[guard_dv=enabled] The ${lostWithDv} layer is dropped - no encoder here carries it`
                 + ' through a re-encode\n';
+            // A stereo 3D (MV-HEVC) stream lists two view ids, and every re-encode keeps only the base view: the output decodes no second view ('No views
+            // were selected for decoding'), from a real Profile 20 into mkv and mp4 (jellyfin-ffmpeg 8.1.2). Without the multilayer disposition the
+            // container no longer carries the second layer's setup, so that view was already undecodable ('PPS id out of range' on every frame of an ffmpeg
+            // or mkvmerge copy into Matroska).
+            if (String(primary.view_ids_available || '').split(',').filter((id) => id.trim() !== '').length > 1) {
+                const deadView = primary.disposition?.multilayer === 1 ? ''
+                    : '; its second view was already undecodable, an earlier remux having dropped its setup';
+                response.infoLog += `☒${pTag} Stereo 3D (MV-HEVC) video - the re-encode keeps only the first view, so the output plays in 2D${deadView}\n`;
+            }
             const pick = resolveEncodeEncoder();
             const { sel, enc, tonemapBackend } = pick;
             response.infoLog += pick.captionLines.join('') + ccDropLine() + pick.notes.join('') + pick.memLines.join('');
@@ -6322,7 +6380,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
             // The restored original's own reasons, which that list (this file's streams less the re-encoded primary) does not hold: its Dolby Vision, read
             // off its own mediaInfo track - mediaInfoFor would join THIS file's track at the original's index, so a DV signal only the original's mediaInfo
             // carries would lose -strict unofficial, and with it the dvcC box - and its spherical mapping (sphericalMapping).
-            if (!restoreStrict && isMp4Family(dstContainer) && (isDolbyVisionVideo(origPrimary, origMi) || sphericalMapping(origPrimary))) {
+            if (!restoreStrict && isMp4Family(dstContainer) && (dvDeclared(origPrimary, origMi) || sphericalMapping(origPrimary))) {
                 restoreStrict = ' -strict unofficial';
             }
             // The restored stream's fourcc: for HEVC the plan clean_and_remux applies to the same stream (hevcCopyPlan), so the restore never re-triggers that
@@ -6346,7 +6404,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
             response.infoLog += colourRestateLog([restored], () => origMi);
             // sealPreset's .mov loss line reads the restored stream through THIS file's mediaInfo (see restoreStrict above), so a Dolby Vision signal only
             // the original's own track carries is warned of here, by a stand-in that carries it as a record of no stated compatibility.
-            if (isDolbyVisionVideo(origPrimary, origMi) && !movLosesDvBox(dstContainer, restored))
+            if (dvDeclared(origPrimary, origMi) && !movLosesDvBox(dstContainer, restored))
                 response.infoLog += movDvLossLine(dstContainer, [{ ...restored, side_data_list: [{ side_data_type: 'DOVI configuration record' }] }]);
             // The restored stream maps first, and its token is summarised detached (index -1): summariseStream joins mediaInfo by index, and THIS file's
             // track at the original's index can be another stream entirely (the audio, on a cover-art-first original). It reads back under the fourcc the

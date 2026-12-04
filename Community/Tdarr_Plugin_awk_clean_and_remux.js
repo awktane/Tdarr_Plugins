@@ -36,7 +36,7 @@ const details = () => ({
                      -Embedded fonts are kept while a styled subtitle that uses them (ASS/SSA) survives, and removed once orphaned. Unidentifiable
                          attachments are left untouched on mkv, and dropped for an mp4 target (which cannot carry any attachment) when
                          guard_container_loss is disabled.\n\n`,
-    Version: '4.999.113',
+    Version: '4.999.114',
     Tags: 'pre-processing,ffmpeg,configurable',
     Inputs: [
         {
@@ -1562,15 +1562,21 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     // Non-global, so `.test()` on one shared instance is stateless.
     const DV_FOURCC_RE = /^(dvhe|dvh1|dvav|dva1|dav1)$/;
 
-    // -=-=-= isDolbyVisionVideo [all five] =-=-=-
-    // Both-probe DV test: the fourcc, a mediaInfo HDR_Format naming Dolby Vision, or an ffprobe DOVI configuration record / dolby-vision side_data. Drives
-    // the -c copy plugins' `-strict unofficial` (mp4StrictArg) and the summariseStream dv token. video_clean's guard_dv ENCODE routing deliberately uses
-    // the NARROWER dvSignal instead - libx265 -dolbyvision hard-requires a real RPU (see the note there). Pass the stream's paired mediaInfo
-    // (mediaInfoFor(stream)); a single-probe false negative would silently lose the boxes.
-    const isDolbyVisionVideo = (ffstream, mi) => DV_FOURCC_RE.test((ffstream?.codec_tag_string || '').toLowerCase().trim())
+    // -=-=-= dvDeclared (+ isIptC2Video, isDolbyVisionVideo) [all five] =-=-=-
+    // The Dolby Vision the file declares for a stream, both probes: the fourcc, a mediaInfo HDR_Format naming Dolby Vision, or an ffprobe DOVI configuration
+    // record / dolby-vision side_data. A write keeps or drops what is declared, so the box and fourcc logic reads this (mp4StrictArg's -strict unofficial,
+    // movLosesDvBox). Pass the stream's paired mediaInfo (mediaInfoFor(stream)); a single-probe false negative would silently lose the boxes.
+    const dvDeclared = (ffstream, mi) => DV_FOURCC_RE.test((ffstream?.codec_tag_string || '').toLowerCase().trim())
         || String(mi?.HDR_Format || mi?.HDR_Format_Compatibility || '').toLowerCase().includes('dolby vision')
         || (Array.isArray(ffstream?.side_data_list) ? ffstream.side_data_list : [])
             .some((sd) => /dovi configuration record|dolby vision/i.test(String(sd?.side_data_type || '')));
+    // A video on IPT-C2, Dolby Vision's own colour matrix (the Profile 5 and 20 base): its picture is Dolby Vision whether or not the file declares it, as a
+    // copy can drop the record while the frames keep the RPU (ffmpeg and mkvmerge write no Profile 20 record into Matroska). ffprobe alone names it:
+    // mediainfo.js 0.2.0 gives no matrix_coefficients for it (MediaInfoLib 26.10 spells it IPT-PQ-C2; both read 2026-12-03).
+    const isIptC2Video = (ffstream) => String(ffstream?.color_space || '').toLowerCase().trim() === 'ipt-c2';
+    // Whether a stream is Dolby Vision: declared, or on the IPT-C2 matrix. Drives the summariseStream dv token, colourRestate and sub_worker's caption-strip
+    // refusal. video_clean's guard_dv ENCODE routing uses its own dvSignal instead - libx265 -dolbyvision hard-requires a real RPU (see the note there).
+    const isDolbyVisionVideo = (ffstream, mi) => dvDeclared(ffstream, mi) || isIptC2Video(ffstream);
     // ===== END SHARED: dolby vision detection =====
     // ===== SHARED [audio_clean, clean_and_remux, stream_ordering, sub_worker, video_clean]: dolby vision record =====
     // -=-=-= doviRecord [all five] =-=-=-
@@ -1582,7 +1588,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     // encode stamp (setparams) and a copy's restatement (colourRestate's -color_* options) take the same names. Only HDR values are listed, so neither ever
     // writes an SDR tag over the stream's own. ipt-c2, Dolby Vision's own matrix, is left out on purpose: a tonemap relabels it bt2020nc, without which both
     // GPU islands refuse the frame (their format negotiation has no ipt-c2 - a real Profile 20 clip exited 178 on videotoolbox and OpenCL, jellyfin-ffmpeg
-    // 8.1.2) while tonemapx renders the same pixels either way; a tonemap is the only re-encode such a stream gets (video_clean's dvNoBaseLayer).
+    // 8.1.2) while tonemapx renders the same pixels either way. A guard_dv preserve needs no matrix stamp: libx265 writes ipt-c2 on every Profile 5 it encodes.
     const STAMP_PRIMARIES = { bt2020: 'bt2020', 'bt.2020': 'bt2020', smpte431: 'smpte431', 'dci p3': 'smpte431', smpte432: 'smpte432',
         'display p3': 'smpte432' };
     const STAMP_TRANSFERS = { smpte2084: 'smpte2084', pq: 'smpte2084', 'arib-std-b67': 'arib-std-b67', hlg: 'arib-std-b67' };
@@ -1635,9 +1641,9 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     // (0 of 110 readable .mov outputs, jellyfin 8.1.2), so -strict unofficial does not help: an iPhone Profile 8.4 .mov remuxed into .mov reads back as
     // plain HLG HEVC. `-f mp4` is no escape, as the mp4 muxer refuses that file's mebx tracks. clean_and_remux writes only mkv or mp4, so the box survives
     // when it runs first. A fourcc-only signal (a dvhe .mov whose box is gone) counts too, as the stream still reads as Dolby Vision; movDvLossLine says
-    // it holds no box. Cover art is never the subject.
+    // it holds no box. A stream only its IPT-C2 matrix calls Dolby Vision has no box to lose (dvDeclared). Cover art is never the subject.
     // awk-ffmpeg-test's dvbox:p5-fourcc row measures it (its mov-annexb-hvc1 cell): that cell turning present means .mov can carry the box and this is stale.
-    const movLosesDvBox = (container, s) => container === 'mov' && codecTypeOf(s) === 'video' && !isCoverArt(s) && isDolbyVisionVideo(s, mediaInfoFor(s));
+    const movLosesDvBox = (container, s) => container === 'mov' && codecTypeOf(s) === 'video' && !isCoverArt(s) && dvDeclared(s, mediaInfoFor(s));
     // Stream s as the next pass reads it once a write has dropped its Dolby Vision record, for an Expected results token: the record gone and mediaInfo
     // detached (index -1, summariseStream joins by index), its transfer kept so the hdr token stands. Where mediaInfo's HDR_Format names a static layer
     // beside the Dolby Vision and the transfer names no HDR curve (none, or a loose bt2020-10), that layer is what the next pass reads ('Dolby Vision /
@@ -1740,7 +1746,8 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     //   experimental - a TrueHD stream copied INTO mp4, which the muxer otherwise refuses outright (rc 88); `unofficial` does NOT satisfy it. Matched on
     //                  the raw codec_name, not resolveCodecName, whose refined truehdatmos would not equal 'truehd'.
     //   unofficial   - a Dolby Vision video stream, so the mov muxer keeps its dvcC/dvvC boxes; a plain copy drops them, demoting DV to plain HEVC/AV1
-    //                  (verified on real HEVC + AV1 DV samples). Cover art is excluded so a leading cover-art stream cannot mask a real DV stream.
+    //                  (verified on real HEVC + AV1 DV samples). Only what the file declares (dvDeclared) has a box to keep. Cover art is excluded so a
+    //                  leading cover-art stream cannot mask a real DV stream.
     //                  Or a video with a projection (sphericalMapping): mp4 and m4v (-f mp4) write one only under it - in an sv3d box, or Apple's vexu box
     //                  alone for a half equirectangular, fisheye or rectilinear one, which has no sv3d form - so any other write, a copy or an encode, from
     //                  mkv or mp4, loses it. .mov writes only the vexu box, at any level: an equirectangular projection without its pose, and no cubemap or
@@ -1761,7 +1768,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         const kept = Array.isArray(copied) ? copied : list;
         if (kept.some((s) => codecTypeOf(s) === 'audio' && codecNameOf(s) === 'truehd')) return ' -strict experimental';
         const lowRateMp3 = kept.some((s) => codecTypeOf(s) === 'audio' && codecNameOf(s) === 'mp3' && (Number(s.sample_rate) || 16000) < 16000);
-        return lowRateMp3 || list.some((s) => codecTypeOf(s) === 'video' && !isCoverArt(s) && (isDolbyVisionVideo(s, mediaInfoFor(s)) || sphericalMapping(s)))
+        return lowRateMp3 || list.some((s) => codecTypeOf(s) === 'video' && !isCoverArt(s) && (dvDeclared(s, mediaInfoFor(s)) || sphericalMapping(s)))
             ? ' -strict unofficial' : '';
     };
     // -=-=-= poseLossLine [all five] =-=-=-
