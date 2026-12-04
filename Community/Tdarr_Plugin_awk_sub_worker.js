@@ -46,7 +46,7 @@ const details = () => ({
                 Embedded closed captions are why this plugin goes before video_clean: re-encoding the video is the one thing that can destroy them. Extract
                 with remove_source stops the file in a library that writes its output to another folder (folder-to-folder), since the sidecars would land
                 beside the source, where the output never sees them.`,
-    Version: '3.999.143',
+    Version: '3.999.144',
     Tags: 'pre-processing,post-processing,ffmpeg,subtitle only,configurable',
     Inputs: [
         {
@@ -1968,8 +1968,8 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     const ffmpegPathOf = (otherArgs) => String(otherArgs?.ffmpegPath || 'ffmpeg');
     // ===== END SHARED: ffmpeg path =====
 
-    // ===== SHARED [clean_and_remux, sub_worker, video_clean]: ffprobe path =====
-    // -=-=-= deriveFfprobePath  [clean_and_remux, sub_worker, video_clean] =-=-=-
+    // ===== SHARED [sub_worker, video_clean]: ffprobe path =====
+    // -=-=-= deriveFfprobePath  [sub_worker, video_clean] =-=-=-
     // The node's ffprobe. Tdarr hands a plugin otherArguments.ffmpegPath and nothing else, and it is not always a path to a file named ffmpeg: Tdarr's Linux
     // Docker image hands the bare command 'tdarr-ffmpeg', a PATH link into the jellyfin-ffmpeg install, whose ffprobe sits beside the REAL binary - a name test
     // accepting only 'ffmpeg' leaves every Docker node without an ffprobe read (guard_captions never protects there). It is the ffmpeg name with 'ffmpeg' in
@@ -2250,9 +2250,10 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     // ===== SHARED [clean_and_remux, sub_worker]: subtitle cue span =====
     // -=-=-= SIDECAR_HASH_MAX / CUE_SPAN_SLACK_S  [clean_and_remux, sub_worker] =-=-=-
     // The ceiling on subtitle text read whole into memory - a sidecar, an embedded track decoded to a temp file, a bundle's subtitle; why 64 MiB and why
-    // each write-time -fs sits one byte above it is explained at sub_worker's embeddedTextHashes. CUE_SPAN_SLACK_S is how far before the subtitle's own
-    // last cue a copy's last cue may start and still count as the whole of it: a copy re-timed up to 1 s earlier is a deliberate edit, never an error, and
-    // a complete export's last cue starts where the stream's does, to ASS's centisecond (measured on 8.1.2: 0 to 0.005 s after it).
+    // each write-time -fs sits one byte above it is explained at sub_worker's embeddedTextHashes. CUE_SPAN_SLACK_S is how much earlier than the subtitle's
+    // own last cue a copy's last cue must start for a copy holding the subtitle's first cues to count as cut short of it (copyVerdict's 'short'); one cut
+    // closer to the end is held as another subtitle's. A complete export's last cue starts where the stream's does, to ASS's centisecond (measured on
+    // 8.1.2: 0 to 0.005 s after it).
     const SIDECAR_HASH_MAX = 64 * 1024 * 1024;
     const CUE_SPAN_SLACK_S = 1;
     // -=-=-= hmsSeconds  [clean_and_remux, sub_worker] =-=-=-
@@ -2286,6 +2287,146 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
             if (s > last) last = s;
         }
         return { cues, end, last };
+    };
+    // -=-=-= subTextForHash / subTextHash  [clean_and_remux, sub_worker] =-=-=-
+    // The text every content hash (subTextHash) is taken of, so a sidecar's own text, its round trip and an embedded extraction compare like for like;
+    // cueTextKey, which leaves timing out, is the other key. It undoes ffmpeg's cheap-to-undo rewrites, measured on 7.1.4: CRLF folds to LF, a UTF-8 BOM is
+    // dropped, a missing final blank line is added, and cue numbers are RENUMBERED from 1 (same byte COUNT, different bytes - a size check cannot even hint
+    // at it). The srt encoder writes LF alone (8.1.2; 7.1.4 wrote CRLF inside a multi-line cue), so the fold is for a CRLF sidecar a user or an older build
+    // wrote. So an ordinary CRLF, gap-numbered .srt matches on its OWN text, the match that proves an import lost nothing; everything else ffmpeg rewrites is
+    // left to sub_worker's sidecarRoundTripHash. Two traps, both deliberate: (1) only a numeric line IMMEDIATELY PRECEDING a "-->" line is dropped, because
+    // that is structurally the cue number - dropping every standalone numeric line would delete a cue whose text is literally "7" and make two different
+    // subtitles collide; (2) ass is normalised only for its BOM, line endings and trailing whitespace, never reduced to its Dialogue: lines, which would hash
+    // two subtitles differing only in typesetting alike. trimEnd, never /\s+$/: that pattern is start-unanchored, so V8 retries it from every offset inside
+    // an interior whitespace run - O(n^2) on the 64 MiB these buffers are capped at (measured 12.7 s at an 80 KB run; trimEnd does 4 MiB in 5.6 ms). trimEnd
+    // strips exactly the JS \s set - verified over every code point U+0000-U+10FFFF, BOM and U+2028/2029 included - so hashes are unchanged.
+    const subTextForHash = (buf, ext) => {
+        const t = buf.toString('utf8').replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n');
+        const e = String(ext || '').toLowerCase().replace(/^\./, '');
+        if (e !== 'srt' && e !== 'vtt') return t.trimEnd();
+        const lines = t.split('\n');
+        return lines.filter((ln, i) => !(/^\d+$/.test(ln.trim()) && String(lines[i + 1] || '').includes('-->'))).join('\n').trimEnd();
+    };
+    // The identity every sidecar comparison keys on: the sha1 of the normalised text above.
+    const subTextHash = (buf, ext) => require('crypto').createHash('sha1').update(subTextForHash(buf, ext)).digest('hex');
+    // -=-=-= CUE_TIMING / cueTexts / cueTextKey  [clean_and_remux, sub_worker] =-=-=-
+    // An srt or vtt timing line, one anchored pattern per line: its indent, start stamp, arrow, end stamp and the rest (cue settings), in groups 1-5.
+    const CUE_TIMING = /^([ \t]*)((?:\d+:)?\d{1,2}:\d{1,2}[.,]\d{1,3})([ \t]*-->[ \t]*)((?:\d+:)?\d{1,2}:\d{1,2}[.,]\d{1,3})([\s\S]*)/;
+    // The cue TEXTS of decoded subtitle text, in order - each cue's lines trimmed, its number, timing and settings left out. srt/vtt cues are the lines
+    // after a '-->' line up to a blank one; ass/ssa cues the text after a Dialogue line's ninth comma. One pass over the lines, each tested with an anchored
+    // pattern, since the text is untrusted and up to SIDECAR_HASH_MAX. `lasting` leaves out a cue whose stamps both read and end no later than it starts -
+    // each format's own two stamps: an ass Dialogue's Start and End are its own pattern's groups 1 and 2, CUE_TIMING's groups 2 and 4.
+    const cueTexts = (text, ext, lasting = false) => {
+        const ass = ext === 'ass' || ext === 'ssa';
+        const lasts = (start, end) => !lasting || start === undefined || !(hmsSeconds(end) <= hmsSeconds(start));
+        const cues = []; let cur = null; let keep = true;
+        for (const line of String(text).split(/\r\n|\r|\n/)) {
+            if (ass) {
+                if (!/^\s*Dialogue\s*:/i.test(line)) continue;
+                let at = -1;
+                for (let k = 0; k < 9; k += 1) { at = line.indexOf(',', at + 1); if (at < 0) break; }
+                const m = /^\s*Dialogue\s*:[^,]*,([^,]*),([^,]*),/i.exec(line);
+                if (at >= 0 && lasts(m?.[1], m?.[2])) cues.push(line.slice(at + 1).trim());
+            } else if (line.includes('-->')) {
+                if (cur && keep) cues.push(cur.join('\n'));
+                const m = CUE_TIMING.exec(line);
+                cur = []; keep = lasts(m?.[2], m?.[4]);
+            } else if (!line.trim()) {
+                if (cur && keep) cues.push(cur.join('\n'));
+                cur = null;
+            } else if (cur) cur.push(line.trim());
+        }
+        if (cur && keep) cues.push(cur.join('\n'));
+        return cues;
+    };
+    // Those texts as one sha1: the same subtitle gives the same key whatever its timing (a mov_text -> srt conversion moves every cue about 21 ms, measured),
+    // another track's text a different one.
+    const cueTextKey = (text, ext) => require('crypto').createHash('sha1').update(cueTexts(text, ext).join('\n\n')).digest('hex');
+    // -=-=-= timingApart  [clean_and_remux, sub_worker] =-=-=-
+    // A subtitle apart from its timing: { key, times } - the sha1 of subTextForHash's text with each cue's two stamps blanked (an srt/vtt timing line keeps
+    // its arrow and cue settings, an ass Dialogue line its other fields), and every cue's [start, end] in whole milliseconds, in order. Two subtitles with
+    // one key differ in their timing alone (sub_worker's shiftedTrack). Each line is tested with one anchored pattern (CUE_TIMING; an ass Dialogue's own).
+    const timingApart = (buf, ext) => {
+        const e = String(ext || '').toLowerCase().replace(/^\./, '');
+        const ms = (stamp) => Math.round(hmsSeconds(stamp) * 1000);
+        const times = [];
+        const rest = subTextForHash(buf, e).split('\n').map((line) => {
+            const m = e === 'ass' || e === 'ssa' ? /^(\s*Dialogue\s*:[^,]*,)([^,]*),([^,]*)(,[\s\S]*)/i.exec(line) : CUE_TIMING.exec(line);
+            if (!m) return line;
+            const [a, b] = e === 'ass' || e === 'ssa' ? [m[2], m[3]] : [m[2], m[4]];
+            times.push([ms(a), ms(b)]);
+            return e === 'ass' || e === 'ssa' ? `${m[1]},${m[4]}` : `${m[1]}${m[3]}${m[5]}`;
+        });
+        return { key: require('crypto').createHash('sha1').update(rest.join('\n')).digest('hex'), times };
+    };
+    // -=-=-= untagged / untaggedCueKey  [clean_and_remux, sub_worker] =-=-=-
+    // A cue's text without its tags (<i>, <font>) and {\...} overrides. Each pattern stops at the next bracket of its own kind, so the scan stays linear on
+    // untrusted text.
+    const untagged = (t) => t.replace(/<[^<>]*>|\{[^{}]*\}/g, '');
+    // The cue texts a viewer sees as text, as one sha1: each cue's tags taken out (untagged), and a cue left with nothing left out. What is left the same
+    // when ffmpeg rewrites a subtitle's tags: 8.1.2 keeps the <i> of a WebVTT <i.loud> in mov_text, where 7.1.4 dropped it (sub_worker's goneSinceImport),
+    // and an mp4 conversion drops colour and position tags and a cue holding nothing else, and cuts an overlapping cue's end - measured on 8.1.2: an srt
+    // extracted from Matroska and the mov_text track an mp4 conversion made of the same subtitle give one key, for colour tags and for a cue holding
+    // only {\an8} or <i></i>, where keeping that empty cue gave two.
+    const untaggedCueKey = (text, ext) => require('crypto').createHash('sha1').update(cueTexts(text, ext).map((t) => untagged(t).trim()).filter(Boolean)
+        .join('\n\n')).digest('hex');
+    // -=-=-= SHIFT_MAX_MS / cueTimesFit  [clean_and_remux, sub_worker] =-=-=-
+    // The largest shift, in ms, by which every cue of a copy may sit from its subtitle's and still count as moved rather than re-timed. A container
+    // conversion moves every cue of a subtitle by one constant: the audio's encoder delay an mp4 edit list holds, which Matroska writes into the
+    // timestamps (measured on 7.1.4: 21 ms from an mp4 with 48 kHz aac, 23 ms at 44.1 kHz, 46 ms at 22.05 kHz, 44 ms from a HandBrake mp4). So does a build
+    // change: 8.1.2 reads a Matroska file whose audio ffmpeg encoded (a CodecDelay) at a start that delay later than 7.1.4 did - aac 21 ms, ac3 and eac3 5,
+    // mp2 10, opus 7 - so every sidecar 7.1.4 imported into or extracted from such a file reads that far from its track.
+    const SHIFT_MAX_MS = 100;
+    // Whether cue times `copy` are track's (timingApart's, in ms), every cue moved by one shift of at most SHIFT_MAX_MS, to within 10 ms (ASS's centisecond):
+    // all of them (`all`), or its first ones, the copy's last end left out as a cut mid-cue can take it. Tried in the order each side is written, then in start
+    // order, ties as written: a run killed partway leaves a sidecar cut in the order ffmpeg writes it, an ass in script order, while a run that fails partway
+    // and a bundle's cut keep the cues that start first, and ffmpeg reads a bundle's out in script order (measured on 8.1.2: a plain ass written to 30 s, as a
+    // run failing there finalises it, held the sign at 28.5 s but not the 30 s line typeset ahead of it; a bundle cut inside its cluster data held 198 of 400
+    // lines and two signs typeset after them, which index by index were no prefix of the track's; in start order a plain ass cut ahead of a sign typeset after
+    // its dialogue was none, nor, ties sorted by end, a copy cut after the first of two cues starting together). Matched to its first ones, the copy must hold
+    // the track's cue texts there too (cueTexts, each side's paired by position with its own times, so the text a cut inside a timing line leaves pairs with
+    // none), its last cue only the start of the track's - a cut mid-cue keeps that, with U+FFFD where it fell inside a character, and none where it fell among
+    // an ass Dialogue line's fields, which timingApart reads as a cue and cueTexts does not - as cue times alone prove no cut (measured on 8.1.2: an untitled
+    // eng track whose 10 cues start where the other's first 10 do read as that one's cut copy, its only copy held back with advice to delete it).
+    const cueTimesFit = (copy, track, all, copyTexts = [], trackTexts = []) => {
+        if (!copy?.length || !track?.length || copy.length > track.length || (all && copy.length !== track.length)) return false;
+        const holds = (c, t, last) => (last && c === undefined)
+            || (typeof c === 'string' && typeof t === 'string' && (last ? t.startsWith(c.replace(/\uFFFD$/, '')) : c === t));
+        const fits = (order) => {
+            const [a, b] = [[copy, copyTexts], [track, trackTexts]].map(([x, t]) => order(x.map(([s, e], i) => [s, e, t[i]])));
+            if (!all && !a.every(([, , c], i) => holds(c, b[i][2], i === a.length - 1))) return false;
+            let lo = Infinity; let hi = -Infinity;
+            a.forEach(([s, e], i) => {
+                for (const d of (all || i < a.length - 1 ? [b[i][0] - s, b[i][1] - e] : [b[i][0] - s])) { lo = Math.min(lo, d); hi = Math.max(hi, d); }
+            });
+            return hi - lo <= 10 && Math.max(-lo, hi) <= SHIFT_MAX_MS;
+        };
+        return fits((r) => r) || fits((r) => r.sort((p, q) => p[0] - q[0]));
+    };
+    // -=-=-= subtitleRecord  [clean_and_remux, sub_worker] =-=-=-
+    // Decoded subtitle text (a Buffer in format ext: srt, vtt, ass or ssa) as everything a copy and its subtitle are compared on (copyVerdict): { sha1,
+    // span, cues, timing, texts, untagged } - its hash (subTextHash), cueSpan, cue-text key (cueTextKey), text apart from its timing (timingApart), cue
+    // texts one by one (cueTexts) and the cue texts a viewer sees (untaggedCueKey).
+    const subtitleRecord = (buf, ext) => {
+        const text = buf.toString('utf8');
+        return { sha1: subTextHash(buf, ext), span: cueSpan(text, ext), cues: cueTextKey(text, ext), timing: timingApart(buf, ext), texts: cueTexts(text, ext),
+            untagged: untaggedCueKey(text, ext) };
+    };
+    // -=-=-= copyVerdict  [clean_and_remux, sub_worker] =-=-=-
+    // What a copy holding cues is worth against the subtitle it may have been taken from, both as subtitleRecord reads them - the one rule both plugins
+    // hold a sidecar or bundle at a subtitle's name to before it may stand in for the subtitle. { state }: 'whole' when it holds the subtitle's cue texts,
+    // tags aside, at any times (untaggedCueKey: its own text, a re-time, or what an mp4 conversion leaves of it), or its cue times with other text
+    // (cueTimesFit: a text edit), or the subtitle has no cue; 'short' (+ last, streamLast) when its cues are the subtitle's first ones by their times
+    // and texts (cueTimesFit) and its last starts more than CUE_SPAN_SLACK_S before the subtitle's - a run that failed partway still finalises its
+    // outputs, and an edit can cut the tail, so neither may take the only copy, and a cue held past the cut leaves the end where it was (cueSpan);
+    // 'other' when it is none of these: another subtitle's copy a renumbering left at the name, or an edit of both text and timing.
+    const copyVerdict = (copy, track) => {
+        const times = track.timing?.times;
+        if (!track.span.cues || copy.untagged === track.untagged || cueTimesFit(copy.timing?.times, times, true)) return { state: 'whole' };
+        if (copy.span.last < track.span.last - CUE_SPAN_SLACK_S && cueTimesFit(copy.timing?.times, times, false, copy.texts, track.texts)) {
+            return { state: 'short', last: copy.span.last, streamLast: track.span.last };
+        }
+        return { state: 'other' };
     };
     // -=-=-= readBundleSubtitle  [clean_and_remux, sub_worker] =-=-=-
     // The subtitle inside a styled .mks bundle, decoded to ASS by ffmpeg into a private temp dir at the times the bundle stores (-copyts: ffmpeg otherwise
@@ -4073,86 +4214,12 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     const byOriginalPosition = (a, b) => (a.index === null ? Infinity : a.index) - (b.index === null ? Infinity : b.index)
         || (a.rel < b.rel ? -1 : (a.rel > b.rel ? 1 : 0));
 
-    // The text every content hash (subTextHash) is taken of, so a sidecar's own text, its round trip and an embedded extraction compare like for like;
-    // cueTextKey, which leaves timing out, is the other key. It undoes ffmpeg's cheap-to-undo rewrites, measured on 7.1.4: CRLF folds to LF, a UTF-8 BOM is
-    // dropped, a missing final blank line is added, and cue numbers are RENUMBERED from 1 (same byte COUNT, different bytes - a size check cannot even hint at
-    // it). The srt encoder writes LF alone (8.1.2; 7.1.4 wrote CRLF inside a multi-line cue), so the fold is for a CRLF sidecar a user or an older build
-    // wrote. So an ordinary CRLF, gap-numbered .srt matches on its OWN text, the match that proves an import lost nothing; everything else ffmpeg rewrites is
-    // left to sidecarRoundTripHash. Two traps, both deliberate: (1) only a numeric line IMMEDIATELY PRECEDING a "-->" line is dropped, because that is
-    // structurally the cue number - dropping every standalone numeric line would delete a cue whose text is literally "7" and make two different subtitles
-    // collide; (2) ass is normalised only for its BOM, line endings and trailing whitespace, never reduced to its Dialogue: lines, which would hash two
-    // subtitles differing only in typesetting alike. trimEnd, never /\s+$/: that pattern is start-unanchored, so V8 retries it from every offset inside an
-    // interior whitespace run - O(n^2) on the 64 MiB these buffers are capped at (measured 12.7 s at an 80 KB run; trimEnd does 4 MiB in 5.6 ms). trimEnd
-    // strips exactly the JS \s set - verified over every code point U+0000-U+10FFFF, BOM and U+2028/2029 included - so hashes are unchanged.
-    const subTextForHash = (buf, ext) => {
-        const t = buf.toString('utf8').replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n');
-        const e = String(ext || '').toLowerCase().replace(/^\./, '');
-        if (e !== 'srt' && e !== 'vtt') return t.trimEnd();
-        const lines = t.split('\n');
-        return lines.filter((ln, i) => !(/^\d+$/.test(ln.trim()) && String(lines[i + 1] || '').includes('-->'))).join('\n').trimEnd();
-    };
-    // The identity every sidecar comparison keys on: the sha1 of the normalised text above.
-    const subTextHash = (buf, ext) => crypto.createHash('sha1').update(subTextForHash(buf, ext)).digest('hex');
-    // An srt or vtt timing line, one anchored pattern per line: its indent, start stamp, arrow, end stamp and the rest (cue settings), in groups 1-5.
-    const CUE_TIMING = /^([ \t]*)((?:\d+:)?\d{1,2}:\d{1,2}[.,]\d{1,3})([ \t]*-->[ \t]*)((?:\d+:)?\d{1,2}:\d{1,2}[.,]\d{1,3})([\s\S]*)/;
-    // The cue TEXTS of decoded subtitle text, in order - each cue's lines trimmed, its number, timing and settings left out. srt/vtt cues are the lines
-    // after a '-->' line up to a blank one; ass/ssa cues the text after a Dialogue line's ninth comma. One pass over the lines, each tested with an anchored
-    // pattern, since the text is untrusted and up to SIDECAR_HASH_MAX. `lasting` leaves out a cue whose stamps both read and end no later than it starts -
-    // each format's own two stamps: an ass Dialogue's Start and End are its own pattern's groups 1 and 2, CUE_TIMING's groups 2 and 4.
-    const cueTexts = (text, ext, lasting = false) => {
-        const ass = ext === 'ass' || ext === 'ssa';
-        const lasts = (start, end) => !lasting || start === undefined || !(hmsSeconds(end) <= hmsSeconds(start));
-        const cues = []; let cur = null; let keep = true;
-        for (const line of String(text).split(/\r\n|\r|\n/)) {
-            if (ass) {
-                if (!/^\s*Dialogue\s*:/i.test(line)) continue;
-                let at = -1;
-                for (let k = 0; k < 9; k += 1) { at = line.indexOf(',', at + 1); if (at < 0) break; }
-                const m = /^\s*Dialogue\s*:[^,]*,([^,]*),([^,]*),/i.exec(line);
-                if (at >= 0 && lasts(m?.[1], m?.[2])) cues.push(line.slice(at + 1).trim());
-            } else if (line.includes('-->')) {
-                if (cur && keep) cues.push(cur.join('\n'));
-                const m = CUE_TIMING.exec(line);
-                cur = []; keep = lasts(m?.[2], m?.[4]);
-            } else if (!line.trim()) {
-                if (cur && keep) cues.push(cur.join('\n'));
-                cur = null;
-            } else if (cur) cur.push(line.trim());
-        }
-        if (cur && keep) cues.push(cur.join('\n'));
-        return cues;
-    };
-    // Those texts as one sha1: the same subtitle gives the same key whatever its timing (a mov_text -> srt conversion moves every cue about 21 ms, measured),
-    // another track's text a different one.
-    const cueTextKey = (text, ext) => crypto.createHash('sha1').update(cueTexts(text, ext).join('\n\n')).digest('hex');
-    // A subtitle apart from its timing: { key, times } - the sha1 of subTextForHash's text with each cue's two stamps blanked (an srt/vtt timing line keeps
-    // its arrow and cue settings, an ass Dialogue line its other fields), and every cue's [start, end] in whole milliseconds, in order. Two subtitles with
-    // one key differ in their timing alone (shiftedTrack). Each line is tested with one anchored pattern (CUE_TIMING; an ass Dialogue's own).
-    const timingApart = (buf, ext) => {
-        const e = String(ext || '').toLowerCase().replace(/^\./, '');
-        const ms = (stamp) => Math.round(hmsSeconds(stamp) * 1000);
-        const times = [];
-        const rest = subTextForHash(buf, e).split('\n').map((line) => {
-            const m = e === 'ass' || e === 'ssa' ? /^(\s*Dialogue\s*:[^,]*,)([^,]*),([^,]*)(,[\s\S]*)/i.exec(line) : CUE_TIMING.exec(line);
-            if (!m) return line;
-            const [a, b] = e === 'ass' || e === 'ssa' ? [m[2], m[3]] : [m[2], m[4]];
-            times.push([ms(a), ms(b)]);
-            return e === 'ass' || e === 'ssa' ? `${m[1]},${m[4]}` : `${m[1]}${m[3]}${m[5]}`;
-        });
-        return { key: crypto.createHash('sha1').update(rest.join('\n')).digest('hex'), times };
-    };
-    // A cue's text without its tags (<i>, <font>) and {\...} overrides. Each pattern stops at the next bracket of its own kind, so the scan stays linear on
-    // untrusted text.
-    const untagged = (t) => t.replace(/<[^<>]*>|\{[^{}]*\}/g, '');
     // How many cues show a viewer any text - the count a sidecar and what ffmpeg kept of it are compared on (deletionLoss). Tags and overrides are taken
     // out first (untagged), and a cue left with nothing is not counted on either side: ffmpeg drops an empty srt cue on the way in, mov_text also one
     // holding only tags, it keeps an empty ass Dialogue (measured on 8.1.2), and the import leaves an empty WebVTT cue out of Matroska
     // (VTT_EMPTY_CUE_DROP) - none of which shows anything on screen. Nor is a cue that ends no later than it starts: mov_text drops one, Matroska keeps it
     // (measured on 8.1.2 in srt, vtt and ass: cc_dec writes one last in every caption sidecar).
     const textCueCount = (text, ext) => cueTexts(text, ext, true).filter((t) => untagged(t).trim()).length;
-    // The cue texts with their tags taken out (untagged), as one sha1: what is left the same when two ffmpeg builds read a tag differently - 8.1.2 keeps
-    // the <i> of a WebVTT <i.loud> in mov_text, where 7.1.4 dropped it (goneSinceImport).
-    const untaggedCueKey = (text, ext) => crypto.createHash('sha1').update(cueTexts(text, ext).map((t) => untagged(t).trim()).join('\n\n')).digest('hex');
     // The blocks ffmpeg's subtitle text reader cuts text into (ff_subtitles_read_text_chunk): line breaks ahead of a block are skipped, and one ends at a
     // second line break in a row - a CR counting only after the block's first, so where lines end at CR alone a block runs on past its first blank line -
     // or at a fourth line-break character in a row.
@@ -4418,7 +4485,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     const embeddedTiming = new Map();
     // And its cue texts one by one (cueTexts): what existingSidecarVerdict holds a copy's to before calling it cut short (cueTimesFit).
     const embeddedTexts = new Map();
-    // And its cue texts without their tags (untaggedCueKey): what goneSinceImport holds an unchanged sidecar to.
+    // And the cue texts a viewer sees (untaggedCueKey): what goneSinceImport holds an unchanged sidecar to, and copyVerdict a copy an mp4 conversion re-wrote.
     const embeddedUntagged = new Map();
 
     // The CONTENT of every embedded text subtitle, as a sha1 keyed by source stream index - the only sound answer to "is this sidecar already in the file":
@@ -4615,17 +4682,10 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         Object.assign(memo, { read: true, state: b.state, opened: !!b.opened, start: b.start });
         if (b.state !== 'ok') return null;   // no content identity - callers fall back to the name
         const text = b.buf.toString('utf8');
-        memo.content = {
-            // A subtitle with no cues gets no hash, exactly as embeddedTextHashes gives an empty track none - the name decides for it, as before.
-            sha1: hasNoCues(text, 'ass') ? null : subTextHash(b.buf, '.ass'),
-            fonts: b.fonts,
-            span: cueSpan(text, 'ass'),
-            // Its subtitle apart from its timing (timingApart): an earlier import's track that holds it at other times (goneSinceImport).
-            timing: timingApart(b.buf, 'ass'),
-            // Its cue texts, as one key (cueTextKey) and one by one (cueTexts), which with the three above are what existingSidecarVerdict judges it on.
-            cues: cueTextKey(text, 'ass'),
-            texts: cueTexts(text, 'ass'),
-        };
+        // What existingSidecarVerdict judges it on (subtitleRecord; its timing apart is also what goneSinceImport finds an earlier import's track by), and
+        // its fonts. A subtitle with no cues gets no hash, exactly as embeddedTextHashes gives an empty track none - the name decides for it, as before.
+        const rec = subtitleRecord(b.buf, 'ass');
+        memo.content = { ...rec, sha1: hasNoCues(text, 'ass') ? null : rec.sha1, fonts: b.fonts };
         return memo.content;
     };
     // The start ffmpeg reads off a bundle (readBundleSubtitle's), which its import adds back: from bundleContent's read, or read now for a bundle that one
@@ -4691,17 +4751,12 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         const rt = sidecarRoundTripHash(f, mp4);
         return rt && set.has(rt) ? 'roundtrip' : null;
     };
-    // A container conversion moves every cue of a subtitle by one constant: the audio's encoder delay an mp4 edit list holds, which Matroska writes into the
-    // timestamps (measured on 7.1.4: 21 ms from an mp4 with 48 kHz aac, 23 ms at 44.1 kHz, 46 ms at 22.05 kHz, 44 ms from a HandBrake mp4). So does a build
-    // change: 8.1.2 reads a Matroska file whose audio ffmpeg encoded (a CodecDelay) at a start that delay later than 7.1.4 did - aac 21 ms, ac3 and eac3 5, mp2
-    // 10, opus 7 - so every sidecar 7.1.4 imported into or extracted from such a file reads that far from its track. A user's re-time of 0.1 s or less reads
-    // exactly the same, so a sidecar is deleted on this match only where the file's own audio delay is the shift and the sidecar is the text this plugin
-    // imported (delayMoved). SHIFT_MAX_MS is the largest shift counted as a move rather than as a re-time. SHIFT_ROUNDING_MS is how far one cue's shift may
-    // differ from another's: one millisecond, the unit srt and vtt print a stamp in - the rounding itself measured 0 on every cue of mp4 -> mkv, mkv -> mp4 and
-    // mp4 -> mkv -> mp4 conversions, cue times with sub-millisecond parts and frame-aligned ones included. ASS prints centiseconds, so there it allows no
-    // spread at all: a CodecDelay moves every cue of a sidecar imported at its own times by one amount (aac's 21 ms reads 20), and a centisecond more on one
-    // Dialogue is a nudge by hand.
-    const SHIFT_MAX_MS = 100;
+    // A user's re-time of SHIFT_MAX_MS or less reads exactly as a container conversion's move (subtitle cue span section), so a sidecar is deleted on this
+    // match only where the file's own audio delay is the shift and the sidecar is the text this plugin imported (delayMoved). SHIFT_ROUNDING_MS is how far
+    // one cue's shift may differ from another's: one millisecond, the unit srt and vtt print a stamp in - the rounding itself measured 0 on every cue of
+    // mp4 -> mkv, mkv -> mp4 and mp4 -> mkv -> mp4 conversions, cue times with sub-millisecond parts and frame-aligned ones included. ASS prints
+    // centiseconds, so there it allows no spread at all: a CodecDelay moves every cue of a sidecar imported at its own times by one amount (aac's 21 ms
+    // reads 20), and a centisecond more on one Dialogue is a nudge by hand.
     const SHIFT_ROUNDING_MS = 1;
     // How a line names a shifted match's shift ('' for none: a stamp spelled another way moves nothing).
     const shiftWords = (shift) => (shift ? ` with every cue ${Math.abs(shift)} ms ${shift < 0 ? 'earlier' : 'later'}` : '');
@@ -4727,32 +4782,6 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
             }
         }
         return best;
-    };
-    // Whether cue times `copy` are track's (timingApart's, in ms), every cue moved by one shift of at most SHIFT_MAX_MS, to within 10 ms (ASS's centisecond):
-    // all of them (`all`), or its first ones, the copy's last end left out as a cut mid-cue can take it. Tried in the order each side is written, then in start
-    // order, ties as written: a run killed partway leaves a sidecar cut in the order ffmpeg writes it, an ass in script order, while a run that fails partway
-    // and a bundle's cut keep the cues that start first, and ffmpeg reads a bundle's out in script order (measured on 8.1.2: a plain ass written to 30 s, as a
-    // run failing there finalises it, held the sign at 28.5 s but not the 30 s line typeset ahead of it; a bundle cut inside its cluster data held 198 of 400
-    // lines and two signs typeset after them, which index by index were no prefix of the track's; in start order a plain ass cut ahead of a sign typeset after
-    // its dialogue was none, nor, ties sorted by end, a copy cut after the first of two cues starting together). Matched to its first ones, the copy must hold
-    // the track's cue texts there too (cueTexts, each side's paired by position with its own times, so the text a cut inside a timing line leaves pairs with
-    // none), its last cue only the start of the track's - a cut mid-cue keeps that, with U+FFFD where it fell inside a character, and none where it fell among
-    // an ass Dialogue line's fields, which timingApart reads as a cue and cueTexts does not - as cue times alone prove no cut (measured on 8.1.2: an untitled
-    // eng track whose 10 cues start where the other's first 10 do read as that one's cut copy, its only copy held back with advice to delete it).
-    const cueTimesFit = (copy, track, all, copyTexts = [], trackTexts = []) => {
-        if (!copy?.length || !track?.length || copy.length > track.length || (all && copy.length !== track.length)) return false;
-        const holds = (c, t, last) => (last && c === undefined)
-            || (typeof c === 'string' && typeof t === 'string' && (last ? t.startsWith(c.replace(/\uFFFD$/, '')) : c === t));
-        const fits = (order) => {
-            const [a, b] = [[copy, copyTexts], [track, trackTexts]].map(([x, t]) => order(x.map(([s, e], i) => [s, e, t[i]])));
-            if (!all && !a.every(([, , c], i) => holds(c, b[i][2], i === a.length - 1))) return false;
-            let lo = Infinity; let hi = -Infinity;
-            a.forEach(([s, e], i) => {
-                for (const d of (all || i < a.length - 1 ? [b[i][0] - s, b[i][1] - e] : [b[i][0] - s])) { lo = Math.min(lo, d); hi = Math.max(hi, d); }
-            });
-            return hi - lo <= 10 && Math.max(-lo, hi) <= SHIFT_MAX_MS;
-        };
-        return fits((r) => r) || fits((r) => r.sort((p, q) => p[0] - q[0]));
     };
     // The delays, in whole milliseconds, an audio stream of the file being judged starts with: its start (ffprobe's start_time, else mediaInfo's Delay, in
     // seconds) and its encoder's padding (initial_padding samples at sample_rate). The ffmpeg command line takes a file's start off every packet, so on 8.1.2
@@ -4972,23 +5001,21 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         ? `☒[remove_source=true] The original-language role ${logSafe(f.rel)} named is lost with it - ${isMp4Family(dstContainer)
             ? `${dstContainer} stores no original flag` : 'no track holding its text has the flag'}\n` : '');
     // What a sidecar is worth against stream s, which it may have been extracted from: a file at the name of a stream remove_source is about to strip would
-    // otherwise become the ONLY copy, unexamined, and the import holds back a copy cut short of a stream still in the file. { state }: 'whole' when it holds
-    // the stream's text, its cue texts at other times (cueTextKey: a re-timed edit) or its cue times with other text (cueTimesFit: a text edit), or the stream
-    // has no cue; 'aborted' when it is empty, cue-less, or a bundle ffmpeg cannot decode while the stream has cues - what an interrupted run leaves
-    // (readBundleSubtitle); 'short' (+ last, streamLast) when its cues are the stream's first ones, by their times and texts (cueTimesFit), and its last starts
-    // more than CUE_SPAN_SLACK_S before the stream's - a run that failed partway still finalises its outputs, and an edit can cut the tail, so neither may take
-    // the only copy, and a cue held past the cut leaves the end where it was (cueSpan); 'other' when it is none of these: another subtitle's copy a renumbering
-    // left at the name, or an edit of both text and timing (measured on 8.1.2: of two untitled eng srt tracks, the 4000-cue one, moved up to the index of the
-    // 40-cue one an earlier cycle stripped, was stripped on that one's copy, whose last cue starts 0.8 s before its own, and its whole text kept nowhere);
-    // 'unreadable' when its text holds a NUL beside other text (unreadableText); 'unknown' when either side could not be read, and the caller keeps its old
-    // answer. p is the file read: the library's, or a copy the file API route downloaded (existingSidecarVerdictRemote); rel names it, for its extension;
-    // `read` is a bundle's subtitle as bundleContent read it out, so the import reads no bundle twice.
+    // otherwise become the ONLY copy, unexamined, and the import holds back a copy cut short of a stream still in the file. { state }: copyVerdict's
+    // 'whole', 'short' (+ last, streamLast) or 'other' for a copy holding cues - 'whole' for an unedited copy whose track an mp4 conversion re-wrote, which
+    // holds neither the track's text, cue texts nor cue times (measured on 8.1.2), and 'other' for another subtitle's (measured on 8.1.2: of two untitled
+    // eng srt tracks, the 4000-cue one, moved up to the index of the 40-cue one an earlier cycle stripped, was stripped on that one's copy, whose last cue
+    // starts 0.8 s before its own, and its whole text kept nowhere); 'whole' too for the stream's own text, and for an empty copy of an empty stream;
+    // 'aborted' when it is empty, cue-less, or a bundle ffmpeg cannot decode while the stream has cues - what an interrupted run leaves
+    // (readBundleSubtitle); 'unreadable' when its text holds a NUL beside other text (unreadableText); 'unknown' when either side could not be read,
+    // and the caller keeps its old answer. p is the file read: the library's, or a copy the file API route downloaded (existingSidecarVerdictRemote); rel
+    // names it, for its extension; `read` is a bundle's subtitle as bundleContent read it out, so the import reads no bundle twice.
     const existingSidecarVerdict = (s, rel, bundle, subs, p = libPathOf(rel), read = null) => {
         const hashes = embeddedTextHashes(subs);
         const span = embeddedSpan.get(s.index);
         if (!hashes || !span) return { state: 'unknown' };
         const ext = bundle ? 'ass' : path.extname(rel).slice(1).toLowerCase();
-        let copy = read;   // the copy's { sha1, span, cues, timing, texts }; none for a bundle ffmpeg could not decode
+        let copy = read;   // the copy's subtitleRecord; none for a bundle ffmpeg could not decode
         if (!copy) {
             let buf = null;
             if (bundle) {
@@ -4999,19 +5026,12 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
                 try { buf = Buffer.from(readTextCapped(p, SIDECAR_HASH_MAX), 'utf8'); } catch (e) { return { state: 'unknown' }; }
                 if (unreadableText(buf.toString('utf8'))) return { state: 'unreadable' };
             }
-            const text = buf ? buf.toString('utf8') : '';
-            copy = buf ? { sha1: subTextHash(buf, `.${ext}`), span: cueSpan(text, ext), cues: cueTextKey(text, ext), timing: timingApart(buf, ext),
-                texts: cueTexts(text, ext) } : { span: { cues: 0, end: 0, last: 0 } };
+            copy = buf ? subtitleRecord(buf, ext) : { span: { cues: 0, end: 0, last: 0 } };
         }
         const own = hashes.get(s.index);
         if (own && copy.sha1 === own) return { state: 'whole' };
         if (!copy.span.cues) return { state: span.cues ? 'aborted' : 'whole' };   // an empty copy of an empty stream is a copy
-        const times = embeddedTiming.get(s.index)?.times;
-        if (!span.cues || copy.cues === embeddedCues.get(s.index) || cueTimesFit(copy.timing?.times, times, true)) return { state: 'whole' };
-        if (copy.span.last < span.last - CUE_SPAN_SLACK_S && cueTimesFit(copy.timing?.times, times, false, copy.texts, embeddedTexts.get(s.index))) {
-            return { state: 'short', last: copy.span.last, streamLast: span.last };
-        }
-        return { state: 'other' };
+        return copyVerdict(copy, { span, timing: embeddedTiming.get(s.index), texts: embeddedTexts.get(s.index), untagged: embeddedUntagged.get(s.index) });
     };
     // Whether that verdict says an interrupted run left the file: nothing decodable where the stream has cues, or unreadable and empty.
     const leftIncomplete = (verdict, rel) => verdict.state === 'aborted' || (verdict.state === 'unknown' && !fileHasBytes(libPathOf(rel)));
@@ -5177,7 +5197,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
             const owners = [...embeddedCues].filter(([i, k]) => k === key && !droppedDuplicates.has(i)).map(([i]) => i);
             if (owners.length && (!owners.includes(s.index) || textDecides(s, subs))) continue;
             if (!owners.length && (flags(p) !== flags(want) || (p.title && p.title !== want.title))) continue;
-            const read = { span: cueSpan(text, ext), cues: key, timing: timingApart(Buffer.from(text, 'utf8'), ext), texts: cueTexts(text, ext) };
+            const read = subtitleRecord(Buffer.from(text, 'utf8'), ext);
             if (subs.some((x) => x !== s && isTextSub(x) && existingSidecarVerdict(x, n, bundle, subs, undefined, read).state === 'short')) continue;
             out.push({ name: n, shared: owners.length > 0 });
         }

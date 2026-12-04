@@ -36,7 +36,7 @@ const details = () => ({
                      -Embedded fonts are kept while a styled subtitle that uses them (ASS/SSA) survives, and removed once orphaned. Unidentifiable
                          attachments are left untouched on mkv, and dropped for an mp4 target (which cannot carry any attachment) when
                          guard_container_loss is disabled.\n\n`,
-    Version: '4.999.114',
+    Version: '4.999.115',
     Tags: 'pre-processing,ffmpeg,configurable',
     Inputs: [
         {
@@ -1888,47 +1888,13 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     // ===== END SHARED: ffmpeg metadata escaping =====
     // #endregion
 
-    // #region SHARED helpers (2 sections: ffmpeg path … ffprobe path)
+    // #region SHARED helpers (1 section: ffmpeg path)
     // ===== SHARED [audio_clean, clean_and_remux, stream_ordering, sub_worker, video_clean]: ffmpeg path =====
     // -=-=-= ffmpegPathOf [all five] =-=-=-
     // The node's ffmpeg: Tdarr hands a classic plugin otherArguments.ffmpegPath, and the bare name - a PATH lookup - stands in when it supplied none. Every
     // ffmpeg spawn in the five plugins resolves the binary here, so a change to how it is found reaches all of them at once.
     const ffmpegPathOf = (otherArgs) => String(otherArgs?.ffmpegPath || 'ffmpeg');
     // ===== END SHARED: ffmpeg path =====
-
-    // ===== SHARED [clean_and_remux, sub_worker, video_clean]: ffprobe path =====
-    // -=-=-= deriveFfprobePath  [clean_and_remux, sub_worker, video_clean] =-=-=-
-    // The node's ffprobe. Tdarr hands a plugin otherArguments.ffmpegPath and nothing else, and it is not always a path to a file named ffmpeg: Tdarr's Linux
-    // Docker image hands the bare command 'tdarr-ffmpeg', a PATH link into the jellyfin-ffmpeg install, whose ffprobe sits beside the REAL binary - a name test
-    // accepting only 'ffmpeg' leaves every Docker node without an ffprobe read (guard_captions never protects there). It is the ffmpeg name with 'ffmpeg' in
-    // the FINAL component swapped for 'ffprobe' (ffmpeg -> ffprobe, tdarr-ffmpeg -> tdarr-ffprobe, ffmpeg.exe -> ffprobe.exe), looked for beside the path as
-    // given (a bare command resolved through PATH first) and then beside the target it links to. Only the final component: the production path carries 'ffmpeg'
-    // as a DIRECTORY too (.../assets/app/ffmpeg/darwin_arm64/ffmpeg). A name with no 'ffmpeg' in it, or a derived file that is not there, gives '' - never
-    // ffmpeg itself, which run with ffprobe's arguments would misreport the failure as an unreadable file. Every caller reads '' as "unknown".
-    const deriveFfprobePath = (ffmpegPath) => {
-        const given = String(ffmpegPath || '').trim();
-        if (!given) return '';
-        const pathMod = require('path');
-        const isFile = (p) => { try { return fs.statSync(p).isFile(); } catch (e) { return false; } };
-        const token = 'ffmpeg';   // the part of the final component swapped for 'ffprobe'
-        const swap = (p) => {
-            const cut = Math.max(p.lastIndexOf('/'), p.lastIndexOf('\\'));
-            const base = p.slice(cut + 1);
-            const at = base.toLowerCase().lastIndexOf(token);
-            return at < 0 ? '' : `${p.slice(0, cut + 1)}${base.slice(0, at)}ffprobe${base.slice(at + token.length)}`;
-        };
-        let resolved = given;
-        if (!/[\\/]/.test(given)) {   // a bare command is a PATH lookup, so resolve it the way the OS would
-            const exts = process.platform === 'win32' ? ['', ...String(process.env.PATHEXT || '.EXE').split(';').filter(Boolean)] : [''];
-            const dirs = String(process.env.PATH || '').split(pathMod.delimiter).filter(Boolean);
-            resolved = dirs.flatMap((d) => exts.map((x) => pathMod.join(d, given + x))).find(isFile) || '';
-            if (!resolved) return '';
-        }
-        const candidates = [swap(resolved)];
-        try { candidates.push(swap(fs.realpathSync(resolved))); } catch (e) { /* an unresolvable link leaves the first candidate only */ }
-        return candidates.find((c) => c && isFile(c)) || '';
-    };
-    // ===== END SHARED: ffprobe path =====
     // #endregion
 
     // Missing/partial probe data fails the file with a clear reason, rather than an uncaught TypeError on the first file.ffProbeData.streams access below.
@@ -2635,9 +2601,10 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     // ===== SHARED [clean_and_remux, sub_worker]: subtitle cue span =====
     // -=-=-= SIDECAR_HASH_MAX / CUE_SPAN_SLACK_S  [clean_and_remux, sub_worker] =-=-=-
     // The ceiling on subtitle text read whole into memory - a sidecar, an embedded track decoded to a temp file, a bundle's subtitle; why 64 MiB and why
-    // each write-time -fs sits one byte above it is explained at sub_worker's embeddedTextHashes. CUE_SPAN_SLACK_S is how far before the subtitle's own
-    // last cue a copy's last cue may start and still count as the whole of it: a copy re-timed up to 1 s earlier is a deliberate edit, never an error, and
-    // a complete export's last cue starts where the stream's does, to ASS's centisecond (measured on 8.1.2: 0 to 0.005 s after it).
+    // each write-time -fs sits one byte above it is explained at sub_worker's embeddedTextHashes. CUE_SPAN_SLACK_S is how much earlier than the subtitle's
+    // own last cue a copy's last cue must start for a copy holding the subtitle's first cues to count as cut short of it (copyVerdict's 'short'); one cut
+    // closer to the end is held as another subtitle's. A complete export's last cue starts where the stream's does, to ASS's centisecond (measured on
+    // 8.1.2: 0 to 0.005 s after it).
     const SIDECAR_HASH_MAX = 64 * 1024 * 1024;
     const CUE_SPAN_SLACK_S = 1;
     // -=-=-= hmsSeconds  [clean_and_remux, sub_worker] =-=-=-
@@ -2671,6 +2638,146 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
             if (s > last) last = s;
         }
         return { cues, end, last };
+    };
+    // -=-=-= subTextForHash / subTextHash  [clean_and_remux, sub_worker] =-=-=-
+    // The text every content hash (subTextHash) is taken of, so a sidecar's own text, its round trip and an embedded extraction compare like for like;
+    // cueTextKey, which leaves timing out, is the other key. It undoes ffmpeg's cheap-to-undo rewrites, measured on 7.1.4: CRLF folds to LF, a UTF-8 BOM is
+    // dropped, a missing final blank line is added, and cue numbers are RENUMBERED from 1 (same byte COUNT, different bytes - a size check cannot even hint
+    // at it). The srt encoder writes LF alone (8.1.2; 7.1.4 wrote CRLF inside a multi-line cue), so the fold is for a CRLF sidecar a user or an older build
+    // wrote. So an ordinary CRLF, gap-numbered .srt matches on its OWN text, the match that proves an import lost nothing; everything else ffmpeg rewrites is
+    // left to sub_worker's sidecarRoundTripHash. Two traps, both deliberate: (1) only a numeric line IMMEDIATELY PRECEDING a "-->" line is dropped, because
+    // that is structurally the cue number - dropping every standalone numeric line would delete a cue whose text is literally "7" and make two different
+    // subtitles collide; (2) ass is normalised only for its BOM, line endings and trailing whitespace, never reduced to its Dialogue: lines, which would hash
+    // two subtitles differing only in typesetting alike. trimEnd, never /\s+$/: that pattern is start-unanchored, so V8 retries it from every offset inside
+    // an interior whitespace run - O(n^2) on the 64 MiB these buffers are capped at (measured 12.7 s at an 80 KB run; trimEnd does 4 MiB in 5.6 ms). trimEnd
+    // strips exactly the JS \s set - verified over every code point U+0000-U+10FFFF, BOM and U+2028/2029 included - so hashes are unchanged.
+    const subTextForHash = (buf, ext) => {
+        const t = buf.toString('utf8').replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n');
+        const e = String(ext || '').toLowerCase().replace(/^\./, '');
+        if (e !== 'srt' && e !== 'vtt') return t.trimEnd();
+        const lines = t.split('\n');
+        return lines.filter((ln, i) => !(/^\d+$/.test(ln.trim()) && String(lines[i + 1] || '').includes('-->'))).join('\n').trimEnd();
+    };
+    // The identity every sidecar comparison keys on: the sha1 of the normalised text above.
+    const subTextHash = (buf, ext) => require('crypto').createHash('sha1').update(subTextForHash(buf, ext)).digest('hex');
+    // -=-=-= CUE_TIMING / cueTexts / cueTextKey  [clean_and_remux, sub_worker] =-=-=-
+    // An srt or vtt timing line, one anchored pattern per line: its indent, start stamp, arrow, end stamp and the rest (cue settings), in groups 1-5.
+    const CUE_TIMING = /^([ \t]*)((?:\d+:)?\d{1,2}:\d{1,2}[.,]\d{1,3})([ \t]*-->[ \t]*)((?:\d+:)?\d{1,2}:\d{1,2}[.,]\d{1,3})([\s\S]*)/;
+    // The cue TEXTS of decoded subtitle text, in order - each cue's lines trimmed, its number, timing and settings left out. srt/vtt cues are the lines
+    // after a '-->' line up to a blank one; ass/ssa cues the text after a Dialogue line's ninth comma. One pass over the lines, each tested with an anchored
+    // pattern, since the text is untrusted and up to SIDECAR_HASH_MAX. `lasting` leaves out a cue whose stamps both read and end no later than it starts -
+    // each format's own two stamps: an ass Dialogue's Start and End are its own pattern's groups 1 and 2, CUE_TIMING's groups 2 and 4.
+    const cueTexts = (text, ext, lasting = false) => {
+        const ass = ext === 'ass' || ext === 'ssa';
+        const lasts = (start, end) => !lasting || start === undefined || !(hmsSeconds(end) <= hmsSeconds(start));
+        const cues = []; let cur = null; let keep = true;
+        for (const line of String(text).split(/\r\n|\r|\n/)) {
+            if (ass) {
+                if (!/^\s*Dialogue\s*:/i.test(line)) continue;
+                let at = -1;
+                for (let k = 0; k < 9; k += 1) { at = line.indexOf(',', at + 1); if (at < 0) break; }
+                const m = /^\s*Dialogue\s*:[^,]*,([^,]*),([^,]*),/i.exec(line);
+                if (at >= 0 && lasts(m?.[1], m?.[2])) cues.push(line.slice(at + 1).trim());
+            } else if (line.includes('-->')) {
+                if (cur && keep) cues.push(cur.join('\n'));
+                const m = CUE_TIMING.exec(line);
+                cur = []; keep = lasts(m?.[2], m?.[4]);
+            } else if (!line.trim()) {
+                if (cur && keep) cues.push(cur.join('\n'));
+                cur = null;
+            } else if (cur) cur.push(line.trim());
+        }
+        if (cur && keep) cues.push(cur.join('\n'));
+        return cues;
+    };
+    // Those texts as one sha1: the same subtitle gives the same key whatever its timing (a mov_text -> srt conversion moves every cue about 21 ms, measured),
+    // another track's text a different one.
+    const cueTextKey = (text, ext) => require('crypto').createHash('sha1').update(cueTexts(text, ext).join('\n\n')).digest('hex');
+    // -=-=-= timingApart  [clean_and_remux, sub_worker] =-=-=-
+    // A subtitle apart from its timing: { key, times } - the sha1 of subTextForHash's text with each cue's two stamps blanked (an srt/vtt timing line keeps
+    // its arrow and cue settings, an ass Dialogue line its other fields), and every cue's [start, end] in whole milliseconds, in order. Two subtitles with
+    // one key differ in their timing alone (sub_worker's shiftedTrack). Each line is tested with one anchored pattern (CUE_TIMING; an ass Dialogue's own).
+    const timingApart = (buf, ext) => {
+        const e = String(ext || '').toLowerCase().replace(/^\./, '');
+        const ms = (stamp) => Math.round(hmsSeconds(stamp) * 1000);
+        const times = [];
+        const rest = subTextForHash(buf, e).split('\n').map((line) => {
+            const m = e === 'ass' || e === 'ssa' ? /^(\s*Dialogue\s*:[^,]*,)([^,]*),([^,]*)(,[\s\S]*)/i.exec(line) : CUE_TIMING.exec(line);
+            if (!m) return line;
+            const [a, b] = e === 'ass' || e === 'ssa' ? [m[2], m[3]] : [m[2], m[4]];
+            times.push([ms(a), ms(b)]);
+            return e === 'ass' || e === 'ssa' ? `${m[1]},${m[4]}` : `${m[1]}${m[3]}${m[5]}`;
+        });
+        return { key: require('crypto').createHash('sha1').update(rest.join('\n')).digest('hex'), times };
+    };
+    // -=-=-= untagged / untaggedCueKey  [clean_and_remux, sub_worker] =-=-=-
+    // A cue's text without its tags (<i>, <font>) and {\...} overrides. Each pattern stops at the next bracket of its own kind, so the scan stays linear on
+    // untrusted text.
+    const untagged = (t) => t.replace(/<[^<>]*>|\{[^{}]*\}/g, '');
+    // The cue texts a viewer sees as text, as one sha1: each cue's tags taken out (untagged), and a cue left with nothing left out. What is left the same
+    // when ffmpeg rewrites a subtitle's tags: 8.1.2 keeps the <i> of a WebVTT <i.loud> in mov_text, where 7.1.4 dropped it (sub_worker's goneSinceImport),
+    // and an mp4 conversion drops colour and position tags and a cue holding nothing else, and cuts an overlapping cue's end - measured on 8.1.2: an srt
+    // extracted from Matroska and the mov_text track an mp4 conversion made of the same subtitle give one key, for colour tags and for a cue holding
+    // only {\an8} or <i></i>, where keeping that empty cue gave two.
+    const untaggedCueKey = (text, ext) => require('crypto').createHash('sha1').update(cueTexts(text, ext).map((t) => untagged(t).trim()).filter(Boolean)
+        .join('\n\n')).digest('hex');
+    // -=-=-= SHIFT_MAX_MS / cueTimesFit  [clean_and_remux, sub_worker] =-=-=-
+    // The largest shift, in ms, by which every cue of a copy may sit from its subtitle's and still count as moved rather than re-timed. A container
+    // conversion moves every cue of a subtitle by one constant: the audio's encoder delay an mp4 edit list holds, which Matroska writes into the
+    // timestamps (measured on 7.1.4: 21 ms from an mp4 with 48 kHz aac, 23 ms at 44.1 kHz, 46 ms at 22.05 kHz, 44 ms from a HandBrake mp4). So does a build
+    // change: 8.1.2 reads a Matroska file whose audio ffmpeg encoded (a CodecDelay) at a start that delay later than 7.1.4 did - aac 21 ms, ac3 and eac3 5,
+    // mp2 10, opus 7 - so every sidecar 7.1.4 imported into or extracted from such a file reads that far from its track.
+    const SHIFT_MAX_MS = 100;
+    // Whether cue times `copy` are track's (timingApart's, in ms), every cue moved by one shift of at most SHIFT_MAX_MS, to within 10 ms (ASS's centisecond):
+    // all of them (`all`), or its first ones, the copy's last end left out as a cut mid-cue can take it. Tried in the order each side is written, then in start
+    // order, ties as written: a run killed partway leaves a sidecar cut in the order ffmpeg writes it, an ass in script order, while a run that fails partway
+    // and a bundle's cut keep the cues that start first, and ffmpeg reads a bundle's out in script order (measured on 8.1.2: a plain ass written to 30 s, as a
+    // run failing there finalises it, held the sign at 28.5 s but not the 30 s line typeset ahead of it; a bundle cut inside its cluster data held 198 of 400
+    // lines and two signs typeset after them, which index by index were no prefix of the track's; in start order a plain ass cut ahead of a sign typeset after
+    // its dialogue was none, nor, ties sorted by end, a copy cut after the first of two cues starting together). Matched to its first ones, the copy must hold
+    // the track's cue texts there too (cueTexts, each side's paired by position with its own times, so the text a cut inside a timing line leaves pairs with
+    // none), its last cue only the start of the track's - a cut mid-cue keeps that, with U+FFFD where it fell inside a character, and none where it fell among
+    // an ass Dialogue line's fields, which timingApart reads as a cue and cueTexts does not - as cue times alone prove no cut (measured on 8.1.2: an untitled
+    // eng track whose 10 cues start where the other's first 10 do read as that one's cut copy, its only copy held back with advice to delete it).
+    const cueTimesFit = (copy, track, all, copyTexts = [], trackTexts = []) => {
+        if (!copy?.length || !track?.length || copy.length > track.length || (all && copy.length !== track.length)) return false;
+        const holds = (c, t, last) => (last && c === undefined)
+            || (typeof c === 'string' && typeof t === 'string' && (last ? t.startsWith(c.replace(/\uFFFD$/, '')) : c === t));
+        const fits = (order) => {
+            const [a, b] = [[copy, copyTexts], [track, trackTexts]].map(([x, t]) => order(x.map(([s, e], i) => [s, e, t[i]])));
+            if (!all && !a.every(([, , c], i) => holds(c, b[i][2], i === a.length - 1))) return false;
+            let lo = Infinity; let hi = -Infinity;
+            a.forEach(([s, e], i) => {
+                for (const d of (all || i < a.length - 1 ? [b[i][0] - s, b[i][1] - e] : [b[i][0] - s])) { lo = Math.min(lo, d); hi = Math.max(hi, d); }
+            });
+            return hi - lo <= 10 && Math.max(-lo, hi) <= SHIFT_MAX_MS;
+        };
+        return fits((r) => r) || fits((r) => r.sort((p, q) => p[0] - q[0]));
+    };
+    // -=-=-= subtitleRecord  [clean_and_remux, sub_worker] =-=-=-
+    // Decoded subtitle text (a Buffer in format ext: srt, vtt, ass or ssa) as everything a copy and its subtitle are compared on (copyVerdict): { sha1,
+    // span, cues, timing, texts, untagged } - its hash (subTextHash), cueSpan, cue-text key (cueTextKey), text apart from its timing (timingApart), cue
+    // texts one by one (cueTexts) and the cue texts a viewer sees (untaggedCueKey).
+    const subtitleRecord = (buf, ext) => {
+        const text = buf.toString('utf8');
+        return { sha1: subTextHash(buf, ext), span: cueSpan(text, ext), cues: cueTextKey(text, ext), timing: timingApart(buf, ext), texts: cueTexts(text, ext),
+            untagged: untaggedCueKey(text, ext) };
+    };
+    // -=-=-= copyVerdict  [clean_and_remux, sub_worker] =-=-=-
+    // What a copy holding cues is worth against the subtitle it may have been taken from, both as subtitleRecord reads them - the one rule both plugins
+    // hold a sidecar or bundle at a subtitle's name to before it may stand in for the subtitle. { state }: 'whole' when it holds the subtitle's cue texts,
+    // tags aside, at any times (untaggedCueKey: its own text, a re-time, or what an mp4 conversion leaves of it), or its cue times with other text
+    // (cueTimesFit: a text edit), or the subtitle has no cue; 'short' (+ last, streamLast) when its cues are the subtitle's first ones by their times
+    // and texts (cueTimesFit) and its last starts more than CUE_SPAN_SLACK_S before the subtitle's - a run that failed partway still finalises its
+    // outputs, and an edit can cut the tail, so neither may take the only copy, and a cue held past the cut leaves the end where it was (cueSpan);
+    // 'other' when it is none of these: another subtitle's copy a renumbering left at the name, or an edit of both text and timing.
+    const copyVerdict = (copy, track) => {
+        const times = track.timing?.times;
+        if (!track.span.cues || copy.untagged === track.untagged || cueTimesFit(copy.timing?.times, times, true)) return { state: 'whole' };
+        if (copy.span.last < track.span.last - CUE_SPAN_SLACK_S && cueTimesFit(copy.timing?.times, times, false, copy.texts, track.texts)) {
+            return { state: 'short', last: copy.span.last, streamLast: track.span.last };
+        }
+        return { state: 'other' };
     };
     // -=-=-= readBundleSubtitle  [clean_and_remux, sub_worker] =-=-=-
     // The subtitle inside a styled .mks bundle, decoded to ASS by ffmpeg into a private temp dir at the times the bundle stores (-copyts: ffmpeg otherwise
@@ -4343,64 +4450,91 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
             .filter((s) => codecTypeOf(s) === 'attachment' && isFontAttachment(s)).map((s) => s.index);
         // A styled subtitle the mp4 export bundles: the one test the unmapped pre-scan and the stream loop share, so the two cannot pick different streams.
         const styledBundled = (s) => styledSubExported(codecNameOf(s)) && !subtitleTrackEmpty(s);
-        // How long the read of a subtitle's last cue may run, and how much it may print. Where the track is indexed the read costs a few blocks (Matroska
-        // indexes subtitle blocks: 20-160 ms measured on 8.1.2, files of 6 MB to 4.3 GB); where it is not, the whole file (4.9 GB in 8.2 s alone and 16.3 s
-        // beside a second whole-file read, on this Mac's SSD; a share reads about 110 MB/s). So the ceiling bounds an unindexed file at about 13 GB over a
-        // share and stays well inside the Worker Stall Detector's default 300 s - per TRACK: each styled track with a bundle on disk is read on its own, so a
-        // pass over several unindexed ones can spend that long on each. The listing is a row of about 19 bytes a packet, held to the ceiling on subtitle
-        // text read into memory.
-        const LAST_CUE_TIMEOUT_MS = 120000;
-        // Where a subtitle track's last cue starts, on a bundle's timeline, read off this pass's file: { at } in seconds, or { why } it could not be read.
-        // ffprobe seeks past the end, which lands on the track's last index point, and lists each packet from there to the end of the file - seeking to the
-        // end instead reads the same packets, indexed or not (measured on 8.1.2). The last packet's pts less the format start the same read reports is where
-        // an export puts that cue: every remux takes the file's start off each packet (measured at file starts of 0, 0.08 and 1.4 s and beside an Opus
-        // track's codec delay). Not for a track starting more than 1 s ahead of its video and audio, which the file's start leaves out and whose whole
-        // export moves forward - but no such track reaches this read: its export is refused first (subtitleLead), in the pre-scan and the stream loop.
-        const lastCueStart = (ffstream) => {
-            const ffprobe = deriveFfprobePath(ffmpegPathOf(otherArguments));
-            if (!ffprobe) return { why: 'no ffprobe beside ffmpeg' };
-            // awk-ffmpeg-test's cmdtest row lastcue:read runs this argv on every node, held to it by its mirror (render:lastcue-argv).
-            const args = ['-v', 'error', '-select_streams', String(ffstream.index), '-read_intervals', '999999%', '-show_entries',
-                'packet=pts_time:format=start_time', '-of', 'csv', String(file._id || file.file || '')];
+        // How long the reads of the styled subtitles may run on one pass, all of them together. ffmpeg decodes a subtitle out of the whole file whatever the
+        // file indexes (measured on 8.1.2, a 4.2 GB Matroska file: 22-23 s over a share and 1.3-1.5 s on this Mac's SSD, its subtitle indexed or not). So the
+        // ceiling bounds a file at about 110 GB over a share - about 55 GB beside a styled track ffmpeg cannot decode, whose failed read costs each judged
+        // track a read of its own (styledTrack) - and holds a larger one as unread. It is past the Worker Stall Detector's default interval of 300 s, which
+        // cancels a plugin pass that long, as video_clean's packet-sum reads already are (30 min, PACKET_SUM_TIMEOUT_MS): a node running the detector
+        // needs an interval past both.
+        const STYLED_READ_TIMEOUT_MS = 600000;
+        // The styled subtitles `tracks`, as subtitleRecord reads each, decoded to ASS by ONE ffmpeg run given `timeout` ms: { records } by source index, each
+        // a record or { why } it could not be read, or { why } for the whole run - with `exited` when ffmpeg exited non-zero on more than one track. On the
+        // timeline an export writes: without -copyts ffmpeg takes the file's start off each packet, as every remux does (measured on 8.1.2: the decode was
+        // byte for byte the read-out of the bundle the export wrote, for a 40-cue and a 1200-cue track at file starts of 0, 0.08 and 1.4 s and beside an
+        // Opus track). Not for a track starting more than 1 s ahead of its video and audio, whose whole export moves forward - but no such track is judged:
+        // its export is refused first (subtitleLead), in the pre-scan and the stream loop. ffmpeg's output is never read, so no flood of decode errors can
+        // fill a buffer and kill the run (measured on 8.1.2: about 220 bytes for each cue it cannot decode, 4 MiB at a 25000-cue track not in UTF-8).
+        const readStyledTracks = (tracks, timeout) => {
+            let dir = '';
+            try { dir = fs.mkdtempSync(path.join(require('os').tmpdir(), 'awk_styledread_')); } catch (e) { /* no dir: the read says so below */ }
+            if (!dir) return { why: 'no temp dir to read it into' };
+            // awk-ffmpeg-test's cmdtest row styled:read runs this argv on every node, held to it by its mirror (render:styled-read-argv).
+            const args = ['-hide_banner', '-y', '-loglevel', 'error', '-i', String(file._id || file.file || ''),
+                ...tracks.flatMap((s) => ['-map', `0:${s.index}`, '-c:s', 'ass', '-fs', String(SIDECAR_HASH_MAX + 1), path.join(dir, `s${s.index}.ass`)])];
             let r;
             try {
-                r = require('child_process').spawnSync(ffprobe, args, { encoding: 'utf8', timeout: LAST_CUE_TIMEOUT_MS, killSignal: 'SIGKILL',
-                    maxBuffer: SIDECAR_HASH_MAX, stdio: ['ignore', 'pipe', 'ignore'] });
-            } catch (e) { return { why: 'ffprobe could not be started' }; }
-            if (r.error) return { why: r.error.code === 'ETIMEDOUT' ? `ffprobe ran past ${LAST_CUE_TIMEOUT_MS / 1000} s` : `ffprobe failed (${r.error.code})` };
-            if (r.status !== 0) return { why: `ffprobe exited ${r.status}` };
-            let last = -Infinity; let start = 0;
-            for (const row of String(r.stdout).split('\n')) {
-                const [kind, value] = row.split(',');
-                const t = Number.parseFloat(value);
-                if (kind === 'packet' && t > last) last = t;
-                else if (kind === 'format' && Number.isFinite(t)) start = t;
+                r = timeout > 0 ? require('child_process').spawnSync(ffmpegPathOf(otherArguments), args, { timeout, killSignal: 'SIGKILL', stdio: 'ignore' })
+                    : { error: { code: 'ETIMEDOUT' } };
+            } catch (e) { r = { error: { code: 'not started' } }; }
+            let read = { records: new Map() };
+            if (r.error) {
+                read = { why: r.error.code === 'ETIMEDOUT' ? `ffmpeg ran past ${STYLED_READ_TIMEOUT_MS / 1000} s` : `ffmpeg failed (${r.error.code})` };
+            } else if (r.status !== 0) read = { why: `ffmpeg exited ${r.status}`, exited: tracks.length > 1 };
+            else {
+                for (const s of tracks) {
+                    const out = path.join(dir, `s${s.index}.ass`);
+                    let rec = { why: 'ffmpeg wrote none of it' };
+                    try {
+                        rec = fs.statSync(out).size > SIDECAR_HASH_MAX ? { why: `its text is over ${SIDECAR_HASH_MAX / 1048576} MiB` }
+                            : subtitleRecord(fs.readFileSync(out), 'ass');
+                    } catch (e) { /* not written: the record says so */ }
+                    read.records.set(s.index, rec);
+                }
             }
-            return last > -Infinity ? { at: last - start } : { why: 'ffprobe found no packet of it' };
+            try { fs.rmSync(dir, { recursive: true, force: true }); } catch (e) { /* best effort - a temp dir left behind is harmless */ }
+            return read;
+        };
+        // One styled subtitle of this pass's file for judgeBundle: its record, or { why } it could not be read. The first call reads every styled subtitle
+        // this pass may export (styledBundled, less what subFilterDrops removes) in ONE run. A track ffmpeg cannot decode fails that whole run: one with more
+        // than two thirds of its cues not UTF-8 exits 69 however few cues it holds, the others still written whole (measured on 8.1.2: a 40-cue Shift-JIS
+        // track beside a 1200-cue one), so when that run exited non-zero each judged track is read again alone. Every read of the pass shares one
+        // STYLED_READ_TIMEOUT_MS.
+        let styledRead;
+        let styledReadAt = 0;
+        const styledTrack = (ffstream) => {
+            if (!styledRead) {
+                styledReadAt = Date.now();
+                styledRead = readStyledTracks(streams.filter((s) => styledBundled(s) && !subFilterDrops(s)), STYLED_READ_TIMEOUT_MS);
+            }
+            const read = styledRead.exited ? readStyledTracks([ffstream], STYLED_READ_TIMEOUT_MS - (Date.now() - styledReadAt)) : styledRead;
+            return read.why ? read : read.records.get(ffstream.index) || { why: 'it was not read' };
         };
         // How far ahead of its picture a subtitle's export would carry it (subtitleLead), on this file's own probe.
         const leadOf = (s) => subtitleLead(s, streams, file.ffProbeData.format);
         // What a styled bundle already in the library is worth, judged ONE way for both routes - the mapped one reads it in place, the unmapped one from
-        // a private staging copy of the server's file - so they cannot disagree about whether a sidecar holds the only copy: 'trust' (its last cue starts
-        // no more than CUE_SPAN_SLACK_S before the subtitle's own, or it could not be judged, which keeps the trust it had), 'hold' (earlier than that -
-        // with `last` and `streamLast` - or the subtitle's own could not be read - with `why`: neither trusted nor replaced) or 'replace' (ffmpeg cannot
-        // decode it, or it decodes to no cue: what an interrupted export leaves). Only the last cue is held to, so an edit that keeps it - a cue cut from
-        // the head or the middle - is trusted, and the hold names the way to keep one that cuts it. The export is not atomic: on a mapped node the bundle
-        // is an extra output of the remux, written at its library name, so a run of this plugin that fails partway leaves it cut short (measured on
-        // 8.1.2: a run whose mp4 output hit the file-size limit finalised 383 of the bundle's 400 cues); an unmapped node uploads only an extraction that
-        // exited 0. Either route can also find one an older version, another tool or a full disk left. The subtitle's last cue is read off the file
-        // (lastCueStart), and the two compared start to start: the cue that ends last need not be the last (measured: a fansub whose last cue starts at
-        // 80.016 s has one ending at 84.606 s). Never off its statistics tags, which can be a span, stale or absent (measured: mkvmerge's DURATION of
-        // 1305 s on a track whose last cue starts at 1397.5 s; ffmpeg rewrites DURATION and copies the rest; ffmpeg's own mux writes DURATION alone).
+        // a private staging copy of the server's file - so they cannot disagree about whether a sidecar holds the only copy, and by the rule sub_worker
+        // holds a sidecar to (copyVerdict), against the subtitle as this pass's file holds it (styledTrack): 'trust' when it is the subtitle's whole
+        // copy, or it could not be judged, which keeps the trust it had; 'hold' when it is cut short of the subtitle (`state` 'short', with `last` and
+        // `streamLast`), another subtitle's copy or an edit of both text and timing (`state` 'other'), or the subtitle could not be read (`why`) -
+        // neither trusted nor replaced; 'replace' when ffmpeg cannot decode it, or it decodes to no cue: what an interrupted export leaves. The export
+        // is not atomic: on a mapped node the bundle is an extra output of the remux, written at its library name, so a run of this plugin that fails
+        // partway leaves it cut short (measured on 8.1.2: a run whose mp4 output hit the file-size limit finalised 383 of the bundle's 400 cues); an
+        // unmapped node uploads only an extraction that exited 0. Either route can also find one an older version, another tool or a full disk left,
+        // or another subtitle's: two untitled tracks of one language spell bundle names apart only by index, so a renumbering leaves one's bundle at
+        // the other's name (measured on 8.1.2: two untitled eng styled tracks swapped after a sub_worker extract - judged on its last cue alone, the
+        // 40-cue track's bundle was held with advice to delete it, and once deleted the 1200-cue track's was trusted for the 40-cue track, whose cues the
+        // mp4 conversion then took out of the file and kept nowhere). The subtitle is read off the file, never off its statistics tags, which can be a
+        // span, stale or absent (measured: mkvmerge's DURATION of 1305 s on a track whose last cue starts at 1397.5 s; ffmpeg rewrites DURATION and
+        // copies the rest; ffmpeg's own mux writes DURATION alone).
         const judgeBundle = (localPath, ffstream) => {
             const bundle = readBundleSubtitle(localPath);
             if (bundle.state === 'unknown') return { verdict: 'trust' };
-            const text = bundle.state === 'ok' ? bundle.buf.toString('utf8') : '';
-            const span = cueSpan(text, 'ass');
-            if (!span.cues) return { verdict: 'replace' };
-            const stream = lastCueStart(ffstream);
-            if (stream.why) return { verdict: 'hold', why: stream.why };
-            return span.last < stream.at - CUE_SPAN_SLACK_S ? { verdict: 'hold', last: span.last, streamLast: stream.at } : { verdict: 'trust' };
+            const copy = bundle.state === 'ok' ? subtitleRecord(bundle.buf, 'ass') : null;
+            if (!copy?.span.cues) return { verdict: 'replace' };
+            const track = styledTrack(ffstream);
+            if (track.why) return { verdict: 'hold', why: track.why };
+            const judged = copyVerdict(copy, track);
+            return judged.state === 'whole' ? { verdict: 'trust' } : { verdict: 'hold', ...judged };
         };
         // WHAT a sidecar export is called and WHICH ffmpeg selection produces it, for the two sites that need it: the unmapped pre-scan below (which hands the
         // tokens to placeSidecars as argv) and stageSidecar, which serves both in-loop branches and owns the single sidecarOut append. A divergence between
@@ -4962,15 +5096,25 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
                         const flattens = why === 'unmapped';
                         const consequence = flattens ? '; converting to mov_text instead, which loses the styling' : (why === 'unconfirmed'
                             ? '; a fault a requeue can clear, so the styled subtitle is not flattened over it - requeue once it is resolved' : '');
-                        const { judged } = staged;
+                        // Only a cut the cues prove (copyVerdict's 'short') says to delete a held bundle: one not cut from this subtitle, or not checked
+                        // against it, may be another's only copy.
+                        const held = (j) => {
+                            const remedy = 'give it a title of its own, or move it out of the library, and requeue to export this subtitle';
+                            if (j.why) {
+                                return `cannot be checked - this subtitle could not be read (${j.why}), and it may be another subtitle's only copy - ${remedy}`;
+                            }
+                            if (j.state === 'other') {
+                                return 'holds neither this subtitle\'s text nor its cue times - another subtitle\'s copy, or an edit of both, so it cannot be'
+                                    + ` trusted with the only copy - ${remedy}`;
+                            }
+                            return `has its last cue at ${j.last.toFixed(2)} s but this subtitle's is at ${j.streamLast.toFixed(2)} s - a run that failed`
+                                + ' partway, or an edit that cut the end, so it cannot be trusted with the only copy - delete it, or move it out of the'
+                                + ' library if the cut is your own edit, and requeue to export the whole subtitle';
+                        };
                         const line = why === 'lead' ? leadLine('styled subtitle', staged.lead,
                             `its bundle would land every cue ${staged.lead.lead.toFixed(2)} s late once the file is remuxed`, 'exported')
-                            : why !== 'held' ? `${refusalCause(why, sidecarName, bytes)}${consequence}` : (judged.why
-                            ? `${sidecarName} already in the library cannot be checked - this subtitle's last cue could not be read (${judged.why})`
-                            + ' - delete it, or move it out of the library if it is your own edit, and requeue to export the whole subtitle'
-                            : `${sidecarName} already in the library has its last cue at ${judged.last.toFixed(2)} s but this subtitle's is at`
-                            + ` ${judged.streamLast.toFixed(2)} s - a run that failed partway, or an edit that cut the end, so it cannot be trusted with the`
-                            + ' only copy - delete it, or move it out of the library if the cut is your own edit, and requeue to export the whole subtitle');
+                            : why !== 'held' ? `${refusalCause(why, sidecarName, bytes)}${consequence}`
+                                : `${sidecarName} already in the library ${held(staged.judged)}`;
                         response.infoLog += `☒${flattens ? lossTag : inputTag} ${line}${flattens ? back : ''}\n`;
                         if (!flattens) { bundleHeldCount += 1; continue; }
                     }

@@ -14,7 +14,7 @@ const details = () => ({
                      -Stack order: clean_and_remux first; video_clean / audio_clean / sub_worker in any order (sub_worker before video_clean when the video
                      carries closed captions); stream_ordering last. Embedded closed captions are why sub_worker goes first: re-encoding is the one thing that
                      can destroy them (see guard_captions).\n\n`,
-    Version: '3.999.117',
+    Version: '3.999.118',
     Tags: 'pre-processing,ffmpeg,video only,hevc,h265,h264,av1,configurable',
     Inputs: [
         {
@@ -2697,8 +2697,8 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     const ffmpegPathOf = (otherArgs) => String(otherArgs?.ffmpegPath || 'ffmpeg');
     // ===== END SHARED: ffmpeg path =====
 
-    // ===== SHARED [clean_and_remux, sub_worker, video_clean]: ffprobe path =====
-    // -=-=-= deriveFfprobePath  [clean_and_remux, sub_worker, video_clean] =-=-=-
+    // ===== SHARED [sub_worker, video_clean]: ffprobe path =====
+    // -=-=-= deriveFfprobePath  [sub_worker, video_clean] =-=-=-
     // The node's ffprobe. Tdarr hands a plugin otherArguments.ffmpegPath and nothing else, and it is not always a path to a file named ffmpeg: Tdarr's Linux
     // Docker image hands the bare command 'tdarr-ffmpeg', a PATH link into the jellyfin-ffmpeg install, whose ffprobe sits beside the REAL binary - a name test
     // accepting only 'ffmpeg' leaves every Docker node without an ffprobe read (guard_captions never protects there). It is the ffmpeg name with 'ffmpeg' in
