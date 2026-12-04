@@ -14,7 +14,7 @@ const details = () => ({
                      -Stack order: clean_and_remux first; video_clean / audio_clean / sub_worker in any order (sub_worker before video_clean when the video
                      carries closed captions); stream_ordering last. Embedded closed captions are why sub_worker goes first: re-encoding is the one thing that
                      can destroy them (see guard_captions).\n\n`,
-    Version: '3.999.118',
+    Version: '3.999.119',
     Tags: 'pre-processing,ffmpeg,video only,hevc,h265,h264,av1,configurable',
     Inputs: [
         {
@@ -4405,8 +4405,9 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     // An HDR video can hold its mastering display (MDCV) and content light level (CLL) twice: in the bitstream (an HEVC or H.264 SEI, an AV1 metadata OBU)
     // and in the container (Matroska Colour, mp4 mdcv/clli). The decoder hands every frame the stream's copy of each type wherever there is one, and a
     // re-encode writes the copy it was handed into its output: into both places on libx265 and libsvtav1, into the container alone on hevc_videotoolbox,
-    // which writes no SEI, and libsvtav1 writes no light level with MaxCLL 0 into the bitstream (jellyfin-ffmpeg 8.1.2, 2026-11-27: 0 of 91 videotoolbox
-    // outputs carry one). So a broken stream copy overwrites a good container copy: one with its primaries in an impossible order (jellyfin's
+    // which writes no SEI, and the light level into the container alone on h264_nvenc, h264_qsv and h264_vaapi (NO_INBAND_CLL_ENCODERS); libsvtav1 writes
+    // no light level with MaxCLL 0 into the bitstream (jellyfin-ffmpeg 8.1.2, 2026-11-27: 0 of 91 videotoolbox outputs carry one).
+    // So a broken stream copy overwrites a good container copy: one with its primaries in an impossible order (jellyfin's
     // hevc_nvenc from 5.1.2-5 to 8.1.2-1 wrote every one rotated) is carried rotated, and one the decoder rejects as out of range leaves no usable MDCV in
     // the output (a videotoolbox tonemap of such a file came out 7.7% darker in mean luma). -side_data_prefer_packet <type>, a DECODER option, makes the
     // decoder keep the container's copy of that type instead. It swaps the whole record, never field by field, so it is never given a partial container copy:
@@ -4421,6 +4422,9 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     const HDR_COPY_SLACK = 1;
     const HDR_COPY_PROBE_TIMEOUT_MS = 20000;
     const HDR_COPY_PROBE_MAX_BYTES = 1024 * 1024;
+    // Encoders that write no light level into the bitstream, beside the videotoolbox family: h264_nvenc (nebulous), h264_qsv and h264_vaapi (tiny) wrote
+    // none on a 1000/0 or a 0/400 while their HEVC twins wrote both (jellyfin-ffmpeg 8.1.2, 2026-12-02 node runs). h264_amf is unmeasured, so not listed.
+    const NO_INBAND_CLL_ENCODERS = new Set(['h264_nvenc', 'h264_qsv', 'h264_vaapi']);
 
     // A side_data_list (a stream's, which is the container's copy, or a frame's) -> { mdcv, cll }: mdcv maps each MDCV field present to its value in SEI
     // units, cll is [MaxCLL, MaxFALL]; either is null where the list has no such entry.
@@ -5597,8 +5601,9 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
                 // A light level the output holds only where ffmpeg cannot read it: a Matroska copy no ffmpeg reader sees (mkvLostCll), or the carried one, a
                 // zero in it, written into Matroska by an encoder that writes none into the bitstream (the banner above).
                 const lost = mkvLostCll(primary, carried);
+                const writesNone = family === 'videotoolbox' || NO_INBAND_CLL_ENCODERS.has(encoderName);
                 const unread = plain && isMatroskaFamily(dstContainer) && !!carried && carried.includes(0) && carried.some((v) => v > 0)
-                    && (family === 'videotoolbox' || (encoderName === 'libsvtav1' && carried[0] === 0));
+                    && (writesNone || (encoderName === 'libsvtav1' && carried[0] === 0));
                 const unreadTail = unread ? `, and ${encoderName} writes the ${carried[0]}/${carried[1]} it carries into the Matroska container alone, where`
                     + ' ffmpeg cannot read it' : '';
                 if (cllSwap) {
@@ -5619,7 +5624,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
                         + ` with both values) - the re-encode loses it${unreadTail}\n`);
                 } else if (unread) {
                     out.push(`☒${pTag} The content light level ${cll(carried)} goes into the Matroska container alone, where ffmpeg cannot read one with a`
-                        + ` zero field - ${encoderName} writes ${family === 'videotoolbox' ? 'no copy' : 'none with MaxCLL 0'} into the video stream\n`);
+                        + ` zero field - ${encoderName} writes ${writesNone ? 'no copy' : 'none with MaxCLL 0'} into the video stream\n`);
                 }
                 return out;
             };
