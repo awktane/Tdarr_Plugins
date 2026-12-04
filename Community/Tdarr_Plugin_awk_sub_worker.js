@@ -46,7 +46,7 @@ const details = () => ({
                 Embedded closed captions are why this plugin goes before video_clean: re-encoding the video is the one thing that can destroy them. Extract
                 with remove_source stops the file in a library that writes its output to another folder (folder-to-folder), since the sidecars would land
                 beside the source, where the output never sees them.`,
-    Version: '3.999.144',
+    Version: '3.999.145',
     Tags: 'pre-processing,post-processing,ffmpeg,subtitle only,configurable',
     Inputs: [
         {
@@ -4169,8 +4169,8 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     // ====== END UNMAPPED-NODE LIBRARY ACCESS ======
 
     // ====== SIDECAR SCAN / HASH / DEDUP (both node types) ======
-    // The spawn ceiling for the subtitle reads below - the text hash, the round trip and cueLoss's cue count: it scales with the container, and is a ceiling
-    // on a hang, not a target.
+    // The spawn ceiling for the subtitle reads below - the text hash (every read of it on a pass together), the round trip and cueLoss's cue count: it scales
+    // with the container, and is a ceiling on a hang, not a target.
     const SUB_EXTRACT_TIMEOUT_MS = 600000;
     // Where a sidecar can legitimately live. Plex is the only one of the three servers that reads a SUBFOLDER: it accepts `subs` or `subtitles` beside the
     // video (the season directory for a show), with the files inside named exactly as they would be beside the video. Jellyfin reads only the video's own
@@ -4403,7 +4403,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     // One read per sidecar answers every content question - hash identity (contentKey), its text apart from its timing (shiftedTrack), cue emptiness
     // (groupHasNoCues), what importing it would drop (importLosses), its text-cue count (deletionLoss), the format ffmpeg reads it as (sidecarKind), and
     // why ffmpeg cannot read it whole, '' when it can (ffmpegText, unreadableText) - every text verdict taken from the text as ffmpeg decodes it, so a
-    // UTF-16 sidecar is judged by its words - mirroring embeddedTextHashes, whose one ffmpeg pass answers the first two for the embedded side. Memoised
+    // UTF-16 sidecar is judged by its words - mirroring embeddedTextHashes, whose read answers the first two for the embedded side. Memoised
     // per rel. null = unreadable or over the cap; each caller keeps its own failure direction (contentKey -> a unique never-merged key, groupHasNoCues ->
     // false = not provably empty). The size is checked FIRST: a name that merely parses as a sidecar says nothing about what is behind it, and a runaway
     // OCR dump or a mis-renamed file left as <video>.eng.srt would otherwise be pulled into the worker whole (the cap's why is at embeddedTextHashes).
@@ -4474,7 +4474,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     // sidecar holds no such block either. mp4 converts to mov_text and needs nothing.
     const VTT_EMPTY_CUE_DROP = 'noise=drop=not(size)';
 
-    // Source indices whose text decoded to no cues at all, filled in by embeddedTextHashes on the one pass it already makes. Only meaningful
+    // Source indices whose text decoded to no cues at all, filled in by embeddedTextHashes on the read it already makes. Only meaningful
     // once that call has returned, and every reader calls it first, so an unrun probe can never be mistaken for "no empty tracks".
     const embeddedEmptyIdx = new Set();
     // The same pass's cueSpan of every embedded text track it could read, keyed by source index: the yardstick existingSidecarVerdict holds a copy to.
@@ -4496,7 +4496,14 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     // (sidecarRoundTripHash). Costs one sequential read (0.3s on an 885MB mkv), so callers only reach it with a real candidate - but stock settings DO arrive
     // here: the extract whenever a sidecar on disk is judged by its text, a styled subtitle is about to be bundled or enabled_checkmedia reads the tracks, the
     // import on the marker or deduplicate (default on), and post-processing under remove_source. An empty map means "asked, found nothing"; null means the
-    // probe could not run, which every caller must read as "cannot prove anything" and import - a redundant track is recoverable, a dropped one is not.
+    // probe could not run, or decoded no track, which every caller must read as "cannot prove anything" and import - a redundant track is recoverable, a
+    // dropped one is not. A track ffmpeg cannot decode fails the whole run: one with more than two thirds of its cues not UTF-8 exits 69 however few cues it
+    // holds, the others still written whole (measured on 8.1.2: a 40-cue Shift-JIS ASS beside a 40- and a 4000-cue srt, and a 40-cue Windows-1251 srt
+    // beside a 4000-cue one). So when the run fails over more than one track each is read again alone, and only a track that cannot be read alone goes
+    // without a record - as any track that cannot be read, so the copy at its name keeps its old answer. That costs one more pass over the file for each
+    // text track, on this failure alone: each read alone takes what the read of every track together does (measured on 8.1.2, a 4.2 GB Matroska file with
+    // three text tracks: 21 s a pass over a network share, 1.4 s on a local SSD), so within the pass's one SUB_EXTRACT_TIMEOUT_MS every track is read
+    // alone in a file of up to about 120 GB over that share, divided by one plus its number of text tracks.
     let embeddedHashCache;
     const embeddedTextHashes = (subs) => {
         if (embeddedHashCache !== undefined) return embeddedHashCache;
@@ -4510,26 +4517,32 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         if (!wanted.length) { embeddedHashCache = new Map(); return embeddedHashCache; }
         let dir = '';
         try { dir = fs.mkdtempSync(path.join(os.tmpdir(), 'awk_subcmp_')); } catch (e) { return embeddedHashCache; }
-        // Files rather than stdout: one run writing N outputs is one pass over the container, where N stdout captures would be N passes - and a large ASS
-        // would sit against spawnSync's maxBuffer, reporting a failure that never happened.
-        const args = ['-y', '-loglevel', 'error', '-i', target];
-        const outs = new Map();
-        for (const s of wanted) {
-            const enc = TEXT_SUB[codecNameOf(s)];
-            const out = path.join(dir, `s${s.index}.${enc.ext}`);
-            // -fs is a per-OUTPUT byte cap, so it bounds this staging directory at write time rather than after the fact - see the SIDECAR_HASH_MAX
-            // comment below for what it buys and why the ceiling sits one byte above the cap.
-            // A webvtt track is read through VTT_EMPTY_CUE_DROP, as every copy this plugin writes of one is: an empty-cue block an earlier import left reads
-            // back whole on 8.1.2, as a timing line and blank lines that neither the sidecar's round trip nor any track this plugin writes holds.
-            const drop = codecNameOf(s) === 'webvtt' ? ['-bsf:s:0', VTT_EMPTY_CUE_DROP] : [];
-            args.push('-map', `0:${s.index}`, '-c:s', enc.enc, ...drop, '-fs', String(SIDECAR_HASH_MAX + 1), out);
-            outs.set(s.index, out);
-        }
-        const r = spawnSync(ffmpegPathOf(otherArguments), args,
-            { encoding: 'utf8', timeout: SUB_EXTRACT_TIMEOUT_MS, maxBuffer: SPAWN_MAX_OUTPUT_BYTES, killSignal: 'SIGKILL' });
-        if (!r.error && r.status === 0) {
+        const outOf = (s) => path.join(dir, `s${s.index}.${TEXT_SUB[codecNameOf(s)].ext}`);
+        const readAt = Date.now();
+        // One ffmpeg run writing each of `tracks` to its own file, in what is left of SUB_EXTRACT_TIMEOUT_MS: every read of the pass shares that one ceiling,
+        // and none starts once it is spent (Node reads a timeout of 0 as none, and refuses one below it). true when ffmpeg exited 0, false when it did not
+        // exit 0, null when it ran out of time or never ran - neither of which a read alone can cure. Files rather than stdout: one run writing N outputs
+        // is one pass over the container, where N stdout captures would be N passes - and a large ASS would sit against spawnSync's maxBuffer, reporting a
+        // failure that never happened. ffmpeg's output is never read, so no flood of decode errors can fill a buffer and kill the run (measured on 8.1.2:
+        // about 220 bytes for each cue it cannot decode - over 8 MiB from a 50000-cue Shift-JIS ASS).
+        const readTracks = (tracks) => {
+            // -fs is a per-OUTPUT byte cap, so it bounds this staging directory at write time rather than after the fact - see the SIDECAR_HASH_MAX comment
+            // below for what it buys and why the ceiling sits one byte above the cap. A webvtt track is read through VTT_EMPTY_CUE_DROP, as every copy this
+            // plugin writes of one is: an empty-cue block an earlier import left reads back whole on 8.1.2, as a timing line and blank lines that neither the
+            // sidecar's round trip nor any track this plugin writes holds. awk-ffmpeg-test's cmdtest row text:read runs this argv on every node, held to it
+            // by its mirror (render:text-read-argv).
+            const args = ['-y', '-loglevel', 'error', '-i', target, ...tracks.flatMap((s) => ['-map', `0:${s.index}`, '-c:s', TEXT_SUB[codecNameOf(s)].enc,
+                ...(codecNameOf(s) === 'webvtt' ? ['-bsf:s:0', VTT_EMPTY_CUE_DROP] : []), '-fs', String(SIDECAR_HASH_MAX + 1), outOf(s)])];
+            const timeout = SUB_EXTRACT_TIMEOUT_MS - (Date.now() - readAt);
+            const r = timeout > 0 ? spawnSync(ffmpegPathOf(otherArguments), args, { timeout, killSignal: 'SIGKILL', stdio: 'ignore' }) : { error: 'ETIMEDOUT' };
+            return r.error ? null : r.status === 0;
+        };
+        const all = readTracks(wanted);
+        const decoded = all ? wanted : (all === false && wanted.length > 1 ? wanted.filter((s) => readTracks([s])) : []);
+        if (decoded.length) {
             const map = new Map();
-            for (const [idx, out] of outs) {
+            for (const s of decoded) {
+                const idx = s.index; const out = outOf(s);
                 try {
                     // SIDECAR_HASH_MAX, the ceiling sidecarContent applies to the sidecar half: identical bytes must not be refused as a file on disk and
                     // accepted as a stream inside a container. Matroska allows per-track zlib compression, so a small mkv can hold a very large subtitle: 8.76
@@ -5605,9 +5618,9 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         // Language + title is a proxy for "this is in the file"; the TEXT is the fact itself, and only the fact may authorise an unlink. So the content test
         // is the ONLY one for an ordinary sidecar; a bundle is proved by the subtitle inside it plus every font it carries in the file, byte for byte
         // (bundleFontsInFile) - the metadata match serves only a bundle that cannot be read out. That is also what lets a copy the user named themselves be
-        // cleaned up: its title matches no track by construction, yet its content is provably one of them. The hashes cost one pass over the accepted library
-        // file on every successful round trip - the price of never unlinking a sidecar on a resemblance. `confirmedWhy` returns the REASON it may go, for the
-        // deletion line to report.
+        // cleaned up: its title matches no track by construction, yet its content is provably one of them. The hashes cost embeddedTextHashes' read of the
+        // accepted library file on every successful round trip (one pass, and one more per text track beside a track ffmpeg cannot decode) - the price of
+        // never unlinking a sidecar on a resemblance. `confirmedWhy` returns the REASON it may go, for the deletion line to report.
         let hashes;
         // 'text' / 'roundtrip' / null - which identity proved it (sidecarMatch); the loop below keeps a round-trip match the import stripped.
         const contentConfirms = (f) => {
@@ -6745,10 +6758,10 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
                     + ' UTF-8 text (a legacy character set such as Windows-1252?); not extracting it, keeping the embedded subtitle\n';
                 return true;
             };
-            // Whether a styled subtitle holds any cue: the shared text read (embeddedEmptyIdx), or where that read fails - a track whose text it cannot
-            // decode stops it - cueLoss's packet listing (cueCount); 'unknown' when neither can say.
+            // Whether a styled subtitle holds any cue: the shared text read (embeddedEmptyIdx) of a track it read, or for any other - one ffmpeg cannot
+            // decode, or every track where the read could not run - cueLoss's packet listing (cueCount); 'unknown' when neither can say.
             const styledCues = (s) => {
-                if (embeddedTextHashes(streams)) return embeddedEmptyIdx.has(s.index) ? 'none' : 'some';
+                if (embeddedTextHashes(streams) && embeddedSpan.has(s.index)) return embeddedEmptyIdx.has(s.index) ? 'none' : 'some';
                 const n = cueCount(s.index);
                 return n === null ? 'unknown' : n > 0 ? 'some' : 'none';
             };
@@ -6756,8 +6769,9 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
             // the bundle of such a track and its font, 774 kB, failed every import), so the fonts would leave the video in a file nothing reads. Under
             // remove_source=true it goes as an empty track, as deduplicate=enabled_checkmedia takes one out; otherwise it stays, said. One whose cues
             // cannot be counted is kept with its fonts, unbundled, for a later pass. True when this has dealt with the stream. Kept under
-            // remove_source=false, it is read again on every extract pass - one embeddedTextHashes read of the file (0.3 s on an 885 MB mkv locally, the
-            // whole file over SMB), where remove_source=true reads it once. Accepted: the only memo would be a tag, which costs a remux of its own.
+            // remove_source=false, it is read again on every extract pass - embeddedTextHashes' read of the file (one pass: 0.3 s on an 885 MB mkv locally,
+            // the whole file over SMB; one more per text track beside a track ffmpeg cannot decode), where remove_source=true reads it once. Accepted: the
+            // only memo would be a tag, which costs a remux of its own.
             const refuseCueless = (s) => {
                 const cues = styledCues(s);
                 if (cues === 'some') return false;
@@ -7524,7 +7538,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         const removedIndices = new Set(dupes.dropIdx);
         const keptSubs = embeddedSubs.filter((s) => !removedIndices.has(s.index));
         // The sha1 of every text track that will STILL be in the file after this pass, so the marker skip below can be decided on the same fact the dedup
-        // further down decides on. embeddedTextHashes memoises its one ffmpeg pass, so the two share it however many times either asks.
+        // further down decides on. embeddedTextHashes memoises its read, so the two share it however many times either asks.
         const survivingTextHashes = () => {
             const all = embeddedTextHashes(embeddedSubs);
             return all && new Map([...all].filter(([idx]) => !removedIndices.has(idx)));
@@ -7702,7 +7716,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         // Dedup does not stop at sidecar-vs-sidecar. A sidecar whose TEXT is already one of the embedded tracks is just as much a duplicate, and muxing it
         // leaves the file carrying the same subtitle twice - the state remove_source=false sets up, since the track stayed behind and the sidecar was
         // written from it. No metadata test can see this (see embeddedTextHashes), so the content decides - the same surviving-track hashes the marker skip
-        // above reads, from the same single ffmpeg pass. The sidecar still counts as consumed: its content is demonstrably in the file, and preserving the
+        // above reads, from the same read. The sidecar still counts as consumed: its content is demonstrably in the file, and preserving the
         // information is the test, not which container it ends up living in. A styled bundle is held to the subtitle read out of it (holdingOf).
         const embeddedHashes = (dedupeSidecars && merged.length) ? survivingTextHashes() : new Map();
         // Whether track s carries member m's title, as m's name gives it or cut to fit the name (titleCutFrom).
@@ -8475,7 +8489,8 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
                         ? `its subtitle is already in the file, but ${lacking?.length
                             ? `not its ${fontWords(lacking)}, which go${lacking.length > 1 ? '' : 'es'} in with this second copy of the subtitle`
                             : "its fonts could not be compared with the file's"}`
-                        : `the stream it was extracted from is still in the file${compared && (!f.bundle || subHeld === false) ? ' and its text differs' : ''}`
+                        : `a stream at its index with its language and title is still in the file${compared && (!f.bundle || subHeld === false)
+                            ? ' and its text differs' : ''}`
                     }, so both will be present\n`;
                 }
                 if (f.members.length > 1) response.infoLog += `☑[deduplicate=${dedupeMode}] Deduplicated ${f.members.length} identical-text sidecars -> ${
