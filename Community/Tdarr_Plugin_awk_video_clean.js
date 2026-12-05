@@ -14,7 +14,7 @@ const details = () => ({
                      -Stack order: clean_and_remux first; video_clean / audio_clean / sub_worker in any order (sub_worker before video_clean when the video
                      carries closed captions); stream_ordering last. Embedded closed captions are why sub_worker goes first: re-encoding is the one thing that
                      can destroy them (see guard_captions).\n\n`,
-    Version: '3.999.120',
+    Version: '3.999.121',
     Tags: 'pre-processing,ffmpeg,video only,hevc,h265,h264,av1,configurable',
     Inputs: [
         {
@@ -3059,14 +3059,14 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
 
     // Route the HDR->SDR tonemap to the GPU filter that rides the chosen encoder's device stack, keeping every node's output in the ONE consistent tonemap_*
     // family (cuda ~= opencl ~= videotoolbox, SSIM ~0.9997 - validated on real NVIDIA/Intel/Mac hardware). CPU 'tonemapx' scores SSIM 0.977 against that family
-    // on real PQ content, and against a colourist's grade it scores SSIM 0.9748 where the GPU family scores 0.9796 (0.49% lower, the deficit mostly in the V
-    // plane; Sol Levante, re-measured on jellyfin-ffmpeg 8.1.2 2026-11-19 by awk-ffmpeg-test's tonemap ground truth); it is used only as a fallback when no GPU
-    // tonemap initialises or the encoder is software. HLG input takes BT.2446 Method B in every one of these filters on 8.1.2 (measured on tonemapx,
-    // videotoolbox and opencl; no option turns it off): about 15% lower mean luma than jellyfin-ffmpeg 7.1.4 gave the same real HLG frames, accepted as
-    // production with no HLG grade to score it against, and tonemapx lands at SSIM 0.996 against the GPU filter there. A Dolby Vision stream over an HLG base
-    // stays in the family only because the GPU filter skips its RPU (tonemapNoRpu). nvenc->cuda (native, shares nvenc's driver); qsv/vaapi/amf->opencl
-    // (Intel/AMD); videotoolbox->itself. The GPU choice is probe-confirmed per node (falls back to tonemapx if e.g. the OpenCL ICD is absent). Tests inject
-    // __awkCap.tonemap.<backend>=false to force the fallback without spawning ffmpeg.
+    // on real PQ content, and against a colourist's grade it scores SSIM 0.9732 where the GPU family scores 0.9790 (0.60% lower, the deficit mostly in the V
+    // plane; the mean over 24 frames of each of four Sol Levante segments, jellyfin-ffmpeg 8.1.2 2026-12-05, awk-ffmpeg-test's tonemap ground truth); it is
+    // used only as a fallback when no GPU tonemap initialises or the encoder is software. HLG input takes BT.2446 Method B in every one of these filters on
+    // 8.1.2 (measured on tonemapx, videotoolbox and opencl; no option turns it off): about 15% lower mean luma than jellyfin-ffmpeg 7.1.4 gave the same real
+    // HLG frames, accepted as production with no HLG grade to score it against, and tonemapx lands at SSIM 0.996 against the GPU filter there. A Dolby Vision
+    // stream over an HLG base stays in the family only because the GPU filter skips its RPU (tonemapNoRpu). nvenc->cuda (native, shares nvenc's driver);
+    // qsv/vaapi/amf->opencl (Intel/AMD); videotoolbox->itself. The GPU choice is probe-confirmed per node (falls back to tonemapx if e.g. the OpenCL ICD is
+    // absent). Tests inject __awkCap.tonemap.<backend>=false to force the fallback without spawning ffmpeg.
     const TONEMAP_BACKEND = { videotoolbox: 'videotoolbox', nvenc: 'cuda', qsv: 'opencl', vaapi: 'opencl', amf: 'opencl', cpu: 'cpu' };
     const resolveTonemapBackend = ({ family, otherArguments }) => {
         const base = TONEMAP_BACKEND[family] || 'cpu';

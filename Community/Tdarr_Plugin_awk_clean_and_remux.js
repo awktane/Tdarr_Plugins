@@ -36,7 +36,7 @@ const details = () => ({
                      -Embedded fonts are kept while a styled subtitle that uses them (ASS/SSA) survives, and removed once orphaned. Unidentifiable
                          attachments are left untouched on mkv, and dropped for an mp4 target (which cannot carry any attachment) when
                          guard_container_loss is disabled.\n\n`,
-    Version: '4.999.116',
+    Version: '4.999.117',
     Tags: 'pre-processing,ffmpeg,configurable',
     Inputs: [
         {
@@ -2171,20 +2171,22 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     // ====== END LANGUAGE TAG CANONICALIZATION ======
 
     // ====== AUDIO / VIDEO CODEC x CONTAINER MUXABILITY ======
-    // Which audio/video codecs the destination MUXER refuses on a -c copy. Every row was muxed for real into both containers; the 78-row matrix came out
-    // IDENTICAL on Mac/Linux/Windows jellyfin-ffmpeg 7.1.4 (a muxer's codec-tag table is compiled-in, not a build option), so a static table is correct and no
-    // runtime probe is needed - and a row measured later on one platform generalizes for that same reason. A codec this build cannot ENCODE is still
-    // measurable: copy it out of a real sample, or retag an encodable sibling (patch the AVI FOURCC, the WAV wFormatTag, the RealMedia or QuickTime FOURCC, or
-    // the Matroska CodecID), since -c copy never decodes and the muxer's refusal names the codec, which is also what proves the retag took. Lagarith, MPEG-1
-    // Layer I and ProRes RAW came out of real samples (jellyfin 8.1.2, 2026-12-04): mp4 refuses each, and matroska keeps every packet, under the VFW fourcc
-    // LAGS, A_MPEG/L1 and V_QUICKTIME. rawvideo is refused whatever its pixel format (yuv420p measured), so it is listed here although matroska takes 22 of
-    // its pixel formats (MKV_RAWVIDEO_PIX_FMTS). Tested and PASSED into mp4, so deliberately absent: vc1, wmv3's successor and the one WMV-family codec mp4
-    // can tag. Keyed on the RAW ffprobe codec_name, NEVER resolveCodecName: that helper folds aac_latm->aac and pcm_*->pcm, and since plain aac and pcm_s16le
-    // mux into mp4 fine, a resolved key would miss the exact rows this table exists for - aac_latm above all, the codec every DVB/broadcast capture carries.
-    // Only PROVEN failures are listed, which is what makes it fail-safe: an unlisted codec reaches ffmpeg and fails there exactly as it does today -
-    // incompleteness costs a missed diagnosis, never a wrongly-refused file. One row is policy, not a failure: the mp4 muxer takes FFV1 only since FFmpeg 8.0,
-    // so an older tool's remux of such an mp4 fails, and 'ffv1' stays listed by the owner's call (2026-11-19): an FFV1 stream bound for mp4 is still gated
-    // (awk-ffmpeg-test's fmtprobe MUX_POLICY_REFUSALS marks that cell).
+    // Which audio/video codecs the destination MUXER refuses on a -c copy. Every row was muxed for real into both containers, and awk-ffmpeg-test's format
+    // probe reads every mux cell IDENTICALLY on Mac, Linux and Windows (204 of 204 on jellyfin-ffmpeg 8.1.2, 2026-12-05: a muxer's codec-tag table is
+    // compiled-in, not a build option), so a static table is correct and no runtime probe is needed - and a row measured later on one platform generalizes for
+    // that same reason. A codec this build cannot ENCODE is still measurable: copy it out of a real sample, or retag an encodable sibling (patch the AVI
+    // FOURCC, the WAV wFormatTag, the RealMedia or QuickTime FOURCC, or the Matroska CodecID), since -c copy never decodes and the muxer's refusal names the
+    // codec, which is also what proves the retag took. A retag proves a refusal only: a muxer that stores the codec can fail on a stream without a real one's
+    // framing (8.1.2: AMR-NB into 3gp, ATRAC3 into avi), so a cell that stores it is read off a real sample. Lagarith, MPEG-1 Layer I and ProRes RAW came out
+    // of real samples (jellyfin 8.1.2, 2026-12-04): mp4 refuses each, and matroska keeps every packet, under the VFW fourcc LAGS, A_MPEG/L1 and V_QUICKTIME.
+    // rawvideo is refused whatever its pixel format (yuv420p measured), so it is listed here although matroska takes 22 of its pixel formats
+    // (MKV_RAWVIDEO_PIX_FMTS). Tested and PASSED into mp4, so deliberately absent: vc1, wmv3's successor and the one WMV-family codec mp4 can tag. Keyed on the
+    // RAW ffprobe codec_name, NEVER resolveCodecName: that helper folds aac_latm->aac and pcm_*->pcm, and since plain aac and pcm_s16le mux into mp4 fine, a
+    // resolved key would miss the exact rows this table exists for - aac_latm above all, the codec every DVB/broadcast capture carries. Only PROVEN failures
+    // are listed, which is what makes it fail-safe: an unlisted codec reaches ffmpeg and fails there exactly as it does today - incompleteness costs a missed
+    // diagnosis, never a wrongly-refused file. One row is policy, not a failure: the mp4 muxer takes FFV1 only since FFmpeg 8.0, so an older tool's remux of
+    // such an mp4 fails, and 'ffv1' stays listed by the owner's call (2026-11-19): an FFV1 stream bound for mp4 is still gated (awk-ffmpeg-test's fmtprobe
+    // MUX_POLICY_REFUSALS marks that cell).
     const MP4_UNMUXABLE = [
         // audio - "Could not find tag for codec X in stream #N, codec not currently supported in container"
         'aac_latm', 'adpcm_ima_wav', 'adpcm_ms', 'adpcm_yamaha', 'mlp', 'mp1', 'pcm_alaw', 'pcm_mulaw', 'pcm_u8',
