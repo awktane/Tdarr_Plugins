@@ -14,7 +14,7 @@ const details = () => ({
                      -Stack order: clean_and_remux first; video_clean / audio_clean / sub_worker in any order (sub_worker before video_clean when the video
                      carries closed captions); stream_ordering last. Embedded closed captions are why sub_worker goes first: re-encoding is the one thing that
                      can destroy them (see guard_captions).\n\n`,
-    Version: '3.999.119',
+    Version: '3.999.120',
     Tags: 'pre-processing,ffmpeg,video only,hevc,h265,h264,av1,configurable',
     Inputs: [
         {
@@ -3862,9 +3862,10 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     // ====== VIDEO ARGUMENT ASSEMBLY ======
 
     // Source codecs an nvenc encode decodes in SOFTWARE although upstream nvdecPreset lists them for NVDEC. MPEG-4 Part 2: the CUDA decode corrupted 2 of 16
-    // DivX/Xvid files (ASP with B-frames) with no decode error, measured 2026-10-13 on an RTX 3080 with jellyfin-ffmpeg 7.1.4 - nvenc encodes of them read
-    // 13.7 and 16.6 dB XPSNR against 40.6 and 39.8 from a software decode, and came out SMALLER, so no size check notices. The other 14 decoded normally, so
-    // it cannot be told apart per file. The encode stays on the GPU; only the decode moves. awk-ffmpeg-test's memprobe reads this table for its NVDEC mirror.
+    // DivX/Xvid files (ASP with B-frames) with no decode error on an RTX 3080 (jellyfin-ffmpeg 7.1.4, 2026-10-13; the same two re-measured on 8.1.2,
+    // 2026-12-05) - on 8.1.2 nvenc encodes of them read 13.8 and 16.8 dB XPSNR against 42.9 and 42.1 from a software decode, and came out SMALLER, so no
+    // size check notices. The other 14 decoded normally (7.1.4), so it cannot be told apart per file. The encode stays on the GPU; only the decode moves.
+    // awk-ffmpeg-test's memprobe reads this table for its NVDEC mirror.
     const NVDEC_UNSAFE_CODECS = ['mpeg4'];
     // The decode-side flags of an nvenc encode: '-hwaccel cuda' (system-memory frames) where NVDEC may decode the primary video, else '' (software).
     // buildVideoArgs emits it and the memory model costs it, so the two cannot disagree about which decode runs. The unsafe test reads BOTH this plugin's
