@@ -36,7 +36,7 @@ const details = () => ({
                      -Embedded fonts are kept while a styled subtitle that uses them (ASS/SSA) survives, and removed once orphaned. Unidentifiable
                          attachments are left untouched on mkv, and dropped for an mp4 target (which cannot carry any attachment) when
                          guard_container_loss is disabled.\n\n`,
-    Version: '4.999.115',
+    Version: '4.999.116',
     Tags: 'pre-processing,ffmpeg,configurable',
     Inputs: [
         {
@@ -301,14 +301,16 @@ const details = () => ({
                 stream, still fails the file rather than writing a stump.
                 \\nmkv_fallback: keep THIS file in mkv with every stream intact; your container setting still applies to every other file. A codec mkv
                 cannot store either falls back to error, there being nothing to fall back TO.
-                \\nkept out of mp4, though mkv accepts them: MLP, WMA, WavPack, TTA, AMR, most ADPCM, A-law / mu-law / unsigned 8-bit / 64-bit PCM, LATM AAC
-                (what every DVB and broadcast capture carries), VP8, Theora, ProRes, DNxHD, CineForm, FFV1, HuffYUV, MagicYUV, UtVideo, v210, raw video, DV,
-                Cinepak, H.263, the WMV / MS-MPEG-4 family, and the QuickTime-only codecs. TrueHD stores in mp4 only as experimental, so a TrueHD track
-                arriving from another container is gated the same way, while one ALREADY in an mp4-family file is kept as it stands.
-                \\nA few fit in NEITHER container - AC-4, SMPTE 302M, IMA-QT ADPCM, Nellymoser, DFPWM, RealVideo 1-3, the RealAudio codecs bar 14.4, and raw
-                video in a pixel format mkv does not store (most RGB, 4:4:4 and 10-bit formats) - so for those no container choice is a way out. Blu-ray,
-                DVD, signed 8-bit, unsigned and planar PCM, which neither stores as they are, are instead repacked as plain PCM without losing a sample, as
-                are big-endian float and 64-bit PCM bound for mkv.
+                \\nkept out of mp4, though mkv accepts them: MLP, MPEG-1 Layer I, WMA, WavPack, TTA, AMR, most ADPCM, A-law / mu-law / unsigned 8-bit / 64-bit
+                PCM, LATM AAC (what every DVB and broadcast capture carries), VP8, Theora, ProRes and ProRes RAW, DNxHD, CineForm, FFV1, HuffYUV, Lagarith,
+                MagicYUV, UtVideo, v210, raw video, DV, Cinepak, H.263, the WMV / MS-MPEG-4 family, and the QuickTime-only codecs. TrueHD stores in mp4 only as
+                experimental, so a TrueHD track arriving from another container is gated the same way, while one ALREADY in an mp4-family file is kept as it
+                stands.
+                \\nkept out of mkv, though mp4 accepts them: MPEG-H 3D Audio and MPEG-4 ALS.
+                \\nA few fit in NEITHER container - AC-4, SMPTE 302M, IMA-QT ADPCM, Nellymoser, DFPWM, Musepack, DSD and DST (SACD audio), RealVideo 1-3, the
+                RealAudio codecs bar 14.4, and raw video in a pixel format mkv does not store (most RGB, 4:4:4 and 10-bit formats) - so for those no container
+                choice is a way out. Blu-ray, DVD, signed 8-bit, unsigned and planar PCM, which neither stores as they are, are instead repacked as plain PCM
+                without losing a sample, as are big-endian float and 64-bit PCM bound for mkv.
                 \\nA subtitle ffmpeg cannot name - in Matroska a WebVTT track mkvmerge wrote, or a USF, Kate or BMP one; in AVI a txts stream it cannot
                 identify; in NUT one whose tag it does not know, or that has none (the other awk plugins write a NUT file back with a tagged one kept, but mkv
                 and mp4 refuse every one) - is governed the same way, but stops the file only when this run would remux it anyway - a file with nothing else
@@ -2172,25 +2174,27 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     // Which audio/video codecs the destination MUXER refuses on a -c copy. Every row was muxed for real into both containers; the 78-row matrix came out
     // IDENTICAL on Mac/Linux/Windows jellyfin-ffmpeg 7.1.4 (a muxer's codec-tag table is compiled-in, not a build option), so a static table is correct and no
     // runtime probe is needed - and a row measured later on one platform generalizes for that same reason. A codec this build cannot ENCODE is still
-    // measurable: retag an encodable sibling (patch the AVI FOURCC, the WAV wFormatTag, the RealMedia or QuickTime FOURCC, or the Matroska CodecID), since -c
-    // copy never decodes and the muxer's refusal names the codec, which is also what proves the retag took. rawvideo is refused whatever its pixel format
-    // (yuv420p measured), so it is listed here although matroska takes 14 of its pixel formats (MKV_RAWVIDEO_PIX_FMTS). Tested and PASSED into mp4, so
-    // deliberately absent: vc1, wmv3's successor and the one WMV-family codec mp4 can tag. Keyed on the RAW ffprobe codec_name, NEVER resolveCodecName: that
-    // helper folds aac_latm->aac and pcm_*->pcm, and since plain aac and pcm_s16le mux into mp4 fine, a resolved key would miss the exact rows this table
-    // exists for - aac_latm above all, the codec every DVB/broadcast capture carries. Only PROVEN failures are listed, which is what makes it fail-safe: an
-    // unlisted codec reaches ffmpeg and fails there exactly as it does today - incompleteness costs a missed diagnosis, never a wrongly-refused file. One row
-    // is policy, not a failure: the mp4 muxer takes FFV1 only since FFmpeg 8.0, so an older tool's remux of such an mp4 fails, and 'ffv1' stays listed by the
-    // owner's call (2026-11-19): an FFV1 stream bound for mp4 is still gated (awk-ffmpeg-test's fmtprobe MUX_POLICY_REFUSALS marks that cell).
+    // measurable: copy it out of a real sample, or retag an encodable sibling (patch the AVI FOURCC, the WAV wFormatTag, the RealMedia or QuickTime FOURCC, or
+    // the Matroska CodecID), since -c copy never decodes and the muxer's refusal names the codec, which is also what proves the retag took. Lagarith, MPEG-1
+    // Layer I and ProRes RAW came out of real samples (jellyfin 8.1.2, 2026-12-04): mp4 refuses each, and matroska keeps every packet, under the VFW fourcc
+    // LAGS, A_MPEG/L1 and V_QUICKTIME. rawvideo is refused whatever its pixel format (yuv420p measured), so it is listed here although matroska takes 22 of
+    // its pixel formats (MKV_RAWVIDEO_PIX_FMTS). Tested and PASSED into mp4, so deliberately absent: vc1, wmv3's successor and the one WMV-family codec mp4
+    // can tag. Keyed on the RAW ffprobe codec_name, NEVER resolveCodecName: that helper folds aac_latm->aac and pcm_*->pcm, and since plain aac and pcm_s16le
+    // mux into mp4 fine, a resolved key would miss the exact rows this table exists for - aac_latm above all, the codec every DVB/broadcast capture carries.
+    // Only PROVEN failures are listed, which is what makes it fail-safe: an unlisted codec reaches ffmpeg and fails there exactly as it does today -
+    // incompleteness costs a missed diagnosis, never a wrongly-refused file. One row is policy, not a failure: the mp4 muxer takes FFV1 only since FFmpeg 8.0,
+    // so an older tool's remux of such an mp4 fails, and 'ffv1' stays listed by the owner's call (2026-11-19): an FFV1 stream bound for mp4 is still gated
+    // (awk-ffmpeg-test's fmtprobe MUX_POLICY_REFUSALS marks that cell).
     const MP4_UNMUXABLE = [
         // audio - "Could not find tag for codec X in stream #N, codec not currently supported in container"
-        'aac_latm', 'adpcm_ima_wav', 'adpcm_ms', 'adpcm_yamaha', 'mlp', 'pcm_alaw', 'pcm_mulaw', 'pcm_u8',
+        'aac_latm', 'adpcm_ima_wav', 'adpcm_ms', 'adpcm_yamaha', 'mlp', 'mp1', 'pcm_alaw', 'pcm_mulaw', 'pcm_u8',
         'wmalossless', 'wmapro', 'wmav1', 'wmav2', 'wmavoice', 'adpcm_g722', 'adpcm_g726', 'amr_nb', 'amr_wb', 'g723_1', 'pcm_s64le', 'ra_144', 'tta',
         'wavpack',
         // mp4 stores no 64-bit integer PCM in either byte order; matroska takes the big-endian one only once repacked (PCM_LOSSLESS_REMAP)
         'pcm_s64be',
         // video - same error
-        'cinepak', 'dnxhd', 'dvvideo', 'ffv1', 'ffvhuff', 'flv1', 'h263', 'huffyuv', 'magicyuv', 'msmpeg4v2', 'msmpeg4v3',
-        'prores', 'qtrle', 'rv40', 'svq1', 'theora', 'utvideo', 'v210', 'vp8', 'wmv1', 'wmv2', 'wmv3',
+        'cinepak', 'dnxhd', 'dvvideo', 'ffv1', 'ffvhuff', 'flv1', 'h263', 'huffyuv', 'lagarith', 'magicyuv', 'msmpeg4v2', 'msmpeg4v3',
+        'prores', 'prores_raw', 'qtrle', 'rv40', 'svq1', 'theora', 'utvideo', 'v210', 'vp8', 'wmv1', 'wmv2', 'wmv3',
         'amv', 'asv1', 'asv2', 'avrp', 'cfhd', 'cljr', 'flashsv', 'h261', 'msvideo1', 'r210', 'rawvideo', 'rpza', 'smc', 'snow', 'speedhq', 'v308', 'zmbv',
         // Flash ADPCM: mp4 has no tag for it, but matroska does carry it (its sibling adpcm_ima_qt does not) - so mkv_fallback CAN rescue this one.
         'adpcm_swf',
@@ -2205,11 +2209,18 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     // whole one (so a .mov's dfpwm is refused although matroska would carry it), and from an audio-only one a file ffprobe cannot open at all ("End of
     // file"; measured on 8.1.2, the .mov case on 7.1.4 too; an AVI source carries it at the AVI demuxer's wrong rate).
     // A write-back plugin's -c copy of an mkv already holding dfpwm empties that track just as silently - accepted, as no video tool writes it.
-    const UNMUXABLE_ANYWHERE = ['ac4', 'adpcm_ima_qt', 'atrac3', 'cook', 'dfpwm', 'nellymoser', 'ra_288', 'rv10', 'rv20', 'rv30', 's302m', 'sipr'];
+    // Musepack SV7 and SV8, DSD and DST (the compressed DSD of SACD rips) are audio rows too, each copy exiting 234 into both (jellyfin 8.1.2, 2026-12-04):
+    // copied out of real .mpc, .dsf (dsd_lsbf_planar) and .dff (dst) samples, a .dff of that .dsf's own DSD (dsd_msbf) and that .dsf patched to declare 8
+    // bits per sample (dsd_msbf_planar); dsd_lsbf was read as a raw input (an input-side -c:a sets the codec id the muxer judges). No video container ffmpeg
+    // writes carries them under their names (nut reads a .dff's stream back as unknown, mov a DST one, MPEG-TS each as bin_data), so only a video file
+    // another tool wrote can bring one to the gate.
+    const UNMUXABLE_ANYWHERE = ['ac4', 'adpcm_ima_qt', 'atrac3', 'cook', 'dfpwm', 'dsd_lsbf', 'dsd_lsbf_planar', 'dsd_msbf', 'dsd_msbf_planar', 'dst',
+        'musepack7', 'musepack8', 'nellymoser', 'ra_288', 'rv10', 'rv20', 'rv30', 's302m', 'sipr'];
     // Refused by MATROSKA but muxable into mp4 - the mirror of MP4_UNMUXABLE, measured the same way. Deliberately SHORTER than the mp4 half: only a codec
     // this build can encode, or that exists as a real sample, is testable at all, and matroska accepted nearly everything offered (every lossless video
-    // codec, wmav1/wmav2, the adpcm family bar the two above, aac_latm, VVC, DTS, TrueHD). rawvideo is judged by its pixel format instead (below).
-    const MKV_UNMUXABLE = ['mpegh_3d_audio'];
+    // codec, wmav1/wmav2, the adpcm family bar the two above, aac_latm, VVC, DTS, TrueHD); of the codecs mp4 stores it refuses two ("No wav codec tag
+    // found", exit 234): MPEG-H 3D Audio and MPEG-4 ALS (a real ALS .mp4, 8.1.2, 2026-12-04). rawvideo is judged by its pixel format instead (below).
+    const MKV_UNMUXABLE = ['mp4als', 'mpegh_3d_audio'];
     // The pixel formats matroska stores rawvideo in: a census of all 204 this build can output, each copied into mkv (jellyfin-ffmpeg 8.1.2, 2026-12-02),
     // kept these 22 and refused the other 182 with "Raw RGB is not supported Natively in Matroska" (exit 234) - not just RGB (rgba is kept), but yuv444p,
     // every planar high-bit-depth format, gray16 and pal8 too; of 4:4:4 and above 8 bits only the packed formats pass (ayuv, uyva, vyu444, v30xle, xv30le,
