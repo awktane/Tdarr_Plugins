@@ -46,7 +46,7 @@ const details = () => ({
                 Embedded closed captions are why this plugin goes before video_clean: re-encoding the video is the one thing that can destroy them. Extract
                 with remove_source stops the file in a library that writes its output to another folder (folder-to-folder), since the sidecars would land
                 beside the source, where the output never sees them.`,
-    Version: '3.999.145',
+    Version: '3.999.146',
     Tags: 'pre-processing,post-processing,ffmpeg,subtitle only,configurable',
     Inputs: [
         {
@@ -1253,6 +1253,25 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         const v = (streams || []).find((s) => codecTypeOf(s) === 'video' && containerRefusesCopy(container, codecNameOf(s)));
         return v ? `☒${streamTag(v.index)}${tag} A .${container} file cannot hold ${codecNameOf(v)} video, so even a lossless copy is refused - left untouched;`
             + ' remux it to mkv or mp4 first (clean_and_remux does that)\n' : '';
+    };
+    // -=-=-= CONTAINER_LOSES_COPY (+ copyLostSkipLine)  [audio_clean, stream_ordering, sub_worker, video_clean] =-=-=-
+    // The cells where a stream copy back into the same container SUCCEEDS and loses the stream: the muxer has no stream type for the codec, writes it as
+    // private data with only a warning ("muxed as a private data stream and may not be recognized upon reading") and exits 0, and the file reads back
+    // with that stream as bin_data holding no packet while the video and every other track survive - so Tdarr accepts it and no later pass has anything
+    // to do. Measured on jellyfin-ffmpeg 8.1.2 (2026-12-05) with real ATSC 3.0 and DVB captures: every AC-4 track of a -map 0 -c copy into .ts, .mts and
+    // .m2t, of a video-and-audio copy into .m2ts (a -map 0 one fails there on the captures' data PID) and, through -f mpegts, into .tp, .trp and .tod; a
+    // default stream_ordering reorder of two ATSC 3.0 recordings left files with no audio at all. -copyinkf, -mpegts_flags system_b and -tag:a AC-4 keep no
+    // AC-4 either. MPEG-PS (.mpg, .mpeg, .vob) refuses AC-4 outright (exit 234), as mkv and mp4 do (clean_and_remux's UNMUXABLE_ANYWHERE); of the containers
+    // measured only .mov keeps it, and only through -copyinkf (the TS demuxer flags no AC-4 packet a keyframe). awk-ffmpeg-test's format probe measures
+    // every cell (copyloss:ac4), and selftest_mirrors holds this table to it.
+    const CONTAINER_LOSES_COPY = { ts: ['ac4'], m2ts: ['ac4'], mts: ['ac4'], m2t: ['ac4'], tp: ['ac4'], trp: ['ac4'], tod: ['ac4'] };
+    // The skip for a write into `container` that keeps the streams in `kept` as copies (any type; a stream the write removes or re-encodes is no copy) when
+    // the copy would lose one of them, tagged with that stream; '' when it loses none.
+    const copyLostSkipLine = (container, kept) => {
+        const lost = (kept || []).find((s) => (Object.prototype.hasOwnProperty.call(CONTAINER_LOSES_COPY, container)
+            ? CONTAINER_LOSES_COPY[container] : []).includes(codecNameOf(s)));
+        return lost ? `☒${streamTag(lost.index)} ffmpeg cannot write ${codecNameOf(lost)} ${codecTypeOf(lost)} back into a .${container} - the copy turns it`
+            + ' into a data stream no player plays - left untouched; mkv and mp4 refuse it too\n' : '';
     };
     // -=-=-= movDvLossLine  [audio_clean, stream_ordering, sub_worker, video_clean] =-=-=-
     // One line per video stream movLosesDvBox flags in a write into `container`, '' when it flags none, on the pass that writes it; `act` names a write
@@ -5375,7 +5394,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     // The fingerprint's free half, from ffProbeData alone: what the stream IS (codec, profile, size, pixel format).
     const videoId8 = (s) => require('crypto').createHash('sha1').update(`${s.codec_name}|${s.profile ?? ''}|${s.width}x${s.height}|${s.pix_fmt}`)
         .digest('hex').slice(0, 8);
-    // Which file a read is about, for the harness's injected answers: the library original, or this pass's working file.
+    // Whether a path is the library original - what a classic job's first pass reads - not a later pass's cache. The harness's injected answers key on it.
     const isOriginalPath = (p) => !!p && p === otherArguments?.originalLibraryFile?.file;
     // The fingerprint's content half: the first 8 hex of sha1 over the MD5 data hashes of the NON-keyframe packets among the stream's first 120 -> 8 hex,
     // '' when that window holds none (an all-intra source: the 16 GB ProRes sample gave 0), null when the read failed or read nothing. Keyframes are left out
@@ -5559,10 +5578,12 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     // costs depends on the operation, so each site decides for itself rather than the whole plugin declining: an extract memoises through the SIDECAR ON DISK
     // and needs no tag, while an import has nothing else to tell an already-embedded sidecar from a new one.
     const canRecord = markerPersists(dstContainer);
-    // Pre-processing stops here on a container it cannot write back: an extension no muxer writes (outputMuxerArg), or a video codec the container
-    // refuses even on a copy (CONTAINER_REFUSES_COPY). Post-processing writes nothing, so it still deletes the sidecars of such a file.
+    // Pre-processing stops here on a container it cannot write back: an extension no muxer writes (outputMuxerArg), a video codec the container refuses
+    // even on a copy (CONTAINER_REFUSES_COPY), or a stream the copy back would lose (CONTAINER_LOSES_COPY) - every write here copies the file's audio.
+    // A pass that places its sidecars through the file API (placeViaApi) puts them in the library without writing the video, so it meets the loss check
+    // at its write instead (commitWithExpected) and still places them. Post-processing writes nothing, so it still deletes the sidecars of such a file.
     if (!isPostProcessing && outputMuxerArg(dstContainer) === null) return skip(noMuxerSkipLine(dstContainer));
-    const copyRefused = isPostProcessing ? '' : copyRefusedSkipLine(dstContainer, streams);
+    const copyRefused = isPostProcessing ? '' : copyRefusedSkipLine(dstContainer, streams) || (placeViaApi() ? '' : copyLostSkipLine(dstContainer, streams));
     if (copyRefused) return skip(copyRefused);
     // ====== END GUARDS + INPUT VALIDATION ======
 
@@ -5966,7 +5987,10 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
             .concat(keptCovers.map(keptCoverStream));
     };
     // Every commit ends the same way: the preset, then the Expected results line - right only once commitPreset has filled leftOut - then the response.
+    // A write that would lose a stream it copies is skipped instead (CONTAINER_LOSES_COPY): the file-API route meets that check only here (see the guards).
     const commitWithExpected = (out, list, asWritten) => {
+        const lost = copyLostSkipLine(dstContainer, list);
+        if (lost) return skip(lost);
         commitPreset(out, list);
         response.infoLog += `☑Expected results: ${summariseAll(outputView(list, asWritten)
             .map((s) => movLangReadBack(dstContainer, dvCopyReadBack(dstContainer, s))))}\n`;
@@ -6228,11 +6252,11 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
             }
             // Cue text proves the field carried captions, not that this file holds ALL of them. On the direct-write routes the srt is an extra output of
             // Tdarr's own ffmpeg run, written progressively, though only as the file protocol's 256 KiB write buffer fills (a small srt has nothing on disk
-            // until then or the run's end; 12 of 120 cues after 5 s of a killed 7.1.4 run), so a pass cancelled, killed or failed partway leaves a well-formed
-            // PREFIX while its main output - which carries the read's own memo - is never accepted. So a finished read is exactly the field's read token on the
-            // file, of a read video_clean has not withdrawn and whose video has not changed since; without one this is that prefix, an outside tool's copy, or
-            // another video's captions, and stripping the bitstream or importing on it would lose captions. Where the memos cannot persist (a marker-hostile
-            // container) nothing can tell them apart and a re-read would repeat forever, so the cue text stands there.
+            // until then or the run's end: every read SIGKILLed on 8.1.2, 1.5 s to 60 s in, left both fields at 0 bytes), so a pass cancelled, killed or failed
+            // past that leaves a well-formed PREFIX while its main output - which carries the read's own memo - is never accepted. So a finished read is
+            // exactly the field's read token on the file, of a read video_clean has not withdrawn and whose video has not changed since; without one this is
+            // that prefix, an outside tool's copy, or another video's captions, and stripping the bitstream or importing on it would lose captions. Where the
+            // memos cannot persist (a marker-hostile container) nothing can tell them apart and a re-read would repeat forever, so the cue text stands there.
             const staleWhy = ccReadStaleWhy();
             const finished = (field === 1 ? ccHas(CC_TOKENS.decoded) || ccHas(CC_TOKENS.decoded2) : ccHas(CC_TOKENS.decoded2)) && !ccWithdrawn && !staleWhy;
             const cause = staleWhy ? `the video changed since they were read (${staleWhy})`
@@ -6272,16 +6296,29 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
                 return { leftoverNote: `☒[embedded_cc=enabled] Moved ${name} aside to ${prev}: ${cause} - reading the captions again\n` };
             }
             // An empty sidecar is a verdict on its field only behind that field's finished read: with none it is what an interrupted read leaves (ffmpeg
-            // creates the srt when it opens its outputs), so the captions are simply read again. One that cannot be removed (a read-only mount) before field
-            // 2 has been read is no verdict either: re-reading would need ffmpeg to write over a file it cannot replace, so it is declined - nothing recorded,
-            // kept out of the import - and the captions stay in the video.
+            // creates the srt when it opens its outputs, and every read SIGKILLed on 8.1.2, 1.5 s to 60 s in, left both fields at 0 bytes), so the captions are
+            // read again. Where no read can be on record (a marker-hostile container) the pass stands in for it. Beside the other field's sidecar of the same
+            // spelling holding cue text it is the verdict of the read that wrote both, as a killed two-field read leaves text in neither below the write buffer
+            // (a single-field read killed beside the other field's earlier text, or a kill past that buffer, is taken as one too). With no text beside it, the
+            // pass that reads the library file - a classic job's first, and in a Flow every step before any step writes, so each Flow job judges the previous
+            // job's read there - takes it for an earlier job's interrupted read and reads the captions again; a later pass takes it as this job's own read,
+            // which the pass after a read judges and removes, and a leftover first met there (another plugin wrote the file first) is taken for one too. One
+            // that cannot be removed (a read-only mount) is never read over, as ffmpeg would have to write over a file it cannot replace: on a marker-hostile
+            // container it stands as the verdict, and elsewhere, before field 2 has been read, it is declined - nothing recorded, kept out of the import - and
+            // the captions stay in the video.
+            const besideText = () => {
+                const twin = ccSpellingsOf(field === 1 ? 2 : 1)[ccSpellingsOf(field).indexOf(name)];
+                try { return !hasNoCues(readTextCapped(libPathOf(twin), SIDECAR_HASH_MAX), 'srt'); } catch (e) { return false; }
+            };
             let unlinked = true;
             try { fs.unlinkSync(full); } catch (e) { unlinked = false; }
             if (!unlinked && canRecord && !(finished && ccHas(CC_TOKENS.decoded2))) {
                 return { plan: { job: null, untrusted: true, note: `☒[embedded_cc=enabled] ${name} is empty, but no read of both caption fields stands behind`
                     + ' it, and it could not be removed - leaving it, and the captions in the video\n' } };
             }
-            if (finished || !canRecord) return { state: 'empty', field, name, unlinked };
+            if (finished || (!canRecord && (!unlinked || !isOriginalPath(String(file._id || file.file)) || besideText()))) {
+                return { state: 'empty', field, name, unlinked };
+            }
             return { leftoverNote: `☒[embedded_cc=enabled] Removed an empty ${name} that no finished read stands behind (an interrupted pass?) - `
                 + 'reading the captions again\n' };
         };

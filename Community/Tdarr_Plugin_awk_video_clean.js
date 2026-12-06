@@ -14,7 +14,7 @@ const details = () => ({
                      -Stack order: clean_and_remux first; video_clean / audio_clean / sub_worker in any order (sub_worker before video_clean when the video
                      carries closed captions); stream_ordering last. Embedded closed captions are why sub_worker goes first: re-encoding is the one thing that
                      can destroy them (see guard_captions).\n\n`,
-    Version: '3.999.121',
+    Version: '3.999.122',
     Tags: 'pre-processing,ffmpeg,video only,hevc,h265,h264,av1,configurable',
     Inputs: [
         {
@@ -1135,6 +1135,25 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         const v = (streams || []).find((s) => codecTypeOf(s) === 'video' && containerRefusesCopy(container, codecNameOf(s)));
         return v ? `☒${streamTag(v.index)}${tag} A .${container} file cannot hold ${codecNameOf(v)} video, so even a lossless copy is refused - left untouched;`
             + ' remux it to mkv or mp4 first (clean_and_remux does that)\n' : '';
+    };
+    // -=-=-= CONTAINER_LOSES_COPY (+ copyLostSkipLine)  [audio_clean, stream_ordering, sub_worker, video_clean] =-=-=-
+    // The cells where a stream copy back into the same container SUCCEEDS and loses the stream: the muxer has no stream type for the codec, writes it as
+    // private data with only a warning ("muxed as a private data stream and may not be recognized upon reading") and exits 0, and the file reads back
+    // with that stream as bin_data holding no packet while the video and every other track survive - so Tdarr accepts it and no later pass has anything
+    // to do. Measured on jellyfin-ffmpeg 8.1.2 (2026-12-05) with real ATSC 3.0 and DVB captures: every AC-4 track of a -map 0 -c copy into .ts, .mts and
+    // .m2t, of a video-and-audio copy into .m2ts (a -map 0 one fails there on the captures' data PID) and, through -f mpegts, into .tp, .trp and .tod; a
+    // default stream_ordering reorder of two ATSC 3.0 recordings left files with no audio at all. -copyinkf, -mpegts_flags system_b and -tag:a AC-4 keep no
+    // AC-4 either. MPEG-PS (.mpg, .mpeg, .vob) refuses AC-4 outright (exit 234), as mkv and mp4 do (clean_and_remux's UNMUXABLE_ANYWHERE); of the containers
+    // measured only .mov keeps it, and only through -copyinkf (the TS demuxer flags no AC-4 packet a keyframe). awk-ffmpeg-test's format probe measures
+    // every cell (copyloss:ac4), and selftest_mirrors holds this table to it.
+    const CONTAINER_LOSES_COPY = { ts: ['ac4'], m2ts: ['ac4'], mts: ['ac4'], m2t: ['ac4'], tp: ['ac4'], trp: ['ac4'], tod: ['ac4'] };
+    // The skip for a write into `container` that keeps the streams in `kept` as copies (any type; a stream the write removes or re-encodes is no copy) when
+    // the copy would lose one of them, tagged with that stream; '' when it loses none.
+    const copyLostSkipLine = (container, kept) => {
+        const lost = (kept || []).find((s) => (Object.prototype.hasOwnProperty.call(CONTAINER_LOSES_COPY, container)
+            ? CONTAINER_LOSES_COPY[container] : []).includes(codecNameOf(s)));
+        return lost ? `☒${streamTag(lost.index)} ffmpeg cannot write ${codecNameOf(lost)} ${codecTypeOf(lost)} back into a .${container} - the copy turns it`
+            + ' into a data stream no player plays - left untouched; mkv and mp4 refuse it too\n' : '';
     };
     // -=-=-= movDvLossLine  [audio_clean, stream_ordering, sub_worker, video_clean] =-=-=-
     // One line per video stream movLosesDvBox flags in a write into `container`, '' when it flags none, on the pass that writes it; `act` names a write
@@ -4184,7 +4203,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     // The fingerprint's free half, from ffProbeData alone: what the stream IS (codec, profile, size, pixel format).
     const videoId8 = (s) => require('crypto').createHash('sha1').update(`${s.codec_name}|${s.profile ?? ''}|${s.width}x${s.height}|${s.pix_fmt}`)
         .digest('hex').slice(0, 8);
-    // Which file a read is about, for the harness's injected answers: the library original, or this pass's working file.
+    // Whether a path is the library original - what a classic job's first pass reads - not a later pass's cache. The harness's injected answers key on it.
     const isOriginalPath = (p) => !!p && p === otherArguments?.originalLibraryFile?.file;
     // The fingerprint's content half: the first 8 hex of sha1 over the MD5 data hashes of the NON-keyframe packets among the stream's first 120 -> 8 hex,
     // '' when that window holds none (an all-intra source: the 16 GB ProRes sample gave 0), null when the read failed or read nothing. Keyframes are left out
@@ -4594,6 +4613,9 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         // file's extension, and lowercasing it would rename the file.
         const dstContainer = String(file.container || '').toLowerCase().trim();
         if (outputMuxerArg(dstContainer) === null) return skip(noMuxerSkipLine(dstContainer));   // an extension no muxer writes back (outputMuxerArg)
+        // A stream the copy back would lose (CONTAINER_LOSES_COPY): every exit copies the file's audio (keptFor).
+        const copyLost = copyLostSkipLine(dstContainer, file.ffProbeData.streams);
+        if (copyLost) return skip(copyLost);
 
         response.infoLog += `☐Input streams: ${summariseAll(file.ffProbeData.streams)}\n`;
         response.infoLog += trackNamesUnreadLine(file.ffProbeData.streams);

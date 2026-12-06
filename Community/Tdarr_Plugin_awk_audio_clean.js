@@ -15,7 +15,7 @@ const details = () => ({
                   closed captions); stream_ordering last.\n\n
                   Because it can delete and re-encode audio, set the options deliberately - this can be destructive, especially with incorrectly
                   tagged audio tracks`,
-    Version: '4.999.121',
+    Version: '4.999.122',
     Tags: 'pre-processing,ffmpeg,audio_only,configurable',
     Inputs: [
         {
@@ -1485,6 +1485,25 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         const v = (streams || []).find((s) => codecTypeOf(s) === 'video' && containerRefusesCopy(container, codecNameOf(s)));
         return v ? `☒${streamTag(v.index)}${tag} A .${container} file cannot hold ${codecNameOf(v)} video, so even a lossless copy is refused - left untouched;`
             + ' remux it to mkv or mp4 first (clean_and_remux does that)\n' : '';
+    };
+    // -=-=-= CONTAINER_LOSES_COPY (+ copyLostSkipLine)  [audio_clean, stream_ordering, sub_worker, video_clean] =-=-=-
+    // The cells where a stream copy back into the same container SUCCEEDS and loses the stream: the muxer has no stream type for the codec, writes it as
+    // private data with only a warning ("muxed as a private data stream and may not be recognized upon reading") and exits 0, and the file reads back
+    // with that stream as bin_data holding no packet while the video and every other track survive - so Tdarr accepts it and no later pass has anything
+    // to do. Measured on jellyfin-ffmpeg 8.1.2 (2026-12-05) with real ATSC 3.0 and DVB captures: every AC-4 track of a -map 0 -c copy into .ts, .mts and
+    // .m2t, of a video-and-audio copy into .m2ts (a -map 0 one fails there on the captures' data PID) and, through -f mpegts, into .tp, .trp and .tod; a
+    // default stream_ordering reorder of two ATSC 3.0 recordings left files with no audio at all. -copyinkf, -mpegts_flags system_b and -tag:a AC-4 keep no
+    // AC-4 either. MPEG-PS (.mpg, .mpeg, .vob) refuses AC-4 outright (exit 234), as mkv and mp4 do (clean_and_remux's UNMUXABLE_ANYWHERE); of the containers
+    // measured only .mov keeps it, and only through -copyinkf (the TS demuxer flags no AC-4 packet a keyframe). awk-ffmpeg-test's format probe measures
+    // every cell (copyloss:ac4), and selftest_mirrors holds this table to it.
+    const CONTAINER_LOSES_COPY = { ts: ['ac4'], m2ts: ['ac4'], mts: ['ac4'], m2t: ['ac4'], tp: ['ac4'], trp: ['ac4'], tod: ['ac4'] };
+    // The skip for a write into `container` that keeps the streams in `kept` as copies (any type; a stream the write removes or re-encodes is no copy) when
+    // the copy would lose one of them, tagged with that stream; '' when it loses none.
+    const copyLostSkipLine = (container, kept) => {
+        const lost = (kept || []).find((s) => (Object.prototype.hasOwnProperty.call(CONTAINER_LOSES_COPY, container)
+            ? CONTAINER_LOSES_COPY[container] : []).includes(codecNameOf(s)));
+        return lost ? `☒${streamTag(lost.index)} ffmpeg cannot write ${codecNameOf(lost)} ${codecTypeOf(lost)} back into a .${container} - the copy turns it`
+            + ' into a data stream no player plays - left untouched; mkv and mp4 refuse it too\n' : '';
     };
     // -=-=-= movDvLossLine  [audio_clean, stream_ordering, sub_worker, video_clean] =-=-=-
     // One line per video stream movLosesDvBox flags in a write into `container`, '' when it flags none, on the pass that writes it; `act` names a write
@@ -6062,6 +6081,13 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         if (convert === true) stopOnUnnamedSubs();
         response.infoLog += workDone + skipDone;
         if (convert === true) {
+            // What this write COPIES: a track removedIndices drops, or an in-place transcode replaces (recorded in outputAudioOverride, keyed by output audio
+            // index), is left out. A copy the container would lose (CONTAINER_LOSES_COPY) leaves the file as it is, the decisions above said; a write that
+            // removes or re-encodes such a track keeps no copy of it and goes ahead.
+            const copiedStreams = file.ffProbeData.streams
+                .filter((s) => !removedIndices.has(s.index) && !outputAudioOverride.has(outputAudioIdxMap.get(s.index)));
+            const copyLost = copyLostSkipLine(dstContainer, copiedStreams);
+            if (copyLost) return skip(copyLost);
             // Dispositions (default flag) are intentionally untouched: ffmpeg copies the source disposition onto mapped/transcoded outputs, so a downmix from a
             // default-flagged source also carries default - two default tracks, acceptable (near-identical content, players cope). Likewise a removal that
             // takes the default-flagged track can leave no default audio: ffmpeg auto-defaults the first track of a type only when two or more undefaulted ones
@@ -6098,11 +6124,8 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
             // (mp4LostData), a cover it cannot store (mp4CoversLost) and a Matroska cover the remux leaves out of its map (stageMatroskaCovers).
             const leftOut = new Set([...mp4LostData(uncopyable, mapped), ...mp4CoversLost(tagPlan, dstContainer, mapped), ...staged.leaveOut]
                 .map((s) => s.index));
-            // The -strict level this mp4/mov -c copy remux needs (mp4StrictArg has its reasons). The second list is what this run actually COPIES - a track
-            // removedIndices drops, or an in-place transcode replaces (recorded in outputAudioOverride, keyed by output audio index), is left out, so a TrueHD
+            // The -strict level this mp4/mov -c copy remux needs (mp4StrictArg has its reasons), read off what it copies (copiedStreams), so a TrueHD
             // track on its way out never asks for a flag the output cannot need.
-            const copiedStreams = file.ffProbeData.streams
-                .filter((s) => !removedIndices.has(s.index) && !outputAudioOverride.has(outputAudioIdxMap.get(s.index)));
             const strictArg = mp4StrictArg(dstContainer, file.ffProbeData.streams, copiedStreams);
             const mapDrops = [...uncopyable, ...staged.leaveOut].map((s) => ` -map -0:${s.index}`).join('');
             // A captions-only subtitle restated as hearing_impaired on this write into Matroska (captionsRestate), capt.args being extraArguments with it
