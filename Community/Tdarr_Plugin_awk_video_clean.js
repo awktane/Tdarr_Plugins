@@ -14,7 +14,7 @@ const details = () => ({
                      -Stack order: clean_and_remux first; video_clean / audio_clean / sub_worker in any order (sub_worker before video_clean when the video
                      carries closed captions); stream_ordering last. Embedded closed captions are why sub_worker goes first: re-encoding is the one thing that
                      can destroy them (see guard_captions).\n\n`,
-    Version: '3.999.122',
+    Version: '3.999.123',
     Tags: 'pre-processing,ffmpeg,video only,hevc,h265,h264,av1,configurable',
     Inputs: [
         {
@@ -1136,25 +1136,81 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         return v ? `☒${streamTag(v.index)}${tag} A .${container} file cannot hold ${codecNameOf(v)} video, so even a lossless copy is refused - left untouched;`
             + ' remux it to mkv or mp4 first (clean_and_remux does that)\n' : '';
     };
-    // -=-=-= CONTAINER_LOSES_COPY (+ copyLostSkipLine)  [audio_clean, stream_ordering, sub_worker, video_clean] =-=-=-
-    // The cells where a stream copy back into the same container SUCCEEDS and loses the stream: the muxer has no stream type for the codec, writes it as
-    // private data with only a warning ("muxed as a private data stream and may not be recognized upon reading") and exits 0, and the file reads back
-    // with that stream as bin_data holding no packet while the video and every other track survive - so Tdarr accepts it and no later pass has anything
-    // to do. Measured on jellyfin-ffmpeg 8.1.2 (2026-12-05) with real ATSC 3.0 and DVB captures: every AC-4 track of a -map 0 -c copy into .ts, .mts and
-    // .m2t, of a video-and-audio copy into .m2ts (a -map 0 one fails there on the captures' data PID) and, through -f mpegts, into .tp, .trp and .tod; a
-    // default stream_ordering reorder of two ATSC 3.0 recordings left files with no audio at all. -copyinkf, -mpegts_flags system_b and -tag:a AC-4 keep no
-    // AC-4 either. MPEG-PS (.mpg, .mpeg, .vob) refuses AC-4 outright (exit 234), as mkv and mp4 do (clean_and_remux's UNMUXABLE_ANYWHERE); of the containers
-    // measured only .mov keeps it, and only through -copyinkf (the TS demuxer flags no AC-4 packet a keyframe). awk-ffmpeg-test's format probe measures
-    // every cell (copyloss:ac4), and selftest_mirrors holds this table to it.
-    const CONTAINER_LOSES_COPY = { ts: ['ac4'], m2ts: ['ac4'], mts: ['ac4'], m2t: ['ac4'], tp: ['ac4'], trp: ['ac4'], tod: ['ac4'] };
-    // The skip for a write into `container` that keeps the streams in `kept` as copies (any type; a stream the write removes or re-encodes is no copy) when
-    // the copy would lose one of them, tagged with that stream; '' when it loses none.
-    const copyLostSkipLine = (container, kept) => {
-        const lost = (kept || []).find((s) => (Object.prototype.hasOwnProperty.call(CONTAINER_LOSES_COPY, container)
-            ? CONTAINER_LOSES_COPY[container] : []).includes(codecNameOf(s)));
-        return lost ? `☒${streamTag(lost.index)} ffmpeg cannot write ${codecNameOf(lost)} ${codecTypeOf(lost)} back into a .${container} - the copy turns it`
-            + ' into a data stream no player plays - left untouched; mkv and mp4 refuse it too\n' : '';
+    // -=-=-= CONTAINER_LOSES_COPY (+ COPY_LOSS_TAIL)  [audio_clean, stream_ordering, sub_worker, video_clean] =-=-=-
+    // The cells where a stream copy back into the same container SUCCEEDS and loses the stream: the MPEG-TS muxer has no stream type for the codec in the
+    // packet mode the extension selects, writes it as private data with only a warning ("muxed as a private data stream and may not be recognized upon
+    // reading") and exits 0, and the file reads back with that stream as bin_data while the video and every other track survive - so Tdarr accepts it and
+    // no later pass has anything to do. Measured on jellyfin-ffmpeg 8.1.2 (2026-12-05) by a -c copy into each extension here (.tp, .trp and .tod through
+    // -f mpegts, as the plugins write them) of each codec its MPEG-TS demuxer labels that a sample or encoder exists for, read back for codec and packets.
+    // ffmpeg writes .m2ts in 192-byte Blu-ray mode and the rest in 188-byte DVB mode (DVB_MODE_EXTS), whatever the source's framing:
+    // - AC-4 (real ATSC 3.0 and DVB captures) is lost in every extension, read back with no packet; a default stream_ordering reorder of two ATSC 3.0
+    //   recordings left files with no audio at all. -copyinkf, -mpegts_flags system_b and -tag:a AC-4 keep none; MPEG-PS, mkv and mp4 refuse AC-4 (exit
+    //   234; clean_and_remux's UNMUXABLE_ANYWHERE), and only .mov keeps it, through -copyinkf (the TS demuxer flags no AC-4 packet a keyframe).
+    // - Blu-ray LPCM (pcm_bluray: a Canon C100 AVCHD .MTS, a Blu-ray .m2ts) and the Blu-ray subtitles (hdmv_pgs_subtitle: a DVB-framed .ts and a Blu-ray
+    //   .m2ts; hdmv_text_subtitle, which no sample carries, as a Blu-ray PGS stream relabelled 0x92) have stream types only in Blu-ray mode, so .m2ts keeps
+    //   them and every other extension loses them - a 720p video_clean downscale of the C100 file left it with no audio.
+    // - AVS+ (cavs, a FATE capture) and Dirac (three real streams) keep their type in DVB mode and are lost only in .m2ts.
+    // - JPEG 2000 (an 8.1.2 encode with its PMT relabelled to stream type 0x21 - no J2K-in-TS sample exists) and JPEG XS (FATE's codestream, relabelled
+    //   0x32) have a stream type in neither mode and are lost in every extension; an LCEVC enhancement track (FATE's dual-track captures over H.264, HEVC
+    //   and VVC) is lost in DVB mode, while .m2ts refuses it as a second video stream (exit 234).
+    // Every other codec measured reads back as itself or is refused with ffmpeg's own error, bar the DVB guide and SCTE-35 cues, which keep their packets
+    // under no name (DVB_COPY_UNNAMES), and the MVC view of a 3D stream, which no codec name picks out (isMvcDependentView). Not measured: AVS2 and AVS3
+    // (stream types 0xd2 and 0xd4), which DVB mode writes under their own type and .m2ts as private data, but which no sample, encoder or decoder here
+    // supplies to read back. awk-ffmpeg-test's format probe re-measures every cell (the copyloss:* rows), and selftest_mirrors holds this table,
+    // DVB_COPY_UNNAMES and the MVC view's cells to them (fmtprobe:copy-loss).
+    const CONTAINER_LOSES_COPY = {
+        ts: ['ac4', 'pcm_bluray', 'hdmv_pgs_subtitle', 'hdmv_text_subtitle', 'jpeg2000', 'jpegxs', 'lcevc'],
+        m2ts: ['ac4', 'cavs', 'dirac', 'jpeg2000', 'jpegxs'],
+        mts: ['ac4', 'pcm_bluray', 'hdmv_pgs_subtitle', 'hdmv_text_subtitle', 'jpeg2000', 'jpegxs', 'lcevc'],
+        m2t: ['ac4', 'pcm_bluray', 'hdmv_pgs_subtitle', 'hdmv_text_subtitle', 'jpeg2000', 'jpegxs', 'lcevc'],
+        tp: ['ac4', 'pcm_bluray', 'hdmv_pgs_subtitle', 'hdmv_text_subtitle', 'jpeg2000', 'jpegxs', 'lcevc'],
+        trp: ['ac4', 'pcm_bluray', 'hdmv_pgs_subtitle', 'hdmv_text_subtitle', 'jpeg2000', 'jpegxs', 'lcevc'],
+        tod: ['ac4', 'pcm_bluray', 'hdmv_pgs_subtitle', 'hdmv_text_subtitle', 'jpeg2000', 'jpegxs', 'lcevc'],
     };
+    // How each lost codec's skip line ends: what does keep it and what the user can do, measured the same way (a copy into mkv refuses Blu-ray LPCM, which
+    // clean_and_remux's remux to mkv converts to plain PCM instead - PCM_LOSSLESS_REMAP).
+    const COPY_LOSS_TAIL = {
+        ac4: 'mkv and mp4 refuse it too', pcm_bluray: 'remux it to mkv first - clean_and_remux does that, keeping it as plain PCM',
+        hdmv_pgs_subtitle: 'mkv and .m2ts keep it - remux it to mkv first (clean_and_remux does that)',
+        hdmv_text_subtitle: 'mkv and .m2ts keep it - remux it to mkv first (clean_and_remux does that)',
+        cavs: 'a .ts and mkv keep it - remux it to mkv first (clean_and_remux does that)',
+        dirac: 'a .ts, mkv and mp4 keep it - remux it to mkv first (clean_and_remux does that)',
+        jpeg2000: 'mkv and mp4 keep it - remux it to mkv first (clean_and_remux does that)', jpegxs: 'mkv and mp4 refuse it too',
+        lcevc: 'mkv loses it too and mp4 refuses it - only .mov keeps it',
+    };
+    // -=-=-= DVB_MODE_EXTS / isMvcDependentView  [audio_clean, stream_ordering, sub_worker, video_clean] =-=-=-
+    // The extensions ffmpeg writes in 188-byte DVB mode (CONTAINER_LOSES_COPY).
+    const DVB_MODE_EXTS = ['ts', 'mts', 'm2t', 'tp', 'trp', 'tod'];
+    // The MVC dependent (second) view of a 3D AVCHD or Blu-ray stream, stream type 0x20: the demuxer labels it h264, so no table keyed by codec can name it
+    // without stopping every H.264 file, and reads it with no width. ffprobe 8.1.2 tags it HDMV under the registration a Blu-ray or AVCHD file carries and
+    // 0x20 without one (its tag string starts with a space, hence the number); an H.264 PID that carries no packet reads 0x1b. A DVB-mode copy keeps none of
+    // its packets (the demuxer flags none a keyframe), and every other container measured refuses it at the header (exit 234: .m2ts, mkv, mp4, mov, avi,
+    // asf, flv, mxf, wtv, webm, 3gp, ogv, nut, MPEG-PS, raw H.264) - jellyfin-ffmpeg 8.1.2 on three real 3D camcorder .MTS (2026-12-05; the whole list on
+    // one, 2026-12-06), and the DVB-mode loss again on one with its registration descriptors removed.
+    const isMvcDependentView = (s) => codecTypeOf(s) === 'video' && codecNameOf(s) === 'h264' && !(Number(s.width) > 0)
+        && (s.codec_tag_string === 'HDMV' || Number(s.codec_tag) === 0x20);
+    // -=-=-= copyLostSkipLine  [audio_clean, stream_ordering, sub_worker, video_clean] =-=-=-
+    // The skip for a write into `container` that keeps the streams in `kept` as copies (any type; a stream the write removes or re-encodes is no copy) when
+    // the copy would lose one of them - a listed codec, or in DVB mode the MVC view - tagged with that stream; '' when it loses none.
+    const copyLostSkipLine = (container, kept) => {
+        const listed = Object.prototype.hasOwnProperty.call(CONTAINER_LOSES_COPY, container) ? CONTAINER_LOSES_COPY[container] : [];
+        const lost = (kept || []).find((s) => listed.includes(codecNameOf(s)) || (DVB_MODE_EXTS.includes(container) && isMvcDependentView(s)));
+        if (!lost) return '';
+        const [what, how, tail] = listed.includes(codecNameOf(lost))
+            ? [`${codecNameOf(lost)} ${codecTypeOf(lost)}`, 'turns it into a data stream no player plays', COPY_LOSS_TAIL[codecNameOf(lost)]]
+            : ['the MVC 3D second view', 'keeps none of its packets', '.m2ts, mkv and mp4 refuse it too'];
+        return `☒${streamTag(lost.index)} ffmpeg cannot write ${what} back into a .${container} - the copy ${how} - left untouched; ${tail}\n`;
+    };
+    // -=-=-= DVB_COPY_UNNAMES (+ copyUnnamedLines)  [audio_clean, stream_ordering, sub_worker, video_clean] =-=-=-
+    // The streams a DVB-mode copy keeps but writes as unnamed private data: a broadcast capture's DVB EIT programme guide (epg) and SCTE-35 cues (scte_35)
+    // read back as bin_data with every packet (jellyfin-ffmpeg 8.1.2, 2026-12-05 and 2026-12-06, a DVB capture), while .m2ts, mkv, mp4 and mov refuse both
+    // (exit 234). Neither Plex nor Jellyfin reads either stream, so the write goes ahead and says so.
+    const DVB_COPY_UNNAMES = { epg: 'DVB programme guide', scte_35: 'SCTE-35 cue track' };
+    // One line per such stream a write into `container` keeps as a copy, on the pass that writes; '' when it keeps none.
+    const copyUnnamedLines = (container, kept) => (DVB_MODE_EXTS.includes(container) ? kept || [] : [])
+        .filter((s) => Object.prototype.hasOwnProperty.call(DVB_COPY_UNNAMES, codecNameOf(s)))
+        .map((s) => `☒${streamTag(s.index)} The ${DVB_COPY_UNNAMES[codecNameOf(s)]} becomes an unnamed data stream in the .${container} - mkv and mp4`
+            + ' refuse it; clean_and_remux removes data streams\n').join('');
     // -=-=-= movDvLossLine  [audio_clean, stream_ordering, sub_worker, video_clean] =-=-=-
     // One line per video stream movLosesDvBox flags in a write into `container`, '' when it flags none, on the pass that writes it; `act` names a write
     // that is not a remux. `streams` is the list the output maps, each written stream as the caller reads it. clean_and_remux's move to mp4 or mkv is
@@ -4613,16 +4669,21 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         // file's extension, and lowercasing it would rename the file.
         const dstContainer = String(file.container || '').toLowerCase().trim();
         if (outputMuxerArg(dstContainer) === null) return skip(noMuxerSkipLine(dstContainer));   // an extension no muxer writes back (outputMuxerArg)
-        // A stream the copy back would lose (CONTAINER_LOSES_COPY): every exit copies the file's audio (keptFor).
-        const copyLost = copyLostSkipLine(dstContainer, file.ffProbeData.streams);
-        if (copyLost) return skip(copyLost);
+        // Primary video stream - the one we actually encode (primaryVideo).
+        const videoStreams = file.ffProbeData.streams.filter((s) => codecTypeOf(s) === 'video');
+        const primary = primaryVideo(videoStreams);
+        // The skip for a stream the copy back would lose (CONTAINER_LOSES_COPY): every exit copies every stream but the primary video (keptFor), so an encode
+        // of a listed video codec goes ahead. Only the lossless strip (HEVC and AV1), the tag-only remux and the restore copy the primary, and an MPEG-TS file
+        // reaches neither of the last two: it keeps no global tag to act on, and staticRefusal refuses a TS original. The strip and the encode each meet it
+        // ahead of their own work and lines, so a pass that writes nothing logs its own. A primary that is the MVC second view of a 3D stream (nothing flagged
+        // default, the view listed first) stops here instead, since every decision below would be about the view.
+        const copyLost = copyLostSkipLine(dstContainer, file.ffProbeData.streams.filter((s) => s !== primary));
+        const viewLost = primary && isMvcDependentView(primary) ? copyLostSkipLine(dstContainer, [primary]) : '';
+        if (viewLost) return skip(viewLost);
 
         response.infoLog += `☐Input streams: ${summariseAll(file.ffProbeData.streams)}\n`;
         response.infoLog += trackNamesUnreadLine(file.ffProbeData.streams);
 
-        // Primary video stream - the one we actually encode (primaryVideo).
-        const videoStreams = file.ffProbeData.streams.filter((s) => codecTypeOf(s) === 'video');
-        const primary = primaryVideo(videoStreams);
         if (!primary) {
             return skip('☑No encodable video stream found (cover-art / still images only)\n');
         }
@@ -4797,7 +4858,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
                 + dvCopyLossLine(dstContainer, copies, act === 'encode' ? 'encode\'s copy' : act)
                 + movDvLossLine(dstContainer, kept.filter((s) => !dropsDv || s !== written), act) + roleLossLine(dstContainer, kept, act)
                 + poseLossLine(dstContainer, kept.filter((s) => !dropsProjection || s !== written), { act }) + stereoLossLine(dstContainer, kept, act)
-                + mkvCllLossLine(written === primary ? kept : kept.filter((s) => s !== written));
+                + mkvCllLossLine(written === primary ? kept : kept.filter((s) => s !== written)) + copyUnnamedLines(dstContainer, copies);
         };
         // A predicted output stream that has lost its dynamic HDR layer must not still read 'dv' or 'hdr10+', so both predictions (the lossless strip and the
         // transcode) clear every carrier summariseStream's dynamic tests read: the dvhe/dvh1 fourcc, the DOVI side-data record, and the mediaInfo HDR_Format
@@ -4915,6 +4976,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
                     + ` where the strip runs, though every stream mp4 cannot hold (such as PGS and DVB subtitles, ASS and its fonts) leaves the file`
                     + `${reencodeAdvice}\n`);
             }
+            if (copyLost) return skip(copyLost);
             return emitLosslessStrip();
         };
         // ====== END LOSSLESS STRIP EMIT ======
@@ -6541,6 +6603,10 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
                     + 'video (ffmpeg refuses it, or writes a file that no longer reads back as it) - left untouched; remux it to mkv or mp4 first '
                     + '(clean_and_remux does that), or choose a codec it holds\n');
             }
+            // An encode the codec, a downscale or a tonemap forces writes whatever the interlace verdict says, and that verdict is a decode (idet) read only to
+            // pick the repair filter, so a copy the container would lose stops it here, ahead of the decode (copyLost); any other encode meets the check
+            // below, once the verdict or the implicit fence has decided that it writes.
+            if (copyLost && ((srcCodecName !== targetCodecName && targetCodecName) || willDownscale || tonemap)) return skip(copyLost);
             // deinterlace=enabled asked for an interlace verdict and the probe could not deliver one, while codec, downscale or tonemap still forces this
             // encode. Encoding now would bake any combing in for good - a downscale blends the fields beyond repair - and the fence it writes is keyed on
             // the SETTING (videoSigCore: that is what lets a repaired, now-progressive output converge), so it would skip the file even once a later probe
@@ -6574,8 +6640,9 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
                 }
             }
             if (reasonTags.length === 0) reasonTags.push('shrink');   // a same-codec shrink with no other visible transform
-            // No skip follows: from here the run writes - the caption-withdraw remux or the encode - or fails the file, so one that cannot be written stops
-            // now, ahead of the caption read and the test encodes.
+            // From here the run writes - the caption-withdraw remux or the encode - so one that cannot be written stops now, ahead of the caption read and the
+            // test encodes: a copy the container would lose leaves the file as it is (copyLost), a subtitle it refuses fails it.
+            if (copyLost) return skip(copyLost);
             stopOnUnnamedSubs();
             const ccStale = ccStripStaleWhy();
             if (ccStale) return emitCcClear(ccStale);
