@@ -26,8 +26,10 @@ const details = () => ({
         output is accepted, and so is a file clean_and_remux's recover_bad_* repaired in the same job: a repaired file legitimately reports its true, shorter
         duration, so it is flagged with a warning for manual review rather than failed. The same goes for a broadcast .ts or .mpg capture remuxed to mkv or mp4
         in the same job with its video copied, not re-encoded: a capture whose timestamps jump or reset states a longer length than it holds. A later job on
-        that file is checked in full again. This check has no setting.\n`,
-    Version: '4.999.85',
+        that file is checked in full again. This check has no setting.\n\nNo probe Tdarr runs can see three things every ffmpeg remux loses, so no log
+        line names them: a Matroska track its author disabled comes back enabled, a nested chapter is dropped and a hidden one shown, and tags set at several
+        Matroska levels with no level name collapse into one.\n`,
+    Version: '4.999.86',
     Tags: 'pre-processing,ffmpeg,stream-order',
     Inputs: [
         {
@@ -171,8 +173,8 @@ const details = () => ({
                 season/episode, media_type, artist, album, composer, copyright, keywords, compilation, sort-order keys and the like. An audio-only .mka or
                 .m4a keeps all of these: on a music file they are the artist, album, track and genre tags a music library is organised by, so there
                 metadata removes only what encoder does.
-                \\nAlways kept, whichever you pick: title and comment, stream language tags, per-track bitrate statistics (BPS), the container-level encoder
-                tag, and the creation date.
+                \\nAlways kept, whichever you pick: title and comment, stream language tags, per-track bitrate statistics (BPS) and the creation date. The
+                container-level encoder tag is not this setting's to keep or remove: ffmpeg rewrites it on every remux.
                 \\nRunning last is what lets this clear the per-stream encoder tag a video or audio re-encode leaves behind, which a first-in-stack plugin
                 could only catch a pass later.
                 \\nBefore choosing metadata: a media server set to read local or in-file metadata DOES read some mp4 descriptive tags - genre, date,
@@ -347,6 +349,15 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     // The stream's codec NAME, normalised the one way - jellyfin-ffprobe emits a fixed lowercase token, so trim+lowercase are pure defensiveness, but one
     // definition keeps every site defensive the SAME way (a padded 'prores ' can't classify differently at two sites). Mirrors codecTypeOf; optional-chained.
     const codecNameOf = (s) => (s?.codec_name || '').trim().toLowerCase();
+    // -=-=-= isMvcDependentView [all five] =-=-=-
+    // The MVC dependent (second) view of a 3D AVCHD or Blu-ray stream, stream type 0x20: the demuxer labels it h264, so no table keyed by codec can name it
+    // without stopping every H.264 file, and reads it with no width. ffprobe 8.1.2 tags it HDMV under the registration a Blu-ray or AVCHD file carries and
+    // 0x20 without one (its tag string starts with a space, hence the number); an H.264 PID that carries no packet reads 0x1b. A DVB-mode copy keeps none of
+    // its packets (the demuxer flags none a keyframe), and every other container measured refuses it at the header (exit 234: .m2ts, mkv, mp4, mov, avi,
+    // asf, flv, mxf, wtv, webm, 3gp, ogv, nut, MPEG-PS, raw H.264) - jellyfin-ffmpeg 8.1.2 on three real 3D camcorder .MTS (2026-12-05; the whole list on
+    // one, 2026-12-06), and the DVB-mode loss again on one with its registration descriptors removed.
+    const isMvcDependentView = (s) => codecTypeOf(s) === 'video' && codecNameOf(s) === 'h264' && !(Number(s.width) > 0)
+        && (s.codec_tag_string === 'HDMV' || Number(s.codec_tag) === 0x20);
     // ===== END SHARED: stream codec type =====
 
     // ===== SHARED [audio_clean, clean_and_remux, stream_ordering, sub_worker, video_clean]: case-insensitive tag lookup =====
@@ -613,7 +624,8 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
             'season_number'],
         mov: ['title', 'artist', 'album', 'date', 'comment', 'genre', 'copyright', 'location', 'make', 'model'],
     };
-    // Tags the muxer rebuilds itself (ftyp, mvhd, the video track's own timecode, its own encoder string), so a flagless mux loses none of them.
+    // Tags the muxer rebuilds itself (ftyp, mvhd, the video track's own timecode, its own encoder string) or every write restates (creation_time,
+    // creationTimeArg), so a flagless mux loses none of them.
     const MP4_REGENERATED_TAGS = ['major_brand', 'minor_version', 'compatible_brands', 'creation_time', 'encoder', 'timecode'];
     // -=-=-= mp4TagPlan [all five] =-=-=-
     // Whether an mp4-family output needs `-movflags use_metadata_tags`, and what a mux without it leaves behind. The flag is the ONLY way such a file keeps a
@@ -1288,17 +1300,9 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         jpeg2000: 'mkv and mp4 keep it - remux it to mkv first (clean_and_remux does that)', jpegxs: 'mkv and mp4 refuse it too',
         lcevc: 'mkv loses it too and mp4 refuses it - only .mov keeps it',
     };
-    // -=-=-= DVB_MODE_EXTS / isMvcDependentView  [audio_clean, stream_ordering, sub_worker, video_clean] =-=-=-
-    // The extensions ffmpeg writes in 188-byte DVB mode (CONTAINER_LOSES_COPY).
+    // -=-=-= DVB_MODE_EXTS  [audio_clean, stream_ordering, sub_worker, video_clean] =-=-=-
+    // The extensions ffmpeg writes in 188-byte DVB mode (CONTAINER_LOSES_COPY), where a copy keeps none of the MVC view's packets (isMvcDependentView).
     const DVB_MODE_EXTS = ['ts', 'mts', 'm2t', 'tp', 'trp', 'tod'];
-    // The MVC dependent (second) view of a 3D AVCHD or Blu-ray stream, stream type 0x20: the demuxer labels it h264, so no table keyed by codec can name it
-    // without stopping every H.264 file, and reads it with no width. ffprobe 8.1.2 tags it HDMV under the registration a Blu-ray or AVCHD file carries and
-    // 0x20 without one (its tag string starts with a space, hence the number); an H.264 PID that carries no packet reads 0x1b. A DVB-mode copy keeps none of
-    // its packets (the demuxer flags none a keyframe), and every other container measured refuses it at the header (exit 234: .m2ts, mkv, mp4, mov, avi,
-    // asf, flv, mxf, wtv, webm, 3gp, ogv, nut, MPEG-PS, raw H.264) - jellyfin-ffmpeg 8.1.2 on three real 3D camcorder .MTS (2026-12-05; the whole list on
-    // one, 2026-12-06), and the DVB-mode loss again on one with its registration descriptors removed.
-    const isMvcDependentView = (s) => codecTypeOf(s) === 'video' && codecNameOf(s) === 'h264' && !(Number(s.width) > 0)
-        && (s.codec_tag_string === 'HDMV' || Number(s.codec_tag) === 0x20);
     // -=-=-= copyLostSkipLine  [audio_clean, stream_ordering, sub_worker, video_clean] =-=-=-
     // The skip for a write into `container` that keeps the streams in `kept` as copies (any type; a stream the write removes or re-encodes is no copy) when
     // the copy would lose one of them - a listed codec, or in DVB mode the MVC view - tagged with that stream; '' when it loses none.
@@ -1321,6 +1325,39 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         .filter((s) => Object.prototype.hasOwnProperty.call(DVB_COPY_UNNAMES, codecNameOf(s)))
         .map((s) => `☒${streamTag(s.index)} The ${DVB_COPY_UNNAMES[codecNameOf(s)]} becomes an unnamed data stream in the .${container} - mkv and mp4`
             + ' refuse it; clean_and_remux removes data streams\n').join('');
+    // Stream s as the next pass reads it after such a write keeps it - unnamed bin_data - for an Expected results token.
+    const dvbUnnamedReadBack = (container, s) => (DVB_MODE_EXTS.includes(container) && s
+        && Object.prototype.hasOwnProperty.call(DVB_COPY_UNNAMES, codecNameOf(s)) ? { ...s, codec_name: 'bin_data' } : s);
+    // -=-=-= webmAttachmentLossLines  [audio_clean, stream_ordering, sub_worker, video_clean] =-=-=-
+    // One line per attachment in `streams` (those a write maps) a .webm write loses: the webm muxer stores no attachment, ignoring one with a warning and
+    // exiting 0 (a font, jellyfin-ffmpeg 8.1.2, 2026-12-05), and Expected results leave it out. A Matroska cover reads as a video stream, which the cover
+    // handling says.
+    const webmAttachmentLossLines = (container, streams) => (String(container || '').toLowerCase() !== 'webm' ? '' : (streams || [])
+        .filter((s) => codecTypeOf(s) === 'attachment')
+        .map((s) => `☒${streamTag(s.index)} The ${getTagCI(s.tags, 'filename') ? `${logSafe(getTagCI(s.tags, 'filename'), 64)} ` : ''}attachment is lost -`
+            + ' .webm stores none; clean_and_remux moves the file to mkv, which keeps it\n').join(''));
+    // -=-=-= coverFlagLossLines  [audio_clean, stream_ordering, sub_worker, video_clean] =-=-=-
+    // One line per video in `streams` (as a write maps them) whose cover flags an mp4-family write drops: the muxer writes it as an ordinary track
+    // (readBackDispositions), so a QuickTime chapter-image track - attached_pic with timed_thumbnails, referenced by the chapter track - comes back a second
+    // video track with neither flag and no chapter reference (MP4Box -ref chap, jellyfin-ffmpeg 8.1.2, 2026-12-05). A cover the muxer stores as a cover atom
+    // (isMp4Cover) keeps its flag.
+    const coverFlagLossLines = (container, streams) => (!isMp4Family(container) ? '' : (streams || [])
+        .filter((s) => codecTypeOf(s) === 'video' && !isMp4Cover(s) && COVER_FLAGS.some((k) => s.disposition?.[k] === 1))
+        .map((s) => {
+            const flags = COVER_FLAGS.filter((k) => s.disposition?.[k] === 1);
+            const what = flags.includes('timed_thumbnails') ? 'chapter-image' : flags.includes('still_image') ? 'still-image' : 'cover-art';
+            return `☒${streamTag(s.index)} The ${what} track becomes an ordinary video track - the .${String(container).toLowerCase()} muxer keeps no`
+                + ` ${flags.join(' or ')} flag${what === 'chapter-image' ? ' and no chapter reference' : ''}\n`;
+        }).join(''));
+    // -=-=-= mebxLossLines  [audio_clean, stream_ordering, sub_worker, video_clean] =-=-=-
+    // One line per Apple timed-metadata track (mebx: an iPhone .mov's location, orientation and camera tracks) a .mov write keeps in place but not in content:
+    // the mov muxer has no sample description for it and writes dummy values ('Unknown hdlr_type for mebx'), so the track reads back tagged stts and no
+    // reader can parse it (a real iPhone .mov, jellyfin-ffmpeg 8.1.2, 2026-12-05). An mp4 write leaves it out (mp4UncopyableStreams), and clean_and_remux's
+    // move to mp4 or mkv removes data streams, each with a line.
+    const mebxLossLines = (container, streams) => (String(container || '').toLowerCase() !== 'mov' ? '' : (streams || [])
+        .filter((s) => codecTypeOf(s) === 'data' && String(s.codec_tag_string || '').trim().toLowerCase() === 'mebx')
+        .map((s) => `☒${streamTag(s.index)} The Apple timed-metadata track (mebx) is written with dummy values - ffmpeg cannot write its sample`
+            + ' description, so its metadata can no longer be read\n').join(''));
     // -=-=-= movDvLossLine  [audio_clean, stream_ordering, sub_worker, video_clean] =-=-=-
     // One line per video stream movLosesDvBox flags in a write into `container`, '' when it flags none, on the pass that writes it; `act` names a write
     // that is not a remux. `streams` is the list the output maps, each written stream as the caller reads it. clean_and_remux's move to mp4 or mkv is
@@ -1782,6 +1819,118 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     // infoLog stream tag: the SOURCE ffprobe index as a fixed 5-char field so columns line up (widens past [s99]). Omitted where a line concerns no single
     // source stream - whole-file summaries, and brand-new/appended streams that have no source index of their own.
     const streamTag = (index) => `[s${String(index).padStart(2, ' ')}]`;
+
+    // -=-=-= creationTimeArg [all five] =-=-=-
+    // The -metadata restating the file's creation date on a write ('' when it has none): an mp4 or mov's mvhd date or a Matroska DateUTC, a camera's
+    // recording date. fftools drops creation_time from the global tags it copies, so every write lost it. -map_metadata 0 keeps it too, but brings back an
+    // MXF's COMPANY_NAME, PRODUCT_NAME and PRODUCT_VERSION, which fftools leaves out on purpose; restated, the date is all that changes - an mp4 dates each
+    // track from it too, and mediaInfo's Encoded_Date returns (ffprobe and mediainfo.js read-back of mp4, mkv and MXF writes, jellyfin-ffmpeg 8.1.2,
+    // 2026-12-06). A date a muxer cannot parse is skipped with a warning and the write goes on.
+    const creationTimeArg = () => {
+        const t = String(getTagCI(file?.ffProbeData?.format?.tags, 'creation_time') || '').trim();
+        return t ? ` -metadata "creation_time=${escMeta(t)}"` : '';
+    };
+    // -=-=-= languageRegionLost (+ regionLossLines) [all five] =-=-=-
+    // The region or script subtag a track's language loses on a write, '' when none: MKVToolNix stores a regional track as the plain ISO 639-2 code (spa,
+    // chi) plus a LanguageBCP47 element (es-419, zh-Hant), ffprobe reads only the code and mediaInfo the BCP-47 form, and ffmpeg writes the tag it is given and
+    // never that element - so the region survives only where the written tag carries it (mkvmerge 104 files through every plugin's write, jellyfin-ffmpeg
+    // 8.1.2, 2026-12-05). `s` is the stream as the write tags it. clean_and_remux's method_tag_language=bcp47 writes the region into the tag of an mkv, which
+    // every later write then copies.
+    const languageRegionLost = (s) => {
+        const tag = String(s?.tags?.language || '').trim();
+        const mi = String(mediaInfoText(mediaInfoFor(s)?.Language) || '').trim();
+        if (!tag || /[-_.]/.test(tag) || !/^[A-Za-z]{2,3}-/.test(mi)) return '';
+        try {
+            const [base] = Intl.getCanonicalLocales(tag);
+            const [full] = Intl.getCanonicalLocales(mi);
+            return base !== 'und' && full.startsWith(`${base}-`) ? full : '';
+        } catch (e) { return ''; }
+    };
+    // One line per stream in `streams` (each as the write tags it) whose region the write loses: `tag` names the setting behind it, and `fix` what keeps
+    // it - by default clean_and_remux's restatement, on a Matroska write.
+    const regionLossLines = (container, streams, tag = '', fix = isMatroskaFamily(container)
+        ? '; clean_and_remux run first with method_tag_language=bcp47 keeps it' : '') => (streams || []).map((s) => {
+        const region = languageRegionLost(s);
+        const why = isMp4Family(container) ? `.${String(container).toLowerCase()} stores only a 3-letter code` : 'ffmpeg writes only the language code';
+        return !region ? '' : `☒${streamTag(s.index)}${tag} The ${codecTypeOf(s)} language's region (${logSafe(region, 32)}) is lost - ${why}, so it reads`
+            + ` back as ${logSafe(String(s.tags.language).trim(), 16)}${fix}\n`;
+    }).join('');
+    // -=-=-= chapterLossLine [all five] =-=-=-
+    // What a write loses of a Matroska file's chapters, '' when nothing: ffmpeg reads Matroska chapters as one flat list and writes them back as one edition,
+    // one name per chapter, every chapter language und. Its demuxer reads the editions in turn and keeps a chapter only while the latest start it kept is
+    // still 0:00 or the chapter starts after it, so a later edition loses each chapter starting no later than one before it - usually every one up to the
+    // first edition's last start - and an ordered edition one listed after a later-starting one, with its play order. A chapter named in several languages
+    // keeps only its last name, and a nested chapter is dropped and a hidden one shown (mkvmerge 104 files through every plugin's write, jellyfin-ffmpeg
+    // 8.1.2, 2026-12-05 and -06). Tdarr's scan runs ffprobe without -show_chapters, so the reading is mediaInfo's: a Menu track per edition, its chapters
+    // keyed by start time in edition order, each name led by its language ('en:Opening - fr:Ouverture'), an und one by none. mediaInfo lists a nested or
+    // hidden chapter like any other, so neither is said.
+    const chapterLossLine = () => {
+        if (!isMatroskaFamily(file?.container)) return '';
+        const LANG = /^[a-z]{2,3}(?:-[A-Za-z0-9]{2,8})*:/;
+        const ZERO = '_00_00_00_000';
+        const editions = (file?.mediaInfo?.track || []).filter((t) => t['@type'] === 'Menu')
+            .map((t) => Object.entries(t.extra || {}).filter(([k]) => /^_\d\d_\d\d_\d\d_\d{3}$/.test(k)).map(([k, v]) => [k, String(v)]))
+            .filter((e) => e.length);
+        // Each name's per-language parts, read only from an edition whose every name leads with a language, as mediaInfo writes them: a title that merely
+        // looks like one ('act: one') is no language.
+        const parts = editions.map((e) => (e.every(([, v]) => LANG.test(v)) ? e.map(([, v]) => v.split(' - ').filter((p) => LANG.test(p))) : []));
+        const langs = [...new Set(parts.flat(2).map((p) => p.slice(0, p.indexOf(':'))))];
+        // The demuxer's test (above) over every edition's chapters in turn: how many it drops.
+        let latest = ZERO;
+        let dropped = 0;
+        for (const [k] of editions.flat()) {
+            if (latest === ZERO || k > latest) latest = k;
+            else dropped += 1;
+        }
+        const lost = [editions.length > 1 ? `the ${editions.length} editions merge into one list` : '',
+            dropped ? `${dropped} chapter${dropped > 1 ? 's' : ''} starting no later than an earlier-listed one ${dropped > 1 ? 'are' : 'is'} dropped` : '',
+            parts.some((e) => e.some((p) => p.length > 1)) ? 'a chapter named in several languages keeps only its last name' : '',
+            langs.length ? `the chapter language (${logSafe(langs.join(', '), 64)}) becomes und` : ''].filter(Boolean);
+        return lost.length ? `☒Chapters: ${lost.join('; ')} - ffmpeg writes one flat chapter list\n` : '';
+    };
+    // -=-=-= MKV_TAG_LEVELS (+ tagLevelLossLine) [all five] =-=-=-
+    // The Matroska TargetType names. ffprobe reads a global tag set at a named level as '<LEVEL>/<NAME>' (EPISODE/TITLE), and ffmpeg writes it back as an
+    // untargeted tag of that literal name, so nothing reads it as the episode's title any more and mediaInfo's Title goes (mkvmerge 104 files through every
+    // plugin's write, jellyfin-ffmpeg 8.1.2, 2026-12-05). A tag already written that way reads the same from ffprobe, but mediaInfo lists it as an extra
+    // named <LEVEL>_<NAME>, so only a real level is said. ENCODER, the muxer's name, which ffmpeg rewrites anyway, is left out. Levels set by number alone
+    // collide in the demuxer before any write, so no probe shows them.
+    const MKV_TAG_LEVELS = ['COLLECTION', 'EDITION', 'ISSUE', 'VOLUME', 'OPUS', 'SEASON', 'SEQUENCE', 'ALBUM', 'OPERA', 'CONCERT', 'MOVIE', 'EPISODE',
+        'PART', 'SESSION', 'TRACK', 'SONG', 'CHAPTER', 'SUBTRACK', 'MOVEMENT', 'SCENE', 'SHOT'];
+    // The line for a write of a Matroska file into Matroska that flattens them, '' when it flattens none (an mp4 write's tag plan says what it drops).
+    const tagLevelLossLine = (container) => {
+        if (!isMatroskaFamily(file?.container) || !isMatroskaFamily(container)) return '';
+        const extra = ((file?.mediaInfo?.track || []).find((t) => t['@type'] === 'General') || {}).extra || {};
+        const keys = Object.keys(file?.ffProbeData?.format?.tags || {}).filter((k) => {
+            const m = /^([A-Z]+)\/(.+)$/.exec(k);
+            return !!m && MKV_TAG_LEVELS.includes(m[1]) && m[2].toUpperCase() !== 'ENCODER' && !Object.prototype.hasOwnProperty.call(extra, `${m[1]}_${m[2]}`);
+        });
+        return keys.length ? `☒Matroska tag levels are lost - ${logSafe(keys.join(', '), 200)} become untargeted tags of those names (ffmpeg writes no`
+            + ' tag level)\n' : '';
+    };
+    // -=-=-= TS_FAMILY_EXTS (+ tsServices, tsServiceArgs, tsServiceLossLine) [all five] =-=-=-
+    // An MPEG-TS programme's broadcast service name and provider (its SDT), which mediaInfo reads into a Menu track - Tdarr's scan runs ffprobe without
+    // -show_programs. ffmpeg's TS muxer writes every stream into one service it names Service01, from FFmpeg, unless the output carries service_name and
+    // service_provider tags, and Matroska and mp4 hold no programme at all (jellyfin-ffmpeg 8.1.2, 2026-12-05). So a write into the MPEG-TS family restates
+    // the name of a file with one named service, and any other write of a named one says what is lost. ffmpeg's own Service01 / FFmpeg is no name to keep.
+    const TS_FAMILY_EXTS = ['ts', 'm2ts', 'mts', 'm2t', 'tp', 'trp', 'tod'];
+    const tsServices = () => (file?.mediaInfo?.track || []).filter((t) => t['@type'] === 'Menu' && String(t.ServiceName || '').trim()
+        && !(/^Service\d+$/.test(String(t.ServiceName).trim()) && String(t.ServiceProvider || '').trim() === 'FFmpeg'))
+        .map((t) => ({ name: String(t.ServiceName).trim(), provider: String(t.ServiceProvider || '').trim() }));
+    // The -metadata a write into `container` restates the one service with, '' when there is nothing to restate.
+    const tsServiceArgs = (container) => {
+        const sv = TS_FAMILY_EXTS.includes(String(container || '').toLowerCase()) ? tsServices() : [];
+        return sv.length !== 1 ? '' : ` -metadata "service_name=${escMeta(sv[0].name)}"${sv[0].provider
+            ? ` -metadata "service_provider=${escMeta(sv[0].provider)}"` : ''}`;
+    };
+    // The line for a write into `container` that loses the service names, '' when it keeps them or the file names none.
+    const tsServiceLossLine = (container) => {
+        const sv = tsServices();
+        const tsOut = TS_FAMILY_EXTS.includes(String(container || '').toLowerCase());
+        if (!sv.length || (tsOut && sv.length === 1)) return '';
+        const named = sv.map((v) => `"${logSafe(v.name, 64)}"${v.provider ? ` (${logSafe(v.provider, 64)})` : ''}`).join(', ');
+        return tsOut ? `☒The ${sv.length} broadcast services ${named} become one, which ffmpeg names Service01\n`
+            : `☒The broadcast service name ${named} is lost - .${String(container).toLowerCase()} holds no programme\n`;
+    };
     // ===== END SHARED: stream / language / preset helpers =====
     // ===== SHARED [audio_clean, clean_and_remux, stream_ordering, sub_worker, video_clean]: unnamed subtitle codec =====
     // -=-=-= UNNAMED_CODECS / unnamedSub  [all five] =-=-=-
@@ -3031,8 +3180,6 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         return skip(mkaCoverArtSkipLine);
     }
     if (outputMuxerArg(dstContainer) === null) return skip(noMuxerSkipLine(dstContainer));   // an extension no muxer writes back (outputMuxerArg)
-    const copyRefused = copyRefusedSkipLine(dstContainer, file.ffProbeData?.streams);
-    if (copyRefused) return skip(copyRefused);   // a video codec the container refuses even on a copy (CONTAINER_REFUSES_COPY)
 
     // #region SHARED helpers (1 section: recovered marker vocabulary)
     // ===== SHARED [clean_and_remux, stream_ordering, video_clean]: recovered marker vocabulary =====
@@ -3494,15 +3641,18 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         // .3gp and .3g2 store it too, both ways (measured on jellyfin-ffmpeg 8.1.2, 2026-12-02).
         const canPersistDefault = isMatroskaFamily(dstContainer) || isMp4Family(dstContainer) || ['3gp', '3g2'].includes(dstContainer);
 
-        // Two kinds of stream are left out of the map, so outIdx - the output position the per-stream -metadata writes key on - counts only the streams
+        // Three kinds of stream are left out of the map, so outIdx - the output position the per-stream -metadata writes key on - counts only the streams
         // actually mapped: a stream the container cannot copy (mp4UncopyableStreams: one ffmpeg cannot identify at all, in any container, or a data track the
-        // mp4 family cannot carry), and every Matroska cover (matroskaCovers: attached again from a staged copy, or dropped, after the skip test - a cover that
-        // cannot be staged is mapped as a track after everything, so no outIdx moves). Neither forces a remux on its own: the order test reads only the mapped
-        // streams, so a cover's place is never work, and an uncopyable stream is dropped only from a remux some other change already called for. The
-        // -disposition:a: writes key on the audio-relative audioIndex instead, which no such stream can move: none is ever an audio stream.
+        // mp4 family cannot carry), every Matroska cover (matroskaCovers: attached again from a staged copy, or dropped, after the skip test - a cover that
+        // cannot be staged is mapped as a track after everything, so no outIdx moves), and a .webm's attachments. None forces a remux on its own: the order
+        // test reads only the mapped streams, so a cover's place is never work, and an uncopyable stream or attachment is dropped only from a remux some other
+        // change already called for. The -disposition:a: writes key on the audio-relative audioIndex instead, which no such stream can move: none is ever an
+        // audio stream.
         const uncopyable = mp4UncopyableStreams(dstContainer, file.ffProbeData.streams);
         const mkvCoverStreams = matroskaCovers(dstContainer, file.ffProbeData.streams);
-        const leftOutOfMap = (r) => [...uncopyable, ...mkvCoverStreams].some((s) => s.index === r.index);
+        // A .webm stores no attachment (webmAttachmentLossLines), so one is never mapped, and never a reason to remux.
+        const webmAttachments = dstContainer === 'webm' ? file.ffProbeData.streams.filter((s) => codecTypeOf(s) === 'attachment') : [];
+        const leftOutOfMap = (r) => [...uncopyable, ...mkvCoverStreams, ...webmAttachments].some((s) => s.index === r.index);
         // Into the mp4 family a cover's place is not this plugin's to set: the muxer stores it as a covr atom, which the next pass reads after every track
         // wherever it was mapped (isMp4Cover). So it is mapped last, where it will be read, and the order test passes over it - a file whose only disorder
         // is its cover is in order, and nothing is remuxed only to move one.
@@ -3616,6 +3766,10 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         // ====== DECIDE + REPORT ======
 
         if (!orderChanged && dispositionArgs === '' && !backLoaded && junkArgs === '') return skip('☑Streams already in desired order\n');
+        // A video codec the container refuses even on a copy (CONTAINER_REFUSES_COPY) stops every write, so it is said ahead of the holds below, and only now
+        // that the pass has work.
+        const copyRefused = copyRefusedSkipLine(dstContainer, file.ffProbeData.streams);
+        if (copyRefused) return skip(copyRefused);
         // Keeps a sibling's awk_* marker under use_metadata_tags (mp4TagPlan).
         const tagPlan = mp4TagPlan(dstContainer, file.ffProbeData.format?.tags, globalWrites);
         // A remux whose only work is front-loading the moov or clearing junk tags is not worth the Dolby Vision record (dvHeld) or the cover art it would
@@ -3723,7 +3877,8 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         response.preset = `<io>${ffmpegMap} -c copy${capt.args}${autoDefaultPin}${junkArgs}${movLangRespellArgs(dstContainer, outStreams)}`
             + `${strictArg}`
             + `${mp4TimecodeArgs(dstContainer, outStreams)}${dvCopyFourccArgs(dstContainer, outStreams)}${colourRestateArgs(outStreams)}`
-            + `${mp4NameCarryArgs(dstContainer, outStreams)}${matroskaCoverArgs(staged.kept)}${globalOutputOpt}`
+            + `${mp4NameCarryArgs(dstContainer, outStreams)}${matroskaCoverArgs(staged.kept)}${creationTimeArg()}${tsServiceArgs(dstContainer)}`
+            + `${globalOutputOpt}`
             + `${mp4MovflagsArg(dstContainer, tagPlan, faststartOn)}${outputMuxerArg(dstContainer)}`;
         const mapped = file.ffProbeData.streams.filter((s) => !uncopyable.includes(s) && !staged.leaveOut.includes(s));
         response.infoLog += mp4UncopyableLog(dstContainer, uncopyable, mapped) + matroskaCoverLog(staged)
@@ -3731,7 +3886,9 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
                 + ' other track - cover art is never sorted among the real video\n').join('')
             + mp4TagPlanLog(tagPlan, dstContainer, mapped) + mp4TimecodeLog(dstContainer, outStreams)
             + dvCopyLossLine(dstContainer, mapped) + movDvLossLine(dstContainer, mapped) + roleLossLine(dstContainer, mapped)
-            + poseLossLine(dstContainer, mapped) + stereoLossLine(dstContainer, mapped) + mkvCllLossLine(mapped) + copyUnnamedLines(dstContainer, mapped);
+            + poseLossLine(dstContainer, mapped) + stereoLossLine(dstContainer, mapped) + mkvCllLossLine(mapped) + copyUnnamedLines(dstContainer, mapped)
+            + webmAttachmentLossLines(dstContainer, webmAttachments) + coverFlagLossLines(dstContainer, mapped) + mebxLossLines(dstContainer, mapped)
+            + regionLossLines(dstContainer, mapped) + chapterLossLine() + tagLevelLossLine(dstContainer) + tsServiceLossLine(dstContainer);
         const goneData = mp4LostData(uncopyable, mapped);
         const coversLost = mp4CoversLost(tagPlan, dstContainer, mapped);
         // A kept covr cover the source reports ahead of a track - a udta written before the tracks - is read back after every one once remuxed.
@@ -3740,7 +3897,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
             .map((r) => `☐${streamTag(r.index)} Cover art goes after every track - the .${dstContainer} muxer stores it as a cover atom, read back`
                 + ' after them\n')
             .join('');
-        const hiddenFromSummary = new Set([...goneData, ...coversLost, ...mkvCoverStreams].map((s) => s.index));
+        const hiddenFromSummary = new Set([...goneData, ...coversLost, ...mkvCoverStreams, ...webmAttachments].map((s) => s.index));
         // a track the muxer rebuilds or creates lands after every mapped one, where the muxer writes it, and a kept cover after those (mp4RebuiltLast); the
         // flags are the ones the output is read back with (readBackDispositions), and this preset's own -disposition writes turn ffmpeg's default rule off
         const created = mp4CreatedTracks(dstContainer, outStreams);
@@ -3753,8 +3910,8 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
             capt.restated);
         const carried = mp4NameCarryView(dstContainer, outStreams);   // a name the carry moves into the handler alone reads back as that handler
         const outList = outRows.map((r) => carried(r.stream)).concat(staged.kept.map(keptCoverStream));
-        response.infoLog += `☑Expected results: ${outList.map((st) => summariseStream(movLangReadBack(dstContainer, dvCopyReadBack(dstContainer, st))))
-            .join('')}\n`;
+        response.infoLog += `☑Expected results: ${outList.map((st) => summariseStream(dvbUnnamedReadBack(dstContainer, movLangReadBack(dstContainer,
+            dvCopyReadBack(dstContainer, st))))).join('')}\n`;
 
         return response;
         // ====== END PRESET ASSEMBLY ======
