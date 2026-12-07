@@ -39,7 +39,7 @@ const details = () => ({
                      -No probe Tdarr runs can see four things every ffmpeg remux loses, so no log line names them: a Matroska track its author
                          disabled comes back enabled, a nested chapter is dropped and a hidden one shown, an ordered edition loses its ordered flag and
                          plays as a plain chapter list, and tags set at several Matroska levels with no level name collapse into one.\n\n`,
-    Version: '4.999.119',
+    Version: '4.999.120',
     Tags: 'pre-processing,ffmpeg,configurable',
     Inputs: [
         {
@@ -4239,7 +4239,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         for (const s of streams) {
             const type = codecTypeOf(s);
             if (!['audio', 'video'].includes(type) || (type === 'video' && isCoverArt(s))) continue;
-            if (refusedBy('mp4', s) && !refusedBy('mkv', s)) out.push({ index: s.index, what: codecNameOf(s), refused: true });
+            if (refusedBy('mp4', s) && !refusedBy('mkv', s)) out.push({ index: s.index, what: unmuxableName(s), refused: true });
             if (type === 'audio') continue;
             const layout = stereoLayoutOf(s);
             if (layout) out.push({ index: s.index, what: `the video's stereo 3D layout (${logSafe(layout)})` });
@@ -4367,7 +4367,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
             '[method_unmuxable=mkv_fallback]': 'set method_unmuxable=drop to keep the file in mp4 without the stream mp4 cannot store' };
         if (guardLosses.length && guardContainerLoss === 'enabled') {
             const refused = [...new Set(streams.filter((s) => ['audio', 'video'].includes(codecTypeOf(s)) && refusedBy(other, s) && !refusedBy(chosen, s))
-                .map(codecNameOf))];
+                .map(unmuxableName))];
             const otherLosses = refused.length ? [] : containerLosses(other);
             if (refused.length || otherLosses.length) {
                 failFile(`${lossLead(guardLosses)}${GUARD_ON} ${chosen} cannot store ${lossList(guardLosses)}, and ${other} cannot store`

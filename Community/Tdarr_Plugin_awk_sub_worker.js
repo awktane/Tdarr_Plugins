@@ -48,7 +48,7 @@ const details = () => ({
                 beside the source, where the output never sees them.\n\nNo probe Tdarr runs can see four things every ffmpeg remux loses, so no log line
                 names them: a Matroska track its author disabled comes back enabled, a nested chapter is dropped and a hidden one shown, an ordered edition
                 loses its ordered flag and plays as a plain chapter list, and tags set at several Matroska levels with no level name collapse into one.`,
-    Version: '3.999.149',
+    Version: '3.999.150',
     Tags: 'pre-processing,post-processing,ffmpeg,subtitle only,configurable',
     Inputs: [
         {
@@ -5799,11 +5799,17 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     // renamed or imported, so a pass with nothing to do logs its own line. Only the caption plan runs ahead of it: its probe, which decides whether there is
     // a read at all, and its removal of the empty caption sidecars an interrupted read left, which a media server would otherwise list. A pass that places
     // its sidecars through the file API (placeViaApi) puts them in the library without writing the video, so it meets the check at its write instead
-    // (commitWithExpected) and still places them; post-processing writes nothing. apiWriteSkips is that skip known up front, so such a pass says no
-    // removal or loss its write does not make.
+    // (commitWithExpected) and still places its subtitles' sidecars; post-processing writes nothing. apiWriteSkips is that skip known up front, so such a
+    // pass says no removal or loss its write does not make.
     const copyRefused = isPostProcessing ? '' : copyRefusedSkipLine(dstContainer, streams);
     const copyStop = isPostProcessing || placeViaApi() ? '' : copyRefused || copyLostSkipLine(dstContainer, streams);
     const apiWriteSkips = !isPostProcessing && placeViaApi() && !!(copyRefused || copyLostSkipLine(dstContainer, streams));
+    // Whether this pass holds its caption read back, and promises none: on the mapped route wherever the write skips (copyStop), ahead of the read; on the
+    // file API, whose read runs in-plugin, where the write skips (apiWriteSkips) on a container that records the read's memo (a refused .webm or .mov).
+    // Placed there, the caption sidecars would stand in the library with no read on record, so after the remux the refusal asks for no pass reads the
+    // captions again and none removes them from the video; held back, the remuxed file's pass reads, records and removes them. A container that records no
+    // read (a .ts) gives a later pass nothing more to go on, so there the file API still reads and places the sidecars.
+    const ccNoRead = !!copyStop || (apiWriteSkips && canRecord);
     // ====== END GUARDS + INPUT VALIDATION ======
 
     // ====== POST-PROCESSING: remove sidecars now that the import is ACCEPTED ======
@@ -6529,6 +6535,9 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
                     return { plan: { job: null, untrusted: true, note: `☒[embedded_cc=enabled] ${name} holds captions, but ${cause}, and this node could not`
                         + ' check the video for captions - leaving it, and the captions in the video\n' } };
                 }
+                // A pass that reads no captions (ccNoRead) leaves it where it is - moved aside, it would be gone from the library until a pass that can read
+                // them runs - and keeps the read as this file's work, which the copy checks then skip.
+                if (ccNoRead) return { plan: { job: { fields: [1, 2] }, note: '' } };
                 const prev = prevNameOf(name, sha8(text));
                 try { fs.renameSync(full, libPathOf(prev)); } catch (e) {
                     return { plan: { job: null, untrusted: true, note: `☒[embedded_cc=enabled] ${name} holds captions, but ${cause}, and could not be moved`
@@ -6560,10 +6569,8 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
             if (finished || (!canRecord && (!unlinked || !isOriginalPath(String(file._id || file.file)) || besideText()))) {
                 return { state: 'empty', field, name, unlinked };
             }
-            // A file whose write-back would refuse or lose a stream (copyStop) is left untouched further on, so this pass reads nothing and the line
-            // promises no read.
             return { leftoverNote: `☒[embedded_cc=enabled] Removed an empty ${name} that no finished read stands behind (an interrupted pass?)`
-                + `${copyStop ? '' : ' - reading the captions again'}\n` };
+                + `${ccNoRead ? '' : ' - reading the captions again'}\n` };
         };
         const ccPlan = (() => {
             if (ccMode !== 'enabled') return { job: null, note: '' };
@@ -6652,8 +6659,8 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
                         note: `${decline}☒[embedded_cc=enabled] The second caption field cannot be read on this pass (see the line above) - keeping the`
                             + ' captions in the video\n' };
                 }
-                return { job: { fields: [2] }, note: `${found ? found.leftoverNote : ''}☐${streamTag(ccVideo.index)}[embedded_cc=enabled] The second caption`
-                    + ` field has not been read on this file - reading it to ${ccName2} before the captions can be removed from the video\n` };
+                return { job: { fields: [2] }, note: `${found?.leftoverNote || ''}${ccNoRead ? '' : `☐${streamTag(ccVideo.index)}[embedded_cc=enabled] The`
+                    + ` second caption field has not been read on this file - reading it to ${ccName2} before the captions can be removed from the video\n`}` };
             }
             // An EMPTY field-2 sidecar is cleared once field 2's read is on record, ahead of the returns below: the field-2 read above can leave one behind
             // them, and a media server would offer it, or the import mux it in, as an empty subtitle.
@@ -6755,7 +6762,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
                 // empty field included (stripOwed), since an empty read leaves the next pass nothing to judge.
                 const reread = owed && !ccStripRefusal() ? [1, 2].find((f) => !judged.some((s) => s.field === f)
                     && (f === 1 ? !canRecord || ccHas(CC_TOKENS.decoded) || ccHas(CC_TOKENS.decoded2) : !canRecord)) : 0;
-                if (reread) return { job: { fields: [reread] }, stripOwed: placeViaApi(), note: `${notes}${rereadNote(reread, out)}` };
+                if (reread) return { job: { fields: [reread] }, stripOwed: placeViaApi(), note: `${notes}${ccNoRead ? '' : rereadNote(reread, out)}` };
                 // A write the copy checks skip (copyStop, apiWriteSkips) removes nothing, so its line says no removal; stripOwed still takes it to that skip.
                 const now = owed && !copyStop && !apiWriteSkips && ccStripReady() && !ccStripRefusal();
                 return { job: null, stripOwed: owed, owe1, note: `${notes}${judged.filter((s) => s.state === 'empty').map(emptyLine).join('')}${out.length
@@ -6778,8 +6785,8 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
                     + ` - ${what}${recorded ? ' and recorded it so no later pass re-reads it' : ccMemoTail()}\n` };
             }
             // An empty field with no verdict beside it (the other field's sidecar is gone) is read again with the other.
-            notes += judged.map((s) => `☒[embedded_cc=enabled] Removed the empty ${s.name}, but the other caption field's sidecar is missing - reading the`
-                + ' captions again\n').join('');
+            notes += judged.map((s) => `☒[embedded_cc=enabled] Removed the empty ${s.name}, but the other caption field's sidecar is missing${ccNoRead
+                ? '' : ' - reading the captions again'}\n`).join('');
             // Nothing memoised, so pay for the cheap check. Only `true` from the library scan is information - it reports false both for a file with no
             // captions and for one its scanner could not parse - so a false still goes to the probe, and an 'unknown' probe leaves the file alone.
             if (file.hasClosedCaptions !== true) {
@@ -7410,8 +7417,9 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
             // set: the decode ran and found no caption text, which is worth recording so no later pass repeats it - read as a set membership, never sniffed
             // out of the failure prose. Both fields empty is the `none` verdict. The read is known to have finished (it ran in-plugin, synchronously), so it is
             // recorded as the direct-write route records it - without the memo, every later pass would see the sidecar through a read-only mount as an
-            // interrupted read's prefix it cannot remove. With remove_source off this costs one tag-only mux on this pass; the file then settles.
-            if (ccPlan.job && placeViaApi()) {
+            // interrupted read's prefix it cannot remove. With remove_source off this costs one tag-only mux on this pass; the file then settles. A pass whose
+            // write skips holds the read back where the memo would be recorded (ccNoRead).
+            if (ccPlan.job && placeViaApi() && !ccNoRead) {
                 const res = ccReadViaApi(ccPlan.job.fields);
                 response.infoLog += ccApiLines(res, ' - keeping them in the video so a later pass can retry');
                 if (res.failed && ccHas(CC_TOKENS.strip)) ccOwedReadStop();
@@ -7501,6 +7509,8 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
                         : `No subtitle could be extracted - ${blank || unsure ? 'the rest were' : 'every eligible subtitle was'} refused, see the reasons`
                             + ' above');
                 }
+                // A caption read held back (ccNoRead) is still this file's work, so the pass ends on the refusal that holds it back, which asks for the remux.
+                if (ccPlan.job && ccNoRead) return skip(copyRefused);
                 // The tag reports the value IN EFFECT, which is not always false here: a caption read never enters removedIndices, so a run that placed only
                 // captions and could neither strip them nor record the request reaches this line with removal ON - one line under the ☒ that says why.
                 if (wrote) return skip(`☑[remove_source=${removeSource}] Sidecars placed in the library - nothing left to remux\n`);
@@ -7546,8 +7556,9 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         // each such exit spends one tag-only mux on the memo instead of skipping; the next pass reads nothing and settles.
         const endImport = (msg) => {
             if (!ccApiRead.length) return skip(msg);
-            response.infoLog += `${msg}☐[embedded_cc=enabled] Recording the finished caption read so no later pass takes the sidecar for an interrupted one\n`;
-            return commitWithExpected(`-map 0 -c copy${ccTagArg(...ccApiRead)}`, streams);
+            response.infoLog += msg;
+            return commitWithExpected(`-map 0 -c copy${ccTagArg(...ccApiRead)}`, streams, undefined,
+                '☐[embedded_cc=enabled] Recording the finished caption read so no later pass takes the sidecar for an interrupted one\n');
         };
         // On a writable library view captions reach a subtitle TRACK over two passes, and that is a reuse decision rather than a compromise: this pass only
         // reads them out to hidden staging sidecars, and the next runs those files through the ordinary import path, which already verifies content, collapses
@@ -7561,12 +7572,12 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
                 + ' tracks\n';
             return commitWithExpected(`${ccPresetInputs(fields, ccVideo.index)}${ccPresetOutputs(fields)} -map 0 -c copy${readMemo}`, streams);
         };
-        // A file whose write-back would refuse or lose a stream (copyStop) gets no caption read: the sidecar scan below decides - sidecars waiting to be
-        // imported skip a refused video and fail a lost stream, as every import a marker-hostile container refuses does, and with none the file is skipped.
-        if (ccPlan.job && !placeViaApi() && !copyStop) return ccReadPass(ccPlan.job.fields);
+        // A pass whose write skips gets no caption read (ccNoRead): the sidecar scan below decides - sidecars waiting to be imported skip a refused video and
+        // fail a lost stream, as every import a marker-hostile container refuses does, and with none the file is skipped.
+        if (ccPlan.job && !placeViaApi() && !ccNoRead) return ccReadPass(ccPlan.job.fields);
         // With no writable library view to aim an extra ffmpeg output at, the same read runs in-plugin, one field per call, and uploads through the file API -
         // and then falls THROUGH into the import below rather than returning, because the sidecars are in the library now and this pass can still mux them.
-        if (ccPlan.job && !copyStop) {
+        if (ccPlan.job && !ccNoRead) {
             const res = ccReadViaApi(ccPlan.job.fields);
             response.infoLog += ccApiLines(res, '');
             if (res.failed && ccHas(CC_TOKENS.strip)) ccOwedReadStop();
@@ -7889,8 +7900,8 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         // sidecar, and this is the one route to it that has none - a library with no sidecars at all, or a round trip that has already finished and cleaned
         // up after itself, would otherwise never have its duplicates collapsed.
         if (!found.length) {
-            // The caption read held back above for a copy the write-back would lose is this pass's work, so the file is left untouched with that line.
-            if (ccPlan.job && copyStop) return skip(copyStop);
+            // The caption read held back above (ccNoRead) is this pass's work, so the file is left untouched with the line that holds it back.
+            if (ccPlan.job && ccNoRead) return skip(copyStop || copyRefused);
             // On a held pass (ccHold) the caption sidecars are there, only waiting, so the line speaks of the others.
             if (!removedIndices.size) {
                 response.infoLog += dupes.log;

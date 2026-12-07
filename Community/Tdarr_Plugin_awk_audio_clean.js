@@ -18,7 +18,7 @@ const details = () => ({
                   No probe Tdarr runs can see four things every ffmpeg remux loses, so no log line names them: a Matroska track its author disabled comes
                   back enabled, a nested chapter is dropped and a hidden one shown, an ordered edition loses its ordered flag and plays as a plain chapter
                   list, and tags set at several Matroska levels with no level name collapse into one.`,
-    Version: '4.999.125',
+    Version: '4.999.126',
     Tags: 'pre-processing,ffmpeg,audio_only,configurable',
     Inputs: [
         {
@@ -3876,6 +3876,10 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     // marker-hostile branch. The response.container default above deliberately keeps the RAW value: that string becomes the output file's extension, and
     // lowercasing it there would rename the file rather than answer a question about it.
     const dstContainer = String(file.container || '').toLowerCase().trim();
+    // The skip for a video codec this container refuses even on a copy (CONTAINER_REFUSES_COPY), '' when it takes the copy. No write gets past it, so each
+    // decision that can only lead to a write gives way to it and the pass ends on this line at the write: the duplicate -error abort (abortRefused), a
+    // container wall's codec advice (wallSkip), the unnamed-subtitle stop and the loudness analysis.
+    const copyRefused = copyRefusedSkipLine(dstContainer, file.ffProbeData.streams);
     // Does codec_force's scope cover a track of this shape? ('6below' takes every stereo track plus any surround track up to 6ch; 'all' drops that 6ch bound.)
     // ONE predicate for every place that consults the setting, because they ask DIFFERENT questions of it: the FORCE CODEC block asks "is a re-encode worth
     // spending on this track?", while loudnorm's leftovers loop - which only runs once a re-encode is already happening for the gain correction - asks "since
@@ -3912,7 +3916,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         const held = adds && dstContainer === 'flv' ? [] : ['aac', 'ac3', 'eac3', 'opus'].filter((c) => !containerRefusesAudio(c));
         return `${held.length ? `set ${setting} to ${held.join(' or ')}, or ` : ''}${REMUX_WAY}`;
     };
-    let walledOps = 0;   // tracks a wall stood an operation down for, so a run left with nothing to write says why rather than claiming all was well
+    let walledOps = 0;   // operations a wall or the copy refusal stood down, so a run left with nothing to write says why rather than claiming all was well
     // ====== END CONTAINER AUDIO WALLS ======
 
     let extraArguments = '';
@@ -3930,10 +3934,17 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     const failWithBuffers = (msg) => { flushBuffers(); failFile(msg); };
     // A write copies every subtitle, and a copy of one ffmpeg cannot name fails it wherever this container refuses one (unnamedSubsRefused), so a run that
     // will write stops instead, its decisions flushed and nothing written: before a loudness analysis wherever the write is already certain
-    // (buildLoudnormFilter, the leftovers loop), else at the preset build. A run with nothing to write skips as before.
+    // (buildLoudnormFilter, the leftovers loop), else at the preset build. A run with nothing to write skips as before, and so does one whose write the
+    // copy refusal skips (copyRefused).
     const stopOnUnnamedSubs = () => {
         const unnamed = unnamedSubsRefused(dstContainer, file.ffProbeData.streams);
-        if (unnamed.length) failWithBuffers(unnamedSubStop(unnamed, dstContainer));
+        if (unnamed.length && !copyRefused) failWithBuffers(unnamedSubStop(unnamed, dstContainer));
+    };
+    // A container wall's line, counted in walledOps. It offers a codec or a remux that lets the write through; where the copy refusal skips the write no
+    // codec does, so there the line is left out and the pass ends on that refusal.
+    const wallSkip = (line) => {
+        if (!copyRefused) skipDone += line;
+        walledOps += 1;
     };
 
     // The one condition three separate features have to give up on - resolveChannels found nothing usable in ffprobe, mediaInfo OR the channel layout. One
@@ -4316,9 +4327,8 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         const methodDeduplicateErrorMode = methodDeduplicate === 'multi-stereo-error' || methodDeduplicate === 'channel-error';
         const methodDeduplicateGroupBy = methodDeduplicateErrorMode ? methodDeduplicate.replace(/-error$/, '') : methodDeduplicate;
         const removedIndices = new Set();
-        // A video codec the container refuses even on a copy (CONTAINER_REFUSES_COPY) takes no write that could resolve a duplicate, so there the -error
-        // abort gives way to that skip (abortRefused), met once the grouping ends; the write and a pass a container wall stood down meet it too (below).
-        const copyRefused = copyRefusedSkipLine(dstContainer, file.ffProbeData.streams);
+        // On a container that refuses the video's copy (copyRefused) no write could resolve a duplicate, so the -error abort gives way to that skip
+        // (abortRefused), met once the grouping ends.
         let abortRefused = false;
         if (methodDeduplicateGroupBy === 'channel' || methodDeduplicateGroupBy === 'multi-stereo') {
             const seen = new Map();
@@ -4946,6 +4956,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         // 8-channel analysis peaks at 212-221 MB and a batch of eight at 1.5 GB.
         const LOUDNORM_BATCH_MAX = 8;
         const prefetchLoudness = (srcAudioIdxs, preset) => {
+            if (copyRefused) return;   // nothing is measured for a write the copy refusal skips (buildLoudnormFilter)
             for (let at = 0; srcAudioIdxs.length - at >= 2; at += LOUDNORM_BATCH_MAX) {
                 const batch = srcAudioIdxs.slice(at, at + LOUDNORM_BATCH_MAX);
                 const args = ['-nostats', '-hide_banner', '-i', file.file];
@@ -5002,6 +5013,12 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         // (loudnormTagPersists) a leftover's analysis writes in every outcome but one - a declined correction whose trim check could not run - so there the
         // write is taken as certain too, that one case included, and a run that cannot be written stops before the analysis (stopOnUnnamedSubs).
         const buildLoudnormFilter = (streamIndex, srcAudioIdx, preFilter, preset, recordDecline = false, decides = false) => {
+            // Where the copy refusal skips the write nothing is measured: the track stands down unchanged, so a run with nothing else to do ends on that
+            // refusal (walledOps).
+            if (copyRefused) {
+                walledOps += 1;
+                return { filter: preFilter, changed: false, measured: false };
+            }
             if (loudnormMeasureCount >= LOUDNORM_MAX_TRACKS) {
                 if (!loudnormCapWarned) {
                     response.infoLog += `☒[method_loudnorm=${methodLoudnorm}] More than ${LOUDNORM_MAX_TRACKS} audio tracks to normalize - measuring `
@@ -5624,8 +5641,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
             if (dstContainer !== 'flv' || !(appendedAudio.length || audioStreams.some((s) => !removedIndices.has(s.index)))) return false;
             const ways = guarded ? `, and the source is kept (${guardTriple()}); disable the guard keeping it to replace it in place, or ${REMUX_WAY}`
                 : `; ${REMUX_WAY}`;
-            skipDone += `☒${streamTag(srcStream.index)}${tag} ${what} - a .flv file cannot hold a second audio track${ways}\n`;
-            walledOps += 1;
+            wallSkip(`☒${streamTag(srcStream.index)}${tag} ${what} - a .flv file cannot hold a second audio track${ways}\n`);
             return true;
         };
         // appendSix and appendStereo build what differs - the title, encoder, fold and log line - for the downmix_to_six/_stereo 'add' branches AND the
@@ -5748,9 +5764,8 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
                 if (tierWanted && !(ffstreamChannels > 0)) {
                     skipDone += noChannelCountSkip(ffstream.index, tierTag, "can't tell whether it needs the stereo downmix");
                 } else if (tierWanted && ffstreamChannels > 2 && containerRefusesAudio(codecStereo)) {
-                    skipDone += `☒${streamTag(ffstream.index)}[${tierTag}][codec_stereo=${codecStereo}] Not downmixing to stereo - ${wallText(codecStereo)}; `
-                        + `left as ${ffstreamCodec} ${ffstreamChannels}ch - ${wallRemedy('codec_stereo')}\n`;
-                    walledOps += 1;
+                    wallSkip(`☒${streamTag(ffstream.index)}[${tierTag}][codec_stereo=${codecStereo}] Not downmixing to stereo - ${wallText(codecStereo)}; `
+                        + `left as ${ffstreamCodec} ${ffstreamChannels}ch - ${wallRemedy('codec_stereo')}\n`);
                 } else if (tierWanted && ffstreamChannels > 2 && layoutUnplaceable(ffstream)) {
                     skipDone += unplaceableSkip(ffstream, tierTag, 'Not downmixing to stereo');
                 } else if (tierWanted && stereoTierFolds(ffstream)) {
@@ -5777,10 +5792,9 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
                 const stereoTakesFlv = dstContainer === 'flv' && downmixToStereo === 'replace' && !hasStereoForLang(ffstreamRegionKey)
                     && !containerRefusesAudio(codecStereo);
                 if (sixWanted && containerRefusesAudio(codecSurround)) {
-                    skipDone += `☒${streamTag(ffstream.index)}[downmix_to_six=${downmixToSix}][codec_surround=${codecSurround}] Not making a 5.1 - `
+                    wallSkip(`☒${streamTag(ffstream.index)}[downmix_to_six=${downmixToSix}][codec_surround=${codecSurround}] Not making a 5.1 - `
                         + `${wallText(codecSurround)}; ${wallRemedy('codec_surround', downmixToSix === 'add' || stereoTakesFlv
-                            || guardBlocks(ffstream, codecSurround, 6, ffstreamChannels))}\n`;
-                    walledOps += 1;
+                            || guardBlocks(ffstream, codecSurround, 6, ffstreamChannels))}\n`);
                 } else if (sixWanted && layoutUnplaceable(ffstream)) {
                     skipDone += unplaceableSkip(ffstream, `downmix_to_six=${downmixToSix}`, 'Not making a 5.1');
                 } else if (sixWanted) {
@@ -5816,10 +5830,9 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
                 // dropping the stereo.
                 const stereoWanted = downmixToStereo !== 'disabled' && ffstreamChannels > 2 && !hasStereoForLang(ffstreamRegionKey);
                 if (stereoWanted && containerRefusesAudio(codecStereo)) {
-                    skipDone += `☒${streamTag(ffstream.index)}[downmix_to_stereo=${downmixToStereo}][codec_stereo=${codecStereo}] Not making a stereo - `
+                    wallSkip(`☒${streamTag(ffstream.index)}[downmix_to_stereo=${downmixToStereo}][codec_stereo=${codecStereo}] Not making a stereo - `
                         + `${wallText(codecStereo)}; ${wallRemedy('codec_stereo', downmixToStereo === 'add'
-                            || guardBlocks(ffstream, codecStereo, 2, ffstreamChannels))}\n`;
-                    walledOps += 1;
+                            || guardBlocks(ffstream, codecStereo, 2, ffstreamChannels))}\n`);
                 } else if (stereoWanted && layoutUnplaceable(ffstream)) {
                     skipDone += unplaceableSkip(ffstream, `downmix_to_stereo=${downmixToStereo}`, 'Not making a stereo');
                 } else if (stereoWanted) {
@@ -5880,9 +5893,8 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
                             + `${forceChannels}ch @ ${srcRateStr} exceeds the ${targetMaxCh}ch limit for ${targetCodecFamily}${sixWay}\n`;
                     } else if (shouldForce && containerRefusesAudio(targetCodec)) {
                         const codecSetting = isStereo ? 'codec_stereo' : 'codec_surround';
-                        skipDone += `☒${streamTag(ffstream.index)}[codec_force=${codecForce}][${codecSetting}=${targetCodec}] Not forcing `
-                            + `${targetCodecFamily} - ${wallText(targetCodec)}; left as ${ffstreamCodec} - ${wallRemedy(codecSetting)}\n`;
-                        walledOps += 1;
+                        wallSkip(`☒${streamTag(ffstream.index)}[codec_force=${codecForce}][${codecSetting}=${targetCodec}] Not forcing `
+                            + `${targetCodecFamily} - ${wallText(targetCodec)}; left as ${ffstreamCodec} - ${wallRemedy(codecSetting)}\n`);
                     } else if (shouldForce && (folds ? guardRefusesAnyEncode(ffstream)
                         : guardBlocks(ffstream, targetCodec, encodedChannels(targetCodec, ffstream, forceChannels), forceChannels))) {
                         // Guarded: forcing this codec would irreversibly lose detail the target can't hold - see the FORCE CODEC note above; an ac3/eac3
@@ -6110,9 +6122,8 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
                             + `${codecMaxCh(aacFamily(keepCodec))}ch limit for ${aacFamily(keepCodec)}\n`;
                     else if (containerRefusesAudio(keepCodec)) {
                         const remedy = keepCodec === configuredCodec ? ` - ${wallRemedy(isStereo ? 'codec_stereo' : 'codec_surround')}` : '';
-                        skipDone += `☒${streamTag(ffstream.index)}[method_loudnorm=${methodLoudnorm}] Not normalizing - ${wallText(keepCodec)}, the codec it `
-                            + `would be re-encoded to; left as ${ffstreamCodec}${remedy}\n`;
-                        walledOps += 1;
+                        wallSkip(`☒${streamTag(ffstream.index)}[method_loudnorm=${methodLoudnorm}] Not normalizing - ${wallText(keepCodec)}, the codec it `
+                            + `would be re-encoded to; left as ${ffstreamCodec}${remedy}\n`);
                     } else if (layoutRefusal(keepCodec, ffstream) && !guardBlocks(ffstream, keepCodec, channels, channels))
                         skipDone += `☒${streamTag(ffstream.index)}[method_loudnorm=${methodLoudnorm}] Not normalizing - the re-encode would be to `
                             + `${aacFamily(keepCodec)}, and ${layoutRefusal(keepCodec, ffstream)}; left as ${ffstreamCodec}\n`;
@@ -6159,8 +6170,8 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
                             // remix, suppress its correction for good; the 'f' stamp is trusted only on this route (loudnormStampSkips). A container that keeps
                             // no stamp pays one analysis per pass, and a trial when the fold is declined.
                             if (!two.changed) {
-                                // A correction its trial declined has said why already (buildLoudnormFilter).
-                                if (!two.declined) {
+                                // A correction its trial declined has said why already (buildLoudnormFilter), and the copy refusal says why at the write.
+                                if (!two.declined && !copyRefused) {
                                     skipDone += `☒${streamTag(ffstream.index)}[method_loudnorm=${methodLoudnorm}] ${two.measured
                                         ? 'Remix not needed - the stereo fold is already within tolerance'
                                         : 'Remix skipped - the per-file analysis cap left the stereo fold unmeasured (a later pass can normalize it)'}`
@@ -6326,8 +6337,8 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         // What this write COPIES: a track removedIndices drops, or an in-place transcode replaces (recorded in outputAudioOverride, keyed by output audio
         // index), is left out. A video codec the container refuses even on a copy (CONTAINER_REFUSES_COPY), or a copy the container would lose
         // (CONTAINER_LOSES_COPY), leaves the file as it is, met before workDone is printed, so none of its ☐ lines promises a change; a write that removes or
-        // re-encodes such a track keeps no copy of it and goes ahead. A pass a container wall stood down (walledOps) meets the refusal too, ahead of the
-        // wall's own skip: no codec a wall line offers gets a write past it.
+        // re-encodes such a track keeps no copy of it and goes ahead. A pass a wall or the refusal stood down (walledOps) meets the refusal too, ahead of
+        // the wall's own skip: no codec a wall line offers gets a write past it.
         const copiedStreams = file.ffProbeData.streams
             .filter((s) => !removedIndices.has(s.index) && !outputAudioOverride.has(outputAudioIdxMap.get(s.index)));
         const copyLost = convert === true ? copyRefused || copyLostSkipLine(dstContainer, copiedStreams) : (walledOps ? copyRefused : '');
