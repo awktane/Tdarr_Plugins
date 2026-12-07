@@ -36,10 +36,10 @@ const details = () => ({
                      -Embedded fonts are kept while a styled subtitle that uses them (ASS/SSA) survives, and removed once orphaned. Unidentifiable
                          attachments are left untouched on mkv, and dropped for an mp4 target (which cannot carry any attachment) when
                          guard_container_loss is disabled.\n\n
-                     -No probe Tdarr runs can see three things every ffmpeg remux loses, so no log line names them: a Matroska track its author
-                         disabled comes back enabled, a nested chapter is dropped and a hidden one shown, and tags set at several Matroska levels with no
-                         level name collapse into one.\n\n`,
-    Version: '4.999.118',
+                     -No probe Tdarr runs can see four things every ffmpeg remux loses, so no log line names them: a Matroska track its author
+                         disabled comes back enabled, a nested chapter is dropped and a hidden one shown, an ordered edition loses its ordered flag and
+                         plays as a plain chapter list, and tags set at several Matroska levels with no level name collapse into one.\n\n`,
+    Version: '4.999.119',
     Tags: 'pre-processing,ffmpeg,configurable',
     Inputs: [
         {
@@ -1433,7 +1433,9 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     // recording date. fftools drops creation_time from the global tags it copies, so every write lost it. -map_metadata 0 keeps it too, but brings back an
     // MXF's COMPANY_NAME, PRODUCT_NAME and PRODUCT_VERSION, which fftools leaves out on purpose; restated, the date is all that changes - an mp4 dates each
     // track from it too, and mediaInfo's Encoded_Date returns (ffprobe and mediainfo.js read-back of mp4, mkv and MXF writes, jellyfin-ffmpeg 8.1.2,
-    // 2026-12-06). A date a muxer cannot parse is skipped with a warning and the write goes on.
+    // 2026-12-06). A date a muxer cannot parse is skipped with a warning and the write goes on. Under use_metadata_tags (mp4TagPlan) an mp4 also takes
+    // the date as one QuickTime key beside every other global tag (72 header bytes; mediainfo.js lists it among them), which ffprobe reads back as the same
+    // single creation_time, and a second write reads back the same; left out there, the write loses the date outright (a camera mp4, 8.1.2, 2026-12-06).
     const creationTimeArg = () => {
         const t = String(getTagCI(file?.ffProbeData?.format?.tags, 'creation_time') || '').trim();
         return t ? ` -metadata "creation_time=${escMeta(t)}"` : '';
@@ -1471,7 +1473,9 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     // keeps only its last name, and a nested chapter is dropped and a hidden one shown (mkvmerge 104 files through every plugin's write, jellyfin-ffmpeg
     // 8.1.2, 2026-12-05 and -06). Tdarr's scan runs ffprobe without -show_chapters, so the reading is mediaInfo's: a Menu track per edition, its chapters
     // keyed by start time in edition order, each name led by its language ('en:Opening - fr:Ouverture'), an und one by none. mediaInfo lists a nested or
-    // hidden chapter like any other, so neither is said.
+    // hidden chapter like any other, so neither is said, and a nested chapter can skew the count either way: the demuxer drops it while the count keeps it,
+    // and one starting past its edition's last top-level chapter raises the start a later edition is tested against (nested at 3 s under a chapter at 1 s,
+    // then a second edition from 0:00 at 1.5, 2 and 2.5 s: the line says 4, ffprobe 8.1.2 loses 2). No probe Tdarr runs gives a chapter's nesting.
     const chapterLossLine = () => {
         if (!isMatroskaFamily(file?.container)) return '';
         const LANG = /^[a-z]{2,3}(?:-[A-Za-z0-9]{2,8})*:/;
@@ -2325,6 +2329,9 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         'amv', 'asv1', 'asv2', 'avrp', 'cfhd', 'cljr', 'flashsv', 'h261', 'msvideo1', 'r210', 'rawvideo', 'rpza', 'smc', 'snow', 'speedhq', 'v308', 'zmbv',
         // Flash ADPCM: mp4 has no tag for it, but matroska does carry it (its sibling adpcm_ima_qt does not) - so mkv_fallback CAN rescue this one.
         'adpcm_swf',
+        // An LCEVC enhancement track: mp4 has no tag for it, copied from FATE's dual-track .ts and from a .mov holding it alone (exit 234, 2026-12-06).
+        // Matroska writes it as an unidentified stream, said where the remux makes it, so mkv_fallback keeps only the base video playable.
+        'lcevc',
     ];
     // Refused by BOTH muxers, so mkv_fallback cannot rescue these - there is nothing to fall back TO; the gate degrades them to error/drop and says so.
     // The wording differs by family: matroska answers "No wav codec tag found for codec X" for the audio rows and "The Matroska muxer does not yet support
@@ -2405,17 +2412,21 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     };
     // Whether `container` refuses stream s on a -c copy: the one answer the gate's class, its remedy, the mkv_fallback fold and fallbackKeeps all read. The
     // MVC second view of a 3D stream is refused by every container (isMvcDependentView): a real 3D camcorder .MTS into mkv or mp4 exits 234, "dimensions not
-    // set" (jellyfin-ffmpeg 8.1.2, 2026-12-06).
+    // set" (jellyfin-ffmpeg 8.1.2, 2026-12-06). mp4 refuses a video ffprobe names no codec for as well - the LCEVC track mkv_fallback keeps comes back so
+    // (CodecID V_QUICKTIME), and its copy into mp4 exits 234, "Could not find tag for codec none" (8.1.2, 2026-12-06), so the next pass meets the gate too.
     const refusedBy = (container, s) => {
         const codec = codecNameOf(s);
         if (UNMUXABLE_ANYWHERE.includes(codec) || unnamedSub(s) || isMvcDependentView(s)) return true;
         // already-mp4 TrueHD is preserved with -strict, see MP4_STRICT_GATED
-        if (container === 'mp4') return MP4_UNMUXABLE.includes(codec) || (MP4_STRICT_GATED.includes(codec) && !isMp4Family(srcContainer));
+        if (container === 'mp4') {
+            return MP4_UNMUXABLE.includes(codec) || (!codec && codecTypeOf(s) === 'video') || (MP4_STRICT_GATED.includes(codec) && !isMp4Family(srcContainer));
+        }
         const pixFmt = String(s.pix_fmt || '').trim().toLowerCase();
         return MKV_UNMUXABLE.includes(codec) || (codec === 'rawvideo' && !!pixFmt && !MKV_RAWVIDEO_PIX_FMTS.includes(pixFmt));
     };
-    // How the gate's lines name a refused stream: its codec, or the MVC view, whose codec (h264) every container takes for an ordinary video.
-    const unmuxableName = (s) => (isMvcDependentView(s) ? 'the MVC 3D second view' : codecNameOf(s));
+    // How the gate's lines name a refused stream: its codec, or the MVC view, whose codec (h264) every container takes for an ordinary video, or a video
+    // ffprobe names no codec for.
+    const unmuxableName = (s) => (isMvcDependentView(s) ? 'the MVC 3D second view' : codecNameOf(s) || `a video of unknown codec${codecIdNote(s)}`);
     // Which of the three stream s falls into for the CURRENT destination, or '' when it muxes fine. Read once per stream by the gate below.
     const unmuxableClass = (s) => {
         if (refusedBy('mkv', s) && refusedBy('mp4', s)) return 'anywhere';
@@ -4866,7 +4877,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
             if (unmuxableDrops.has(ffstream.index)) {
                 const what = unnamedSub(ffstream) ? `subtitle-unknown${codecIdNote(ffstream)} - ffmpeg cannot name its codec, so no remux can copy it`
                     : isMvcDependentView(ffstream) ? `the MVC 3D second view (${ffstreamType}-${ffstreamCodec}) - no container stores it`
-                        : `${ffstreamType}-${ffstreamCodec} - ${dstContainer} cannot store it`;
+                        : `${ffstreamType}-${ffstreamCodec || `unknown${codecIdNote(ffstream)}`} - ${dstContainer} cannot store it`;
                 workDone += `☐${streamTag(ffstream.index)}[method_unmuxable=drop] Remove ${what}\n`;
                 dropStream(ffstream.index);
                 continue;
@@ -5452,8 +5463,8 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
                 // read it (mkvUnreadCll).
                 const st = streamTag(ffstream.index);
                 // An LCEVC enhancement track (a dual-track MPEG-TS beside its base video) has no Matroska codec: ffmpeg writes it as an unidentified video
-                // stream nothing decodes, while the base video plays on alone (FATE's dual-track capture, jellyfin-ffmpeg 8.1.2, 2026-12-06). mp4 refuses it,
-                // failing the remux loudly; only .mov keeps it.
+                // stream nothing decodes, while the base video plays on alone (FATE's dual-track capture, jellyfin-ffmpeg 8.1.2, 2026-12-06). mp4 refuses it
+                // (MP4_UNMUXABLE, so method_unmuxable decides there); only .mov keeps it.
                 if (ffstreamCodec === 'lcevc' && dstContainer === 'mkv') {
                     workDone += `☒${st}[container=mkv] The LCEVC enhancement track is lost - Matroska has no codec for it, so it is written as an unidentified`
                         + ' video stream; only .mov keeps it\n';

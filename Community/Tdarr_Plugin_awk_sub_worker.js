@@ -45,10 +45,10 @@ const details = () => ({
                 audio_clean / sub_worker in any order (sub_worker before video_clean when the video carries closed captions); stream_ordering last.
                 Embedded closed captions are why this plugin goes before video_clean: re-encoding the video is the one thing that can destroy them. Extract
                 with remove_source stops the file in a library that writes its output to another folder (folder-to-folder), since the sidecars would land
-                beside the source, where the output never sees them.\n\nNo probe Tdarr runs can see three things every ffmpeg remux loses, so no log line
-                names them: a Matroska track its author disabled comes back enabled, a nested chapter is dropped and a hidden one shown, and tags set at several
-                Matroska levels with no level name collapse into one.`,
-    Version: '3.999.148',
+                beside the source, where the output never sees them.\n\nNo probe Tdarr runs can see four things every ffmpeg remux loses, so no log line
+                names them: a Matroska track its author disabled comes back enabled, a nested chapter is dropped and a hidden one shown, an ordered edition
+                loses its ordered flag and plays as a plain chapter list, and tags set at several Matroska levels with no level name collapse into one.`,
+    Version: '3.999.149',
     Tags: 'pre-processing,post-processing,ffmpeg,subtitle only,configurable',
     Inputs: [
         {
@@ -1664,7 +1664,9 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     // recording date. fftools drops creation_time from the global tags it copies, so every write lost it. -map_metadata 0 keeps it too, but brings back an
     // MXF's COMPANY_NAME, PRODUCT_NAME and PRODUCT_VERSION, which fftools leaves out on purpose; restated, the date is all that changes - an mp4 dates each
     // track from it too, and mediaInfo's Encoded_Date returns (ffprobe and mediainfo.js read-back of mp4, mkv and MXF writes, jellyfin-ffmpeg 8.1.2,
-    // 2026-12-06). A date a muxer cannot parse is skipped with a warning and the write goes on.
+    // 2026-12-06). A date a muxer cannot parse is skipped with a warning and the write goes on. Under use_metadata_tags (mp4TagPlan) an mp4 also takes
+    // the date as one QuickTime key beside every other global tag (72 header bytes; mediainfo.js lists it among them), which ffprobe reads back as the same
+    // single creation_time, and a second write reads back the same; left out there, the write loses the date outright (a camera mp4, 8.1.2, 2026-12-06).
     const creationTimeArg = () => {
         const t = String(getTagCI(file?.ffProbeData?.format?.tags, 'creation_time') || '').trim();
         return t ? ` -metadata "creation_time=${escMeta(t)}"` : '';
@@ -1702,7 +1704,9 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     // keeps only its last name, and a nested chapter is dropped and a hidden one shown (mkvmerge 104 files through every plugin's write, jellyfin-ffmpeg
     // 8.1.2, 2026-12-05 and -06). Tdarr's scan runs ffprobe without -show_chapters, so the reading is mediaInfo's: a Menu track per edition, its chapters
     // keyed by start time in edition order, each name led by its language ('en:Opening - fr:Ouverture'), an und one by none. mediaInfo lists a nested or
-    // hidden chapter like any other, so neither is said.
+    // hidden chapter like any other, so neither is said, and a nested chapter can skew the count either way: the demuxer drops it while the count keeps it,
+    // and one starting past its edition's last top-level chapter raises the start a later edition is tested against (nested at 3 s under a chapter at 1 s,
+    // then a second edition from 0:00 at 1.5, 2 and 2.5 s: the line says 4, ffprobe 8.1.2 loses 2). No probe Tdarr runs gives a chapter's nesting.
     const chapterLossLine = () => {
         if (!isMatroskaFamily(file?.container)) return '';
         const LANG = /^[a-z]{2,3}(?:-[A-Za-z0-9]{2,8})*:/;
@@ -5795,9 +5799,11 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     // renamed or imported, so a pass with nothing to do logs its own line. Only the caption plan runs ahead of it: its probe, which decides whether there is
     // a read at all, and its removal of the empty caption sidecars an interrupted read left, which a media server would otherwise list. A pass that places
     // its sidecars through the file API (placeViaApi) puts them in the library without writing the video, so it meets the check at its write instead
-    // (commitWithExpected) and still places them; post-processing writes nothing.
+    // (commitWithExpected) and still places them; post-processing writes nothing. apiWriteSkips is that skip known up front, so such a pass says no
+    // removal or loss its write does not make.
     const copyRefused = isPostProcessing ? '' : copyRefusedSkipLine(dstContainer, streams);
     const copyStop = isPostProcessing || placeViaApi() ? '' : copyRefused || copyLostSkipLine(dstContainer, streams);
+    const apiWriteSkips = !isPostProcessing && placeViaApi() && !!(copyRefused || copyLostSkipLine(dstContainer, streams));
     // ====== END GUARDS + INPUT VALIDATION ======
 
     // ====== POST-PROCESSING: remove sidecars now that the import is ACCEPTED ======
@@ -6206,10 +6212,11 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     };
     // Every commit ends the same way: the preset, then the Expected results line - right only once commitPreset has filled leftOut - then the response.
     // A write that would copy a video the container refuses (CONTAINER_REFUSES_COPY) or lose a stream it copies (CONTAINER_LOSES_COPY) is skipped instead:
-    // the file-API route meets those checks only here (see the guards).
-    const commitWithExpected = (out, list, asWritten) => {
+    // the file-API route meets those checks only here (see the guards). `said` holds ☐ lines printed only once the write is certain.
+    const commitWithExpected = (out, list, asWritten, said = '') => {
         const lost = copyRefusedSkipLine(dstContainer, list) || copyLostSkipLine(dstContainer, list);
         if (lost) return skip(lost);
+        response.infoLog += said;
         commitPreset(out, list);
         response.infoLog += `☑Expected results: ${summariseAll(outputView(list, asWritten)
             .map((s) => dvbUnnamedReadBack(dstContainer, movLangReadBack(dstContainer, dvCopyReadBack(dstContainer, s)))))}\n`;
@@ -6374,14 +6381,15 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         // the captions AND the subtitle. Returns the token to record, or null. `removed` is the one outcome we are CERTAIN about: it ends this plugin's
         // round trip for these captions, and tells video_clean the video bitstream changed in this job, so its guard_shrink_savings never restores the
         // captioned original over it. Declining that memo costs only a repeated read, never data, so a marker-hostile container needs no warning there; a
-        // request it cannot store does. Only extract meets one: an import stops a marker-hostile target before it muxes anything.
+        // request it cannot store does. Only extract meets one: an import stops a marker-hostile target before it muxes anything. The file-API route meets the
+        // write-back checks only at its commit (commitWithExpected), so where that commit skips (apiWriteSkips) neither the strip nor the request is said,
+        // while ccStripAt and the token still carry a pass with nothing else to write on to that commit, whose refusal then ends it.
         const ccStripOrDefer = (removed) => {
             const why = ccStripRefusal();
             const vTag = streamTag(ccVideo.index);
             if (!why) {
                 ccStripAt = { index: ccVideo.index, removed };
-                // On the file-API route the write-back checks are met only at the commit (commitWithExpected), so a strip that commit skips is not announced.
-                if (!placeViaApi() || !(copyRefusedSkipLine(dstContainer, streams) || copyLostSkipLine(dstContainer, streams))) {
+                if (!apiWriteSkips) {
                     response.infoLog += `☐${vTag}[remove_source=true] Removing the closed captions from the video bitstream${
                         canRecord ? ' and recording it, so sub_worker does not read them out again' : ''}\n`
                         + (ccSeiLost.length ? `☒${vTag}[remove_source=true] The removal takes every SEI message of the video with it - its ${
@@ -6395,8 +6403,10 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
                     + ' hand the removal on\n';
                 return null;
             }
-            response.infoLog += `☒${vTag}[remove_source=true] The captions cannot be removed from this video without re-encoding it (${why}) - recorded the`
-                + ' request, and video_clean will carry it out on its next encode; until then a player shows both copies\n';
+            if (!apiWriteSkips) {
+                response.infoLog += `☒${vTag}[remove_source=true] The captions cannot be removed from this video without re-encoding it (${why}) - recorded`
+                    + ' the request, and video_clean will carry it out on its next encode; until then a player shows both copies\n';
+            }
             return CC_TOKENS.strip;
         };
         // Hidden on import, visible on extract. On import the sidecar is staging - the next pass muxes it in and remove_source deletes it - so a media server
@@ -6746,7 +6756,8 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
                 const reread = owed && !ccStripRefusal() ? [1, 2].find((f) => !judged.some((s) => s.field === f)
                     && (f === 1 ? !canRecord || ccHas(CC_TOKENS.decoded) || ccHas(CC_TOKENS.decoded2) : !canRecord)) : 0;
                 if (reread) return { job: { fields: [reread] }, stripOwed: placeViaApi(), note: `${notes}${rereadNote(reread, out)}` };
-                const now = owed && ccStripReady() && !ccStripRefusal();
+                // A write the copy checks skip (copyStop, apiWriteSkips) removes nothing, so its line says no removal; stripOwed still takes it to that skip.
+                const now = owed && !copyStop && !apiWriteSkips && ccStripReady() && !ccStripRefusal();
                 return { job: null, stripOwed: owed, owe1, note: `${notes}${judged.filter((s) => s.state === 'empty').map(emptyLine).join('')}${out.length
                     ? `☑[embedded_cc=enabled] Captions already extracted to ${out.join(', ')}${now
                         ? ' - removing the bitstream copy now that the sidecar is confirmed to hold them' : ''}\n` : ''}` };
@@ -6754,15 +6765,17 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
             // Both fields read and empty is the verdict `none` records, so no later pass repeats the decode. So is an empty sidecar that cannot be removed
             // (the judge passes one only behind a read of both fields): a re-read would have to write over it. Recording the verdict takes a mux of its own,
             // and that is only safe where the tag comes back out: on a marker-hostile container the identical tag-only pass would be recomputed and re-emitted
-            // every time - which Tdarr refuses as an infinite transcode loop and ERRORS the file - so the memo is declined there and the decode paid again.
+            // every time - which Tdarr refuses as an infinite transcode loop and ERRORS the file - so the memo is declined there and the decode paid again. A
+            // write the copy checks skip (copyStop, apiWriteSkips) records nothing, so its line claims no memo; the record still takes the pass to that skip.
             const empty1 = judged.some((s) => s.field === 1);
             if (judged.some((s) => !s.unlinked) || (empty1 && (cleared2 || judged.some((s) => s.field === 2)))) {
                 const gone = judged.filter((s) => s.unlinked).map((s) => s.name);
                 const stuck = judged.filter((s) => !s.unlinked).map((s) => s.name);
                 const what = [gone.length ? `removed the empty ${gone.join(', ')}` : '', stuck.length ? `${stuck.join(', ')} could not be removed` : '']
                     .filter(Boolean).join('; ');
+                const recorded = canRecord && !copyStop && !apiWriteSkips;
                 return { job: null, record: canRecord ? CC_TOKENS.none : '', note: `${notes}☒[embedded_cc=enabled] The caption channel carries no caption text`
-                    + ` - ${what}${canRecord ? ' and recorded it so no later pass re-reads it' : ccMemoTail()}\n` };
+                    + ` - ${what}${recorded ? ' and recorded it so no later pass re-reads it' : ccMemoTail()}\n` };
             }
             // An empty field with no verdict beside it (the other field's sidecar is gone) is read again with the other.
             notes += judged.map((s) => `☒[embedded_cc=enabled] Removed the empty ${s.name}, but the other caption field's sidecar is missing - reading the`
@@ -6849,7 +6862,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
                 return skip('☑No text subtitles to extract\n');
             }
             if (copyStop) return skip(copyStop);
-            response.infoLog += dupes.log;
+            if (!apiWriteSkips) response.infoLog += dupes.log;
 
             // method_unmapped=mount on a node where the mount is not actually there. Extract does not need it - the file API still lands every sidecar in the
             // library - so failing here would be gratuitous when the work can be done. But it must not pass in silence: the user asked for a mount, the mount
@@ -7006,12 +7019,13 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
             // renamed or replaced for it. That holds under remove_source=false too, though the track stays: whatever starts the file ahead of the picture is
             // what a refusal asks to be fixed, and the fix moves the file's start (measured on 8.1.2: sidecars taken beside a track 0.3 s ahead landed
             // 0.3 s late once it was fixed, and a cue the fix deleted came back on the import). Where the track starting the file is one this pass removes (an
-            // empty or duplicate track) the line asks for no edit, and promises nothing: another may start the file once it is gone.
+            // empty or duplicate track) the line asks for no edit, and promises nothing: another may start the file once it is gone. A file-API pass whose
+            // write skips (apiWriteSkips) removes no track.
             const refuseAhead = (s) => {
                 const l = subtitleLead(s, streams, file.ffProbeData.format);
                 if (l.lead <= SUBTITLE_LEAD_MAX_S) return false;
                 ahead += 1;
-                const gone = l.holder && l.holder !== 'self' && dupes.dropIdx.includes(l.holder.index);
+                const gone = !apiWriteSkips && l.holder && l.holder !== 'self' && dupes.dropIdx.includes(l.holder.index);
                 const next = gone ? `this pass removes subtitle stream ${l.holder.index}; requeue to check again` : `${leadRemedy(l)}, then requeue`;
                 response.infoLog += `${gone ? '☑' : '☒'}${streamTag(s.index)} ${leadWords('subtitle', l)} - a sidecar of it would land every cue`
                     + ` ${l.lead.toFixed(2)} s late once the file is remuxed, so not extracting it, keeping the embedded subtitle - ${next}\n`;
@@ -7052,9 +7066,12 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
                     response.infoLog += `☒${streamTag(s.index)} Could not read whether this styled subtitle holds any text - not bundling it, keeping it`
                         + ' and its fonts in the video\n';
                 } else if (removeSource) {
+                    // Counted as a removal even where the write skips, so the pass ends on that skip's line rather than as one with nothing to do.
                     removedIndices.add(s.index);
-                    response.infoLog += `☐${streamTag(s.index)}[remove_source=true] Removing this subtitle stream - it carries no subtitle text at`
-                        + ' all, so there is nothing to bundle\n';
+                    if (!apiWriteSkips) {
+                        response.infoLog += `☐${streamTag(s.index)}[remove_source=true] Removing this subtitle stream - it carries no subtitle text at`
+                            + ' all, so there is nothing to bundle\n';
+                    }
                 } else {
                     blank += 1;
                     response.infoLog += `☑${streamTag(s.index)} Not extracting this subtitle - it carries no subtitle text at all, so there is nothing`
@@ -7350,8 +7367,9 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
                 }
                 if (alreadyExtracted) {
                     skipped += 1; response.infoLog += `☑${streamTag(s.index)} Sidecar already exists, not overwriting: ${onDiskName(name)}\n`;
-                    // The stream still leaves the file (its text is in that sidecar), which is a change, so it gets a ☐ line of its own.
-                    if (removeSource && !keepStream) {
+                    // The stream still leaves the file (its text is in that sidecar), which is a change, so it gets a ☐ line of its own - unless the
+                    // file-API write skips (apiWriteSkips).
+                    if (removeSource && !keepStream && !apiWriteSkips) {
                         response.infoLog += `☐${streamTag(s.index)}[remove_source=true] Removing the subtitle from the file - its text is already in`
                             + ` ${onDiskName(name)}\n`;
                     }
@@ -7384,7 +7402,8 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
                 }
                 if (bundle) bundled += 1;
                 if (removeSource && !keepStream) {
-                    removedIndices.add(s.index); extractedRels.add(name); response.infoLog += titleTagGoes(s, name) + extractLoss(s);
+                    removedIndices.add(s.index); extractedRels.add(name);
+                    if (!apiWriteSkips) response.infoLog += titleTagGoes(s, name) + extractLoss(s);
                 }
             }
             // API placement: the caption read runs first, one field per call (ccReadViaApi). The empty-field answer arrives here as placeSidecars' `empty`
@@ -7426,7 +7445,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
                     const placedSub = streams.find((st) => st.index === j.index) || {};
                     if (removeSource && !j.keep) {
                         removedIndices.add(j.index); extractedRels.add(j.name);
-                        response.infoLog += titleTagGoes(placedSub, j.name) + extractLoss(placedSub);
+                        if (!apiWriteSkips) response.infoLog += titleTagGoes(placedSub, j.name) + extractLoss(placedSub);
                     }
                     const bundleNote = j.bundle ? ` (styled subtitle bundled with ${fontIndices.length} font${fontIndices.length === 1 ? '' : 's'})` : '';
                     response.infoLog += `☑${streamTag(j.index)} Extracted -> ${j.name}${bundleNote}${plainCc(placedSub)}\n`;
@@ -7447,8 +7466,10 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
             if (removeSource && bundled
                 && !streams.some((s) => codecTypeOf(s) === 'subtitle' && isStyledSub(s.codec_name) && !removedIndices.has(s.index))) {
                 for (const idx of fontIndices) removedIndices.add(idx);
-                response.infoLog += `☐[remove_source=true] Removing ${fontIndices.length} font attachment${
-                    fontIndices.length === 1 ? '' : 's'} - now archived in the styled-subtitle bundle\n`;
+                if (!apiWriteSkips) {
+                    response.infoLog += `☐[remove_source=true] Removing ${fontIndices.length} font attachment${
+                        fontIndices.length === 1 ? '' : 's'} - now archived in the styled-subtitle bundle\n`;
+                }
             }
             if (titleTruncated) response.infoLog += '☒A subtitle title was too long for the filename and was truncated\n';
             // sidecarOut rather than wrote: on the API route the sidecars are already written, and with remove_source off there is genuinely nothing left for
@@ -7853,8 +7874,8 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         const hasFontAttachment = streams.some((s) => codecTypeOf(s) === 'attachment' && isFontAttachment(s));
         // Duplicates the file already carries, removed here as well as on extract - they are a property of the file, not of a workflow. Every output index
         // below counts SURVIVING subtitle streams (see retagArgs); the unfiltered list silently retags or lands tracks one slot off for every stream removed.
+        // The lines saying so are printed once the pass is known to write, as on extract, so a skipped pass promises no removal.
         const dupes = dedupeEmbeddedSubs(embeddedSubs);
-        response.infoLog += dupes.log;
         const removedIndices = new Set(dupes.dropIdx);
         const keptSubs = embeddedSubs.filter((s) => !removedIndices.has(s.index));
         // The sha1 of every text track that will STILL be in the file after this pass, so the marker skip below can be decided on the same fact the dedup
@@ -7872,6 +7893,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
             if (ccPlan.job && copyStop) return skip(copyStop);
             // On a held pass (ccHold) the caption sidecars are there, only waiting, so the line speaks of the others.
             if (!removedIndices.size) {
+                response.infoLog += dupes.log;
                 return endImport(ccHold ? '☑No other subtitle sidecars to import on this pass\n' : '☑No subtitle sidecars found to import\n');
             }
             let dropOnly = ' -map 0';
@@ -7879,7 +7901,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
             dropOnly += ' -c copy';
             dropOnly += retagArgs(dupes.retag, keptSubs);
             if (ccApiRead.length) dropOnly += ccTagArg(...ccApiRead);   // see endImport
-            return commitWithExpected(dropOnly, streams.filter((x) => !removedIndices.has(x.index)), (x) => foldedView(dupes.retag, x));
+            return commitWithExpected(dropOnly, streams.filter((x) => !removedIndices.has(x.index)), (x) => foldedView(dupes.retag, x), dupes.log);
         }
 
         // An import is only safe where the file can carry the record of it. The awk_sub_worker marker is the ONLY thing that tells a later
@@ -7893,6 +7915,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         // refusal earlier, from the listed NAMES before the fetch (see there), so a doomed import there never pays the download.
         if (copyRefused) return skip(copyRefused);
         if (!canRecord) failMarkerHostile(found.length);
+        response.infoLog += dupes.log;
 
         // Import is NON-DESTRUCTIVE: every recognized sidecar not already handled by our own prior pass (marker) is muxed in. A sidecar is never suppressed
         // just because an embedded sub shares its lang|title|disposition - metadata can't prove same content, and dropping a distinct track is data loss,

@@ -15,10 +15,10 @@ const details = () => ({
                   closed captions); stream_ordering last.\n\n
                   Because it can delete and re-encode audio, set the options deliberately - this can be destructive, especially with incorrectly
                   tagged audio tracks.\n\n
-                  No probe Tdarr runs can see three things every ffmpeg remux loses, so no log line names them: a Matroska track its author disabled comes
-                  back enabled, a nested chapter is dropped and a hidden one shown, and tags set at several Matroska levels with no level name collapse into
-                  one.`,
-    Version: '4.999.124',
+                  No probe Tdarr runs can see four things every ffmpeg remux loses, so no log line names them: a Matroska track its author disabled comes
+                  back enabled, a nested chapter is dropped and a hidden one shown, an ordered edition loses its ordered flag and plays as a plain chapter
+                  list, and tags set at several Matroska levels with no level name collapse into one.`,
+    Version: '4.999.125',
     Tags: 'pre-processing,ffmpeg,audio_only,configurable',
     Inputs: [
         {
@@ -408,10 +408,10 @@ const details = () => ({
                 \\n=====
                 \\nenabled (default) - protect object-audio tracks from every operation above.
                 \\ndisabled - no object-audio-specific protection. The other two guards, if enabled, still evaluate every operation on their own terms.
-                \\nffmpeg has no encoder for these object layers, so ANY re-encode permanently flattens the track to its plain channel bed and silently
-                discards the height and object information. That is the same irreversible loss guard_lossless prevents for lossless masters, but for the
-                LOSSY carriers guard_lossless does not cover - Atmos on E-AC-3, and DTS:X on a DTS core or HR. Atmos and DTS:X on a lossless carrier
-                (TrueHD, DTS-HD MA) are already covered by guard_lossless.
+                \\nffmpeg has no encoder for these object layers, so ANY re-encode permanently flattens the track to its plain channel bed and discards the
+                height and object information - ffmpeg gives no warning, so the log line of a re-encode that keeps the layout names the layer lost. That is
+                the same irreversible loss guard_lossless prevents for lossless masters, but for the LOSSY carriers guard_lossless does not cover - Atmos on
+                E-AC-3, and DTS:X on a DTS core or HR. Atmos and DTS:X on a lossless carrier (TrueHD, DTS-HD MA) are already covered by guard_lossless.
                 \\nAs with the other guards, one that fires turns a downmix 'replace' into 'add', skips a codec_force or method_loudnorm re-encode, and
                 keeps a duplicate; only a genuine track kept at surround is eligible (see language_surround).
                 \\nDetection is best-effort. Atmos on E-AC-3 is reliable, but DTS:X relies on a MediaInfo field its own maintainers describe as incomplete
@@ -2065,7 +2065,9 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     // recording date. fftools drops creation_time from the global tags it copies, so every write lost it. -map_metadata 0 keeps it too, but brings back an
     // MXF's COMPANY_NAME, PRODUCT_NAME and PRODUCT_VERSION, which fftools leaves out on purpose; restated, the date is all that changes - an mp4 dates each
     // track from it too, and mediaInfo's Encoded_Date returns (ffprobe and mediainfo.js read-back of mp4, mkv and MXF writes, jellyfin-ffmpeg 8.1.2,
-    // 2026-12-06). A date a muxer cannot parse is skipped with a warning and the write goes on.
+    // 2026-12-06). A date a muxer cannot parse is skipped with a warning and the write goes on. Under use_metadata_tags (mp4TagPlan) an mp4 also takes
+    // the date as one QuickTime key beside every other global tag (72 header bytes; mediainfo.js lists it among them), which ffprobe reads back as the same
+    // single creation_time, and a second write reads back the same; left out there, the write loses the date outright (a camera mp4, 8.1.2, 2026-12-06).
     const creationTimeArg = () => {
         const t = String(getTagCI(file?.ffProbeData?.format?.tags, 'creation_time') || '').trim();
         return t ? ` -metadata "creation_time=${escMeta(t)}"` : '';
@@ -2103,7 +2105,9 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     // keeps only its last name, and a nested chapter is dropped and a hidden one shown (mkvmerge 104 files through every plugin's write, jellyfin-ffmpeg
     // 8.1.2, 2026-12-05 and -06). Tdarr's scan runs ffprobe without -show_chapters, so the reading is mediaInfo's: a Menu track per edition, its chapters
     // keyed by start time in edition order, each name led by its language ('en:Opening - fr:Ouverture'), an und one by none. mediaInfo lists a nested or
-    // hidden chapter like any other, so neither is said.
+    // hidden chapter like any other, so neither is said, and a nested chapter can skew the count either way: the demuxer drops it while the count keeps it,
+    // and one starting past its edition's last top-level chapter raises the start a later edition is tested against (nested at 3 s under a chapter at 1 s,
+    // then a second edition from 0:00 at 1.5, 2 and 2.5 s: the line says 4, ffprobe 8.1.2 loses 2). No probe Tdarr runs gives a chapter's nesting.
     const chapterLossLine = () => {
         if (!isMatroskaFamily(file?.container)) return '';
         const LANG = /^[a-z]{2,3}(?:-[A-Za-z0-9]{2,8})*:/;
@@ -4312,6 +4316,10 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         const methodDeduplicateErrorMode = methodDeduplicate === 'multi-stereo-error' || methodDeduplicate === 'channel-error';
         const methodDeduplicateGroupBy = methodDeduplicateErrorMode ? methodDeduplicate.replace(/-error$/, '') : methodDeduplicate;
         const removedIndices = new Set();
+        // A video codec the container refuses even on a copy (CONTAINER_REFUSES_COPY) takes no write that could resolve a duplicate, so there the -error
+        // abort gives way to that skip (abortRefused), met once the grouping ends; the write and a pass a container wall stood down meet it too (below).
+        const copyRefused = copyRefusedSkipLine(dstContainer, file.ffProbeData.streams);
+        let abortRefused = false;
         if (methodDeduplicateGroupBy === 'channel' || methodDeduplicateGroupBy === 'multi-stereo') {
             const seen = new Map();
             // A measured bitrate beats a bitrate-less duplicate of the same tier: audioQuality can only ESTIMATE a track with no
@@ -4411,6 +4419,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
             const dropDuplicate = (s, kept, why, tag = '') => {
                 const [rmTok, keptTok] = [dedupTok(s, true), dedupTok(kept, false)];
                 if (methodDeduplicateErrorMode) {
+                    if (copyRefused) { abortRefused = true; return; }
                     failWithBuffers(`${streamTag(s.index)}[method_deduplicate=${methodDeduplicate}] Duplicate audio track (${rmTok}) alongside stream `
                         + `${kept.index} (${keptTok}) - aborting; tag/remove tracks manually and requeue, or switch method_deduplicate to a non-error mode`);
                 }
@@ -4527,6 +4536,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
                 if (fold) dropDuplicate(s, fold, 'it cannot be folded to stereo');
             }
         }
+        if (abortRefused) return skip(skipDone + copyRefused);
         // ====== END DEDUPLICATE ======
 
 
@@ -5655,16 +5665,19 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         const surroundFlagOf = (s) => ({ 'dolby surround': 'dsur', 'dolby surround ex': 'dsurex' }[String(mediaInfoFor(s)?.Format_Settings_Mode || '')
             .trim().toLowerCase()] || '');
         // What a same-layout re-encode of src into `record` keeps or loses of the source, as { args, lines }: the surround flag above, kept on ac3/eac3 and
-        // said lost elsewhere, and an object layer (Atmos, DTS:X: codecInfo's objectAudio), which no encoder here writes. A downmix is a change of layout
-        // its own line names, so it is not judged here.
+        // said lost elsewhere, and an object layer (Atmos, DTS:X: codecInfo's objectAudio), which no encoder here writes. AC-4 is marked objectAudio
+        // wholesale, since Tdarr's probes cannot tell a channel-based one: mediainfo.js 0.2.0 names Dolby Atmos on a 5.1.4 DVB track and on neither of two
+        // ATSC 3.0 tracks (5.1, 2.0), but reads nothing at all of FATE's immersive-stereo stream (2026-12-06), so one it names no Atmos on may still carry
+        // objects - its line says any object layer. A downmix is a change of layout its own line names, so it is not judged here.
         const reencodeKeeps = (idx, src, record) => {
             const flag = surroundFlagOf(src);
             const keeps = flag && ['ac3', 'eac3'].includes(record.codec);
             const args = !keeps ? '' : flag === 'dsur' ? ` -dsur_mode:a:${idx} on` : ` -dsurex_mode:a:${idx} on`;
             const lines = [flag && !keeps ? `☒${streamTag(src.index)} The Dolby Surround${flag === 'dsurex' ? ' EX' : ''} flag is lost - ${record.codec} has`
                 + ' no such flag, so a receiver no longer switches its decoder on by itself (the matrixed surround stays in the sound)\n' : '',
-            codecInfo[resolveCodecName(src)]?.objectAudio === true ? `☒${streamTag(src.index)} The object layer of ${codecDisplayName(src)} is lost - the`
-                + ` re-encode writes plain ${record.codec}\n` : ''];
+            codecInfo[resolveCodecName(src)]?.objectAudio === true ? `☒${streamTag(src.index)} ${resolveCodecName(src) === 'ac4'
+                ? 'Any object layer (immersive AC-4)' : `The object layer of ${codecDisplayName(src)}`} is lost - the re-encode writes plain`
+                + ` ${record.codec}\n` : ''];
             return { args, lines: lines.join('') };
         };
         const replaceInPlace = (idx, frag, record, downmix = false) => {
@@ -6313,10 +6326,11 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         // What this write COPIES: a track removedIndices drops, or an in-place transcode replaces (recorded in outputAudioOverride, keyed by output audio
         // index), is left out. A video codec the container refuses even on a copy (CONTAINER_REFUSES_COPY), or a copy the container would lose
         // (CONTAINER_LOSES_COPY), leaves the file as it is, met before workDone is printed, so none of its ☐ lines promises a change; a write that removes or
-        // re-encodes such a track keeps no copy of it and goes ahead.
+        // re-encodes such a track keeps no copy of it and goes ahead. A pass a container wall stood down (walledOps) meets the refusal too, ahead of the
+        // wall's own skip: no codec a wall line offers gets a write past it.
         const copiedStreams = file.ffProbeData.streams
             .filter((s) => !removedIndices.has(s.index) && !outputAudioOverride.has(outputAudioIdxMap.get(s.index)));
-        const copyLost = convert === true ? copyRefusedSkipLine(dstContainer, copiedStreams) || copyLostSkipLine(dstContainer, copiedStreams) : '';
+        const copyLost = convert === true ? copyRefused || copyLostSkipLine(dstContainer, copiedStreams) : (walledOps ? copyRefused : '');
         response.infoLog += (copyLost ? '' : workDone) + skipDone;
         if (copyLost) return skip(copyLost);
         if (convert === true) {

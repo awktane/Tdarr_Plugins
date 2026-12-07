@@ -26,10 +26,10 @@ const details = () => ({
         output is accepted, and so is a file clean_and_remux's recover_bad_* repaired in the same job: a repaired file legitimately reports its true, shorter
         duration, so it is flagged with a warning for manual review rather than failed. The same goes for a broadcast .ts or .mpg capture remuxed to mkv or mp4
         in the same job with its video copied, not re-encoded: a capture whose timestamps jump or reset states a longer length than it holds. A later job on
-        that file is checked in full again. This check has no setting.\n\nNo probe Tdarr runs can see three things every ffmpeg remux loses, so no log
-        line names them: a Matroska track its author disabled comes back enabled, a nested chapter is dropped and a hidden one shown, and tags set at several
-        Matroska levels with no level name collapse into one.\n`,
-    Version: '4.999.86',
+        that file is checked in full again. This check has no setting.\n\nNo probe Tdarr runs can see four things every ffmpeg remux loses, so no log
+        line names them: a Matroska track its author disabled comes back enabled, a nested chapter is dropped and a hidden one shown, an ordered edition
+        loses its ordered flag and plays as a plain chapter list, and tags set at several Matroska levels with no level name collapse into one.\n`,
+    Version: '4.999.87',
     Tags: 'pre-processing,ffmpeg,stream-order',
     Inputs: [
         {
@@ -1825,7 +1825,9 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     // recording date. fftools drops creation_time from the global tags it copies, so every write lost it. -map_metadata 0 keeps it too, but brings back an
     // MXF's COMPANY_NAME, PRODUCT_NAME and PRODUCT_VERSION, which fftools leaves out on purpose; restated, the date is all that changes - an mp4 dates each
     // track from it too, and mediaInfo's Encoded_Date returns (ffprobe and mediainfo.js read-back of mp4, mkv and MXF writes, jellyfin-ffmpeg 8.1.2,
-    // 2026-12-06). A date a muxer cannot parse is skipped with a warning and the write goes on.
+    // 2026-12-06). A date a muxer cannot parse is skipped with a warning and the write goes on. Under use_metadata_tags (mp4TagPlan) an mp4 also takes
+    // the date as one QuickTime key beside every other global tag (72 header bytes; mediainfo.js lists it among them), which ffprobe reads back as the same
+    // single creation_time, and a second write reads back the same; left out there, the write loses the date outright (a camera mp4, 8.1.2, 2026-12-06).
     const creationTimeArg = () => {
         const t = String(getTagCI(file?.ffProbeData?.format?.tags, 'creation_time') || '').trim();
         return t ? ` -metadata "creation_time=${escMeta(t)}"` : '';
@@ -1863,7 +1865,9 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     // keeps only its last name, and a nested chapter is dropped and a hidden one shown (mkvmerge 104 files through every plugin's write, jellyfin-ffmpeg
     // 8.1.2, 2026-12-05 and -06). Tdarr's scan runs ffprobe without -show_chapters, so the reading is mediaInfo's: a Menu track per edition, its chapters
     // keyed by start time in edition order, each name led by its language ('en:Opening - fr:Ouverture'), an und one by none. mediaInfo lists a nested or
-    // hidden chapter like any other, so neither is said.
+    // hidden chapter like any other, so neither is said, and a nested chapter can skew the count either way: the demuxer drops it while the count keeps it,
+    // and one starting past its edition's last top-level chapter raises the start a later edition is tested against (nested at 3 s under a chapter at 1 s,
+    // then a second edition from 0:00 at 1.5, 2 and 2.5 s: the line says 4, ffprobe 8.1.2 loses 2). No probe Tdarr runs gives a chapter's nesting.
     const chapterLossLine = () => {
         if (!isMatroskaFamily(file?.container)) return '';
         const LANG = /^[a-z]{2,3}(?:-[A-Za-z0-9]{2,8})*:/;

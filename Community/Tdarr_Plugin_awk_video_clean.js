@@ -14,10 +14,10 @@ const details = () => ({
                      -Stack order: clean_and_remux first; video_clean / audio_clean / sub_worker in any order (sub_worker before video_clean when the video
                      carries closed captions); stream_ordering last. Embedded closed captions are why sub_worker goes first: re-encoding is the one thing that
                      can destroy them (see guard_captions).\n\n
-                     -No probe Tdarr runs can see three things every ffmpeg remux loses, so no log line names them: a Matroska track its author disabled
-                     comes back enabled, a nested chapter is dropped and a hidden one shown, and tags set at several Matroska levels with no level name
-                     collapse into one.\n\n`,
-    Version: '3.999.124',
+                     -No probe Tdarr runs can see four things every ffmpeg remux loses, so no log line names them: a Matroska track its author disabled
+                     comes back enabled, a nested chapter is dropped and a hidden one shown, an ordered edition loses its ordered flag and plays as a plain
+                     chapter list, and tags set at several Matroska levels with no level name collapse into one.\n\n`,
+    Version: '3.999.125',
     Tags: 'pre-processing,ffmpeg,video only,hevc,h265,h264,av1,configurable',
     Inputs: [
         {
@@ -1550,7 +1550,9 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     // recording date. fftools drops creation_time from the global tags it copies, so every write lost it. -map_metadata 0 keeps it too, but brings back an
     // MXF's COMPANY_NAME, PRODUCT_NAME and PRODUCT_VERSION, which fftools leaves out on purpose; restated, the date is all that changes - an mp4 dates each
     // track from it too, and mediaInfo's Encoded_Date returns (ffprobe and mediainfo.js read-back of mp4, mkv and MXF writes, jellyfin-ffmpeg 8.1.2,
-    // 2026-12-06). A date a muxer cannot parse is skipped with a warning and the write goes on.
+    // 2026-12-06). A date a muxer cannot parse is skipped with a warning and the write goes on. Under use_metadata_tags (mp4TagPlan) an mp4 also takes
+    // the date as one QuickTime key beside every other global tag (72 header bytes; mediainfo.js lists it among them), which ffprobe reads back as the same
+    // single creation_time, and a second write reads back the same; left out there, the write loses the date outright (a camera mp4, 8.1.2, 2026-12-06).
     const creationTimeArg = () => {
         const t = String(getTagCI(file?.ffProbeData?.format?.tags, 'creation_time') || '').trim();
         return t ? ` -metadata "creation_time=${escMeta(t)}"` : '';
@@ -1588,7 +1590,9 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     // keeps only its last name, and a nested chapter is dropped and a hidden one shown (mkvmerge 104 files through every plugin's write, jellyfin-ffmpeg
     // 8.1.2, 2026-12-05 and -06). Tdarr's scan runs ffprobe without -show_chapters, so the reading is mediaInfo's: a Menu track per edition, its chapters
     // keyed by start time in edition order, each name led by its language ('en:Opening - fr:Ouverture'), an und one by none. mediaInfo lists a nested or
-    // hidden chapter like any other, so neither is said.
+    // hidden chapter like any other, so neither is said, and a nested chapter can skew the count either way: the demuxer drops it while the count keeps it,
+    // and one starting past its edition's last top-level chapter raises the start a later edition is tested against (nested at 3 s under a chapter at 1 s,
+    // then a second edition from 0:00 at 1.5, 2 and 2.5 s: the line says 4, ffprobe 8.1.2 loses 2). No probe Tdarr runs gives a chapter's nesting.
     const chapterLossLine = () => {
         if (!isMatroskaFamily(file?.container)) return '';
         const LANG = /^[a-z]{2,3}(?:-[A-Za-z0-9]{2,8})*:/;
@@ -6246,23 +6250,27 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         // With guard_captions off nothing protects captions, so an encode on an encoder that drops them says so where the file holds them: Tdarr's
         // library caption scan is free, and the bounded probe (probeA53Captions) runs only on a video up to 1080 lines tall - 0.2-1.7 s on real broadcast
         // captures (an MPEG-2 1080i ATSC capture, a 10-minute DVB one, an H.264 1080i one) against 13-15 s on 4K HEVC and H.264 sources, whatever their
-        // length (jellyfin ffprobe 8.1.2, 2026-12-06). A file sub_worker has stripped (`removed`) is judged by the probe alone: the scan predates it.
+        // length (jellyfin ffprobe 8.1.2, 2026-12-06). A file sub_worker has stripped (`removed`) is judged by the probe alone: the scan predates it. An
+        // 'unreliable' encoder (A53_CAP) keeps captions on most runs, so its line says this encode may lose them.
         const CC_LOSS_PROBE_MAX_HEIGHT = 1080;
         const captionLossLine = (sel) => {
-            if (guardCaptionsOn || ccExported || !['drop', 'error', 'unreliable'].includes(a53ClassOf(targetCodecName, sel.family))) return '';
+            const a53 = a53ClassOf(targetCodecName, sel.family);
+            if (guardCaptionsOn || ccExported || !['drop', 'error', 'unreliable'].includes(a53)) return '';
             const scan = !ccAlreadyGone && file.hasClosedCaptions === true;
             const probed = !scan && srcHeight > 0 && srcHeight <= CC_LOSS_PROBE_MAX_HEIGHT && probeA53Captions(file.file,
                 deriveFfprobePath(ffmpegPathOf(otherArguments)), primary.index, injectedCap && injectedCap.captions !== 'probe' ? injectedCap.captions === true
                     : undefined) === true;
             return scan || probed ? `☒${pTag}[guard_captions=disabled] Closed captions found by ${scan ? 'the library caption scan' : 'a bitstream scan'} -`
-                + ` ${sel.encoderName} cannot carry them, so this encode loses them; guard_captions=enabled keeps them, or run sub_worker's embedded_cc first\n`
+                + ` ${sel.encoderName} ${a53 === 'unreliable' ? 'keeps them on most runs but not every one, so this encode may lose them'
+                    : 'cannot carry them, so this encode loses them'}; guard_captions=enabled keeps them, or run sub_worker's embedded_cc first\n`
                 : '';
         };
         // What else an encode loses, said beside its encoder's lines. Depth past 10 bits and 4:2:2 or 4:4:4 chroma: every encode here writes 4:2:0 at most
         // 10 bits (a 12-bit HEVC Rext and a lossy 4:2:2 H.264 came out yuv420p10le, jellyfin-ffmpeg 8.1.2, 2026-12-05), which the summary's 10bit token
-        // cannot show. An odd width or height, cropped by a row or a column (buildVideoArgs). Interlaced signalling with deinterlace off: the fields are
+        // cannot show. An odd width or height, cropped by a row or a column (buildVideoArgs). Interlaced signalling with no repair: the fields are
         // encoded woven into progressive frames, so a .ts keeps no field order at all and other containers only their own flag (an MPEG-2 1080i .ts
-        // through libx265 and VideoToolbox, tt to none in .ts, tt to tb in mkv and mp4). An MPEG-2 active format description, which no encoder here writes
+        // through libx265 and VideoToolbox, tt to none in .ts, tt to tb in mkv and mp4) - where the detector found progressive pictures, only that flag
+        // is said to go, since nothing there is interlaced. An MPEG-2 active format description, which no encoder here writes
         // (VideoToolbox, libx265, libx264, from a real ATSC capture), read off the first frame (frameHdrCopies) of an MPEG-2 source alone. Pan-scan is not
         // said: the 8.1.2 MPEG-2 decoder puts an AVPanScan entry on every frame, zeroed where the stream has no pan-scan vectors (three MPEG-2 sources
         // with no picture display extension read one), so it cannot tell a file that has them. The output format is -pix_fmt's, or on VAAPI the format= the
@@ -6288,9 +6296,13 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
             }
             const fieldOrder = String(primary.field_order || '').trim().toLowerCase();
             if (['tt', 'bb', 'tb', 'bt'].includes(fieldOrder) && !deinterlaceNeeded()) {
-                lines.push(`☒${pTag}[deinterlace=${deinterlaceOpt}] The interlaced video (field order ${fieldOrder}) is encoded as progressive frames - ${
-                    TS_FAMILY_EXTS.includes(dstContainer) ? `a .${dstContainer} keeps no field order, so players no longer deinterlace it`
-                        : 'only the container still marks it interlaced'}${deinterlaceOpt === 'disabled' ? '; deinterlace=enabled repairs it first' : ''}\n`);
+                const ts = TS_FAMILY_EXTS.includes(dstContainer);
+                lines.push(idet().kind === 'progressive'
+                    ? `☒${pTag}[deinterlace=${deinterlaceOpt}] The field-order flag (${fieldOrder}) is dropped from the encoded video - the detector found`
+                        + ` progressive pictures${ts ? `, and a .${dstContainer} keeps no field order` : '; only the container still marks it interlaced'}\n`
+                    : `☒${pTag}[deinterlace=${deinterlaceOpt}] The interlaced video (field order ${fieldOrder}) is encoded as progressive frames - ${
+                        ts ? `a .${dstContainer} keeps no field order, so players no longer deinterlace it` : 'only the container still marks it interlaced'}${
+                        deinterlaceOpt === 'disabled' ? '; deinterlace=enabled repairs it first' : ''}\n`);
             }
             const frame = srcCodecName === 'mpeg2video' ? frameHdrCopies(file.file, primary.index) : null;
             if (frame?.afd) {
