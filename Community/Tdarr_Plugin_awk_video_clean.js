@@ -17,7 +17,7 @@ const details = () => ({
                      -No probe Tdarr runs can see four things every ffmpeg remux loses, so no log line names them: a Matroska track its author disabled
                      comes back enabled, a nested chapter is dropped and a hidden one shown, an ordered edition loses its ordered flag and plays as a plain
                      chapter list, and tags set at several Matroska levels with no level name collapse into one.\n\n`,
-    Version: '3.999.127',
+    Version: '3.999.128',
     Tags: 'pre-processing,ffmpeg,video only,hevc,h265,h264,av1,configurable',
     Inputs: [
         {
@@ -3114,6 +3114,8 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     const VAAPI_VENDORS = ['0x8086', '0x1002', ''];
     const QSV_VENDORS = ['0x8086', ''];
     const AMF_VENDORS = ['0x1002', ''];
+    // The render nodes a vaapi or qsv encode may also decode on (hwDecodeOf): Intel's alone, the only vendor whose decode was measured.
+    const HW_DECODE_VENDORS = ['0x8086'];
     const nodesFor = (cap, vendors) => (cap.renderNodes || []).filter((n) => vendors.includes(n.vendor));
 
     // Query the ffmpeg build's encoder list + hardware presence for this node: encoders from `-encoders`, NVIDIA from nvidia-smi, VAAPI/QSV from the
@@ -3174,8 +3176,8 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     };
 
     // The encoders THIS node may use for a file, in the order they are tried. method_encoder picks the list - see the comment on `families` below. Returns
-    // the node facts and a LAZY generator, hardware(), yielding { family, encoderName, device, label } for each hardware candidate that passes the cheap
-    // filters (in this build, detected, an encoder for this codec, and the one-frame confirm where presence is ambiguous), pushing the node-pinned
+    // the node facts and a LAZY generator, hardware(), yielding { family, encoderName, device, label, decodeNode } for each hardware candidate that passes
+    // the cheap filters (in this build, detected, an encoder for this codec, and the one-frame confirm where presence is ambiguous), pushing the node-pinned
     // family's fallback reason as it goes. Lazy, because a caller that needs only the first candidate (firstHardwareEncoder) must not pay every later
     // family's confirm encode. Tests inject a capability object + platform via otherArguments.__awkCap (workerType and nodeHardwareType sit on
     // otherArguments itself) to avoid any real ffmpeg/nvidia-smi spawn.
@@ -3270,17 +3272,22 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
                     continue;
                 }
                 // vaapi is one candidate per render node it may drive, named by its node only when there is more than one; every other family is one.
-                const devices = family === 'vaapi' ? nodesFor(cap, VAAPI_VENDORS).map((n) => n.path) : [null];
-                for (const [i, device] of devices.entries()) {
-                    const label = devices.length > 1 ? `${encoderName}@${device.split('/').pop()}` : encoderName;
-                    const c = { family, encoderName, device, label };
+                // decodeNode is the Intel node a Linux vaapi or qsv encode may decode on: vaapi's own, or for qsv the first Intel one, which FFmpeg opens
+                // for its encode too.
+                const nodes = family === 'vaapi' ? nodesFor(cap, VAAPI_VENDORS) : [null];
+                const intelPath = (n) => (platform === 'linux' && n && HW_DECODE_VENDORS.includes(n.vendor) ? n.path : null);
+                for (const [i, node] of nodes.entries()) {
+                    const device = node ? node.path : null;
+                    const label = nodes.length > 1 ? `${encoderName}@${device.split('/').pop()}` : encoderName;
+                    const decodeNode = family === 'vaapi' ? intelPath(node) : family === 'qsv' ? intelPath(nodesFor(cap, HW_DECODE_VENDORS)[0]) : null;
+                    const c = { family, encoderName, device, label, decodeNode };
                     // Confirm with one probe when presence is ambiguous, and always for AV1 hardware (generation can't be inferred).
                     if (presence === 'probe' || targetCodec === 'av1') {
                         const probeIn = family === 'vaapi' ? `-vaapi_device ${device}` : '';
                         const probeFilter = family === 'vaapi' ? 'format=nv12,hwupload' : '';
                         if (!confirm(c, probeIn, probeFilter)) {
                             unconfirmed.push(label);
-                            pushFallbackNote(family, `${label} did not initialise on this node`, i < devices.length - 1);
+                            pushFallbackNote(family, `${label} did not initialise on this node`, i < nodes.length - 1);
                             continue;
                         }
                     }
@@ -3294,8 +3301,8 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
             cpuReachable: !!forceCpu || families.includes('cpu') };
     };
 
-    // The hardware encoder this node would take first, with no test encode and no log line - { family, encoderName, device, label }, or { family: 'cpu' }
-    // when it has none. Asked only for a counterfactual: guard_dv's memory trade-off (memoryCheckInner) and the failure endings' hint (untried) for guard_dv
+    // The hardware encoder this node would take first, with no test encode and no log line - a hardware() candidate, or { family: 'cpu' } when it
+    // has none. Asked only for a counterfactual: guard_dv's memory trade-off (memoryCheckInner) and the failure endings' hint (untried) for guard_dv
     // and for a CPU worker. The transcode itself walks the whole plan (resolveEncodeEncoder).
     const firstHardwareEncoder = ({ targetCodec, encoderOpt, otherArguments }) => {
         const first = encoderPlan({ targetCodec, encoderOpt, otherArguments, forceCpu: false }).hardware().next();
@@ -3896,7 +3903,9 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     // `nvdec` is the same codec decoded on NVDEC, which an nvenc encode runs wherever nvencDecodeArgs allows it (nvdecPreset's list minus NVDEC_UNSAFE_CODECS).
     // Measured 2026-10-18 on the 20-core nvenc node as hevc_nvenc encodes at 2, 5 and 16 decoder threads (linear, R^2 0.996-0.997) and at 2160p and 1080p
     // output; both sources were 4K, so a row's nvdec figure and hevc_nvenc's base share one measured sum, split at that base. An NVDEC codec with no figure
-    // here keeps its software one, which for h264 (measured both ways) is 2% under the NVDEC peak on a 4-core node and above it from 6 cores up.
+    // here keeps its software one, which for h264 (measured both ways) is 2% under the NVDEC peak on a 4-core node and above it from 6 cores up. A VA-API
+    // decode (a Linux vaapi or qsv encode, hwDecodeOf) has no `vaapi` figure yet, so it keeps the software one too - an estimate until memprobe's dec:hw
+    // rows measure it on an Intel node.
     const MEM_DECODER = {
         mpeg2video: { def: 7.1,  slice: 7.1,  perThread: 0 },
         vp9:        { def: 14.3, slice: 8.2,  perThread: 1.7 },
@@ -3932,8 +3941,8 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     // larger reading carried since over-stating only hardens a warning. Without these terms every peak row on the 20-core node read 26-166% over the model (the
     // 4-core one within 5%). The refusal's floor, the single-thread lower bound, never reads them: a bigger node moves the warning but never causes a refusal.
     //   * Decode - MEM_DECODER's perThread, MB per extra decoder thread per SOURCE megapixel; a slice decode adds nothing per thread, so it carries none. A
-    //     hardware encode decodes frame-threaded on the CPU and this term was its whole growth with cores (+43 MB a thread at 4K, as much as the decode alone),
-    //     except nvenc's, which decodes on NVDEC where the codec allows and grows by MEM_DECODER's nvdec perThread instead (10-19 MB a thread at 4K).
+    //     hardware encode decoding on the CPU decodes frame-threaded and this term was its whole growth with cores (+43 MB a thread at 4K, as much as the
+    //     decode alone), while nvenc's NVDEC decode grows by MEM_DECODER's nvdec perThread instead (10-19 MB a thread at 4K).
     //   * Encode - MEM_ENCODER's perCore, MB per extra visible core per OUTPUT megapixel. libx264 runs 1.5 threads a core at 9.7 each; x265's pool runs one a
     //     core at 5.4, its frame-thread steps included; libsvtav1's memory is not a clean function of its lp setting, so its figure is fitted between the
     //     default-threaded runs of the 4- and 20-core nodes.
@@ -4107,7 +4116,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     // measured row: a fabricated number could refuse a file that would have encoded perfectly well, and there is no input a user could set to override it.
     // Both row lookups above go through tableGet, which is why a crafted codec or encoder name cannot resolve to an inherited Object.prototype member.
     const memoryEstimate = ({ family, encoderName, srcCodec, srcIs10, srcW, srcH, dispH, outH, want10, speedName, cores,
-        sliceOn, nvdecSource, tonemapOn, deintOn, floor }) => {
+        sliceOn, hwDecoder, tonemapOn, deintOn, floor }) => {
         const row = memEncoderRow(encoderName, family);
         if (!row) return null;
         const srcMpix = (Number(srcW) * Number(srcH)) / 1e6;
@@ -4116,19 +4125,20 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         if (!Number.isFinite(srcMpix) || srcMpix <= 0 || !(Number(dispH) > 0) || !(Number(outH) > 0)) return null;
         const outMpix = srcMpix * ((Number(outH) / Number(dispH)) ** 2);
         const dec = memDecoderRow(srcCodec, srcIs10);
-        // An unmeasured source codec contributes no decode term rather than a guessed one - it under-states the peak, which under-warns and under-refuses. An
-        // nvenc encode decodes on NVDEC wherever the source codec allows (nvdecSource), costed by the row's nvdec figure where it has one, and -thread_type
-        // slice rides a CPU encode only, so a hardware alternative quoted beside one is costed frame-threaded.
-        const nvdec = family === 'nvenc' && nvdecSource && dec && dec.nvdec ? dec.nvdec : null;
+        // An unmeasured source codec contributes no decode term rather than a guessed one - it under-states the peak, which under-warns and under-refuses. A
+        // hardware decode (hwDecoder, hwDecodeOf's answer) is costed by the row's figure for that decoder where it has one (MEM_DECODER's nvdec), and
+        // otherwise as the software decode, and -thread_type slice rides a CPU encode only, so a hardware alternative quoted beside one is costed
+        // frame-threaded.
+        const hw = hwDecoder && dec ? tableGet(dec, hwDecoder, null) : null;
         const slice = sliceOn && family === 'cpu';
-        const kDec = nvdec ? nvdec.def : dec ? (slice ? dec.slice : dec.def) : 0;
+        const kDec = hw ? hw.def : dec ? (slice ? dec.slice : dec.def) : 0;
         const mb = (want10 ? row.base10 : row.base8) + kDec * srcMpix + (want10 ? row.kEnc10 : row.kEnc8) * outMpix;
         // A row's own `preset` ratios replace MEM_PRESET's in the floor as well as in the expected peak: a borrowed fastest-preset discount puts the bound
         // above or below what that encoder can really be squeezed to, and above it the refusal fails a file that would have fit.
         const presets = row.preset || MEM_PRESET;
         if (floor) return mb * (row.floor || 1) * presets.fast * MEM_CONTENT_MARGIN;
         const cpu = memCpuCount(cores);
-        const perThread = nvdec ? nvdec.perThread : (dec && !slice ? dec.perThread : 0);
+        const perThread = hw ? hw.perThread : (dec && !slice ? dec.perThread : 0);
         const decodeThreadMb = perThread ? Math.max(0, memDecodeThreads(dec, cpu) - memDecodeThreads(dec, MEM_FIT_CORES)) * perThread * srcMpix : 0;
         const coreMb = row.perCore ? Math.max(0, Math.min(cpu, MEM_MAX_CORES) - MEM_FIT_CORES) * row.perCore * outMpix : 0;
         return (mb + decodeThreadMb + coreMb + memFilterSurcharge(tonemapOn, deintOn)) * (presets[speedName] || 1);
@@ -4145,14 +4155,57 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     // size check notices. The other 14 decoded normally (7.1.4), so it cannot be told apart per file. The encode stays on the GPU; only the decode moves.
     // awk-ffmpeg-test's memprobe reads this table for its NVDEC mirror.
     const NVDEC_UNSAFE_CODECS = ['mpeg4'];
-    // The decode-side flags of an nvenc encode: '-hwaccel cuda' (system-memory frames) where NVDEC may decode the primary video, else '' (software).
-    // buildVideoArgs emits it and the memory model costs it, so the two cannot disagree about which decode runs. The unsafe test reads BOTH this plugin's
-    // primary (primaryCodec) and nvdecPreset's, because they can differ: nvdecPreset skips only attached_pic, so a timed-thumbnail or still-image track
-    // ahead of the real video makes it judge that track, while -hwaccel (no stream specifier) reaches the one video stream actually decoded.
+    // The (profile, pixel format) a Linux vaapi or qsv encode decodes on its Intel render node, per source codec: on jellyfin-ffmpeg 8.1.2 (N150, 2026-12-05)
+    // each decoded pixel-identical to the software decoder, three real 1080i H.264 clips included (none carried film grain, which hwDecodeOf keeps in
+    // software), and its hevc_qsv encode came out byte-identical, deinterlaced or not, for 1-23% less CPU (user + sys) at the same wall time. Re-measured
+    // 2026-12-08 on Gen 12 (N150), Gen 9.5 (J4125) and Gen 9 (Skylake), decode only: every listed shape identical on all three - field-coded High and Main
+    // H.264, interlaced H.264 and the 720p downscale and bwdif chains included; where a GPU has no decoder for one (Skylake: HEVC Main 10, VP9) ffmpeg
+    // falls back to software and exits 0. A DAMAGED picture is the exception: the GPU flags it, the download fails and the encode stops (exit 251, 'Failed
+    // to sync surface ... internal decoding error') on all three, where the software decode conceals it and writes the whole file - 10 of 10 damaged
+    // H.264, HEVC and field-coded broadcast files, dropouts and bit errors, .ts and remuxed .mkv. The owner kept the hardware decode: such a failure
+    // flags a damaged recording. clean_and_remux's recover_bad_data=aggressive (+discardcorrupt) repairs a dropout - its copies encoded whole - but not
+    // bit errors, which no packet flag marks; method_encoder=cpu encodes either. MPEG-2 is not bit-exact (decode PSNR 69-74 dB), MPEG-4 Part 2 and 4:2:2
+    // H.264 fall back to software, and every other shape is unmeasured, so each decodes in software. So does AV1: under -hwaccel ffmpeg picks its native
+    // av1 decoder, which has no software path, so on a GPU with no AV1 decode (every Intel before Gen 12) the decode fails instead of falling back ('Your
+    // platform doesn't support hardware accelerated AV1 decoding', exit 69, measured through VideoToolbox on the Mac, 8.1.2). Windows qsv and AMD render
+    // nodes decode in software until a node measures them.
+    const VAAPI_DECODE_SHAPES = {
+        h264: { High: 'yuv420p', Main: 'yuv420p' },
+        hevc: { Main: 'yuv420p', 'Main 10': 'yuv420p10le' },
+        vp9: { 'Profile 0': 'yuv420p', 'Profile 2': 'yuv420p10le' },
+    };
+    // How the encode line names a hardware decode, by hwDecodeOf's decoder.
+    const HW_DECODER_LABEL = { nvdec: 'NVDEC', vaapi: 'VA-API' };
+    // What the encode line adds to a VA-API decode, so the job report beside a 'Failed to sync surface' stop names the cause and both remedies
+    // (VAAPI_DECODE_SHAPES has the measurement).
+    const VAAPI_DAMAGE_NOTE = ' - a damaged picture stops it: clean_and_remux\'s recover_bad_data=aggressive repairs a dropout, method_encoder=cpu any damage';
+    // The decode-side flags of an nvenc encode: '-hwaccel cuda' (system-memory frames) where NVDEC may decode the primary video, else '' (software). The
+    // unsafe test reads BOTH this plugin's primary (primaryCodec) and nvdecPreset's, because they can differ: nvdecPreset skips only attached_pic, so a
+    // timed-thumbnail or still-image track ahead of the real video makes it judge that track, while -hwaccel (no stream specifier) reaches the one video
+    // stream actually decoded.
     const nvencDecodeArgs = (file, primaryCodec) => {
         const { getNvdecHwaccelPreset, getPrimaryVideoCodec } = require('../methods/nvdecPreset');
         return [primaryCodec, getPrimaryVideoCodec(file)].some((c) => NVDEC_UNSAFE_CODECS.includes(c)) ? ''
             : getNvdecHwaccelPreset(file, { softwareFrames: true });
+    };
+    // The decode-side flags of a hardware encode on candidate c, and the decoder they run: { args, decoder } with decoder 'nvdec', 'vaapi' or '' (software).
+    // buildVideoArgs emits args, so the test encode runs them too, and the memory model costs decoder, so the three cannot disagree about which decode runs.
+    // A GPU tonemap island replaces nvenc's NVDEC decode; a VA-API decode never runs beside any tonemap (the owner keeps the tonemap on a software decode,
+    // picture first). A 10-bit source into an 8-bit encode decodes in software too: swscale converts the hardware's p010le to nv12 differently from the
+    // software decoder's yuv420p10le (chroma PSNR 55 dB, luma identical; a resize or a deinterlace converts both alike), measured on the Mac's 8.1.2. So
+    // does an H.264 or HEVC stream unless its first frame reads free of film grain (grainFree): the software decoder synthesizes the grain an SEI signals
+    // into every frame and any hwaccel decode skips that (FFmpeg 8.1 needs_fg), so the encode would lose it - all 48 frames of an H.264 High and an HEVC
+    // Main stream did (Y PSNR 37 dB) under -hwaccel videotoolbox, which the same generic test covers (8.1.2). VP9 has no film-grain syntax, so it is
+    // never read.
+    const hwDecodeOf = ({ family, decodeNode }, { file, srcCodec, srcProfile, srcPixFmt, want10Bit, tonemap, gpuTonemap, grainFree }) => {
+        if (family === 'nvenc') {
+            const args = gpuTonemap ? '' : nvencDecodeArgs(file, srcCodec);
+            return { args, decoder: args ? 'nvdec' : '' };
+        }
+        const shape = tableGet(tableGet(VAAPI_DECODE_SHAPES, srcCodec, {}), srcProfile, '');
+        const vaapi = !!decodeNode && !tonemap && shape !== '' && shape === srcPixFmt && (want10Bit || shape !== 'yuv420p10le')
+            && (srcCodec === 'vp9' || grainFree());
+        return vaapi ? { args: `-hwaccel vaapi -hwaccel_device ${decodeNode}`, decoder: 'vaapi' } : { args: '', decoder: '' };
     };
 
     // The primaries and matrix a tonemap stamps as read rather than filling (colourStamp): an SDR value, so never stamped by a preserve, but a correctly
@@ -4162,14 +4215,15 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     const CHROMA_SITINGS = ['left', 'center', 'topleft', 'top', 'bottomleft', 'bottom'];
 
     // Build the video-encode arguments for the chosen encoder: decode-side (input) flags + the output -c:v block (encoder, quality, speed, pixel format, the
-    // video filter chain, QuickTime fourCC). Returns { inputSide, videoOut } for the preset and the same arguments as argv arrays for the test encode,
-    // split from the same parts so the two cannot differ (the filter chain is the one token the preset quotes). The encoder takes its colour tags from the
-    // frames, so an HDR re-encode's colour is the stamp's job (colourStamp, see where the caller builds it). Decode stays on software frames (nvenc via
-    // the shared nvdecPreset helper) so one CPU scale filter and -pix_fmt path work uniformly across families; VAAPI is the exception - it needs its frames
-    // uploaded, so it carries an explicit device (the candidate's render node) + format,hwupload filter.
-    const buildVideoArgs = ({ family, encoderName, device, targetCodec, qNorm, speed, want10Bit, willDownscale, outHeight, dstContainer, file, srcCodec,
-        tonemap, tonemapBackend, colourStamp, chromaSiting, tonemapNoRpu, preserveDv, preserveDvNoBase, iptC2Relabel, deintFilter, dropCaptions, sliceDecode,
-        oddSize, preferPacket }) => {
+    // video filter chain, QuickTime fourCC). Returns { inputSide, videoOut } for the preset, the same arguments as argv arrays for the test encode, split
+    // from the same parts so the two cannot differ (the filter chain is the one token the preset quotes), and the hardware decoder the input side runs
+    // (hwDecodeOf's decoder, '' for software) for the encode line. The encoder takes its colour tags from the frames, so an HDR re-encode's colour is the
+    // stamp's job (colourStamp, see where the caller builds it). Decoded frames always land in system memory - a software decode, or a hardware one
+    // downloaded (hwDecodeOf) - so one CPU filter chain and -pix_fmt path work uniformly across families; VAAPI's encoder is the exception - it needs its
+    // frames uploaded, so it carries an explicit device (the candidate's render node) + format,hwupload filter.
+    const buildVideoArgs = ({ family, encoderName, device, decodeNode, targetCodec, qNorm, speed, want10Bit, willDownscale, outHeight, dstContainer, file,
+        srcCodec, srcProfile, srcPixFmt, tonemap, tonemapBackend, colourStamp, chromaSiting, tonemapNoRpu, preserveDv, preserveDvNoBase, iptC2Relabel,
+        deintFilter, dropCaptions, sliceDecode, oddSize, preferPacket, grainFree }) => {
         const vaDevice = device || VAAPI_DEVICE;
         const { getNvenc10BitFormatArg } = require('../methods/nvdecPreset');
         const qualityArg = nativeQuality(targetCodec, family, qNorm);
@@ -4187,6 +4241,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         const gpuTmOpts = `${tonemapNoRpu ? 'apply_dovi=0:' : ''}${GPU_TONEMAP_OPTS}`;   // tonemapNoRpu: see where the caller sets it
         const gpuIsland = `format=p010le,hwupload,tonemap_${tonemapBackend}=${gpuTmOpts}${outFmt},hwdownload,format=${outFmt}`;
         const tmDevice = `-init_hw_device ${tonemapBackend}=tm -filter_hw_device tm`;   // single-device families: the island replaces any hwaccel decode
+        const hwDecode = hwDecodeOf({ family, decodeNode }, { file, srcCodec, srcProfile, srcPixFmt, want10Bit, tonemap, gpuTonemap: useGpuTm, grainFree });
         const pushTonemap = (fmt) => {   // the tonemap island (GPU) or tonemapx (CPU), then an optional trailing format filter; the downscale is NOT here
             if (tonemap) vf.push(useGpuTm ? gpuIsland : cpuTonemap);
             if (fmt) vf.push(fmt);
@@ -4224,12 +4279,12 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         }
 
         if (family === 'nvenc') {
-            inputSide = useGpuTm ? tmDevice : nvencDecodeArgs(file, srcCodec);
+            inputSide = useGpuTm ? tmDevice : hwDecode.args;
             pushTonemap();
             parts.push(useGpuTm ? `-pix_fmt ${want10Bit ? 'p010le' : 'yuv420p'}`
                 : (want10Bit ? getNvenc10BitFormatArg(file, { softwareFrames: true }).trim() : '-pix_fmt yuv420p'));
         } else if (family === 'qsv') {
-            if (useGpuTm) inputSide = tmDevice;
+            inputSide = useGpuTm ? tmDevice : hwDecode.args;
             pushTonemap();
             if (want10Bit) { parts.push('-pix_fmt p010le'); if (targetCodec === 'hevc') parts.push('-profile:v main10'); } else parts.push('-pix_fmt nv12');
         } else if (family === 'vaapi') {
@@ -4238,7 +4293,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
                 vf.push(`format=p010le,hwupload=derive_device=opencl,tonemap_opencl=${gpuTmOpts}${outFmt}`
                     + `,hwdownload,format=${outFmt},hwupload=derive_device=vaapi`);
             } else {
-                inputSide = `-vaapi_device ${vaDevice}`;
+                inputSide = [hwDecode.args, `-vaapi_device ${vaDevice}`].filter(Boolean).join(' ');
                 pushTonemap(`format=${want10Bit ? 'p010' : 'nv12'}`);
                 vf.push('hwupload');
             }
@@ -4293,7 +4348,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         if (preferPacket) inputSide = `${inputSide}${inputSide ? ' ' : ''}-side_data_prefer_packet ${preferPacket}`;
         const vfArg = vf.length ? ` -filter:v:0 "${vf.join(',')}"` : '';   // :v:0 - filtering a copied secondary video stream would error
         const videoParts = parts.filter(Boolean).join(' ');
-        return { inputSide, videoOut: `${videoParts}${vfArg}`, inputArgv: splitWs(inputSide),
+        return { inputSide, videoOut: `${videoParts}${vfArg}`, inputArgv: splitWs(inputSide), decoder: hwDecode.decoder,
             videoArgv: [...splitWs(videoParts), ...(vf.length ? ['-filter:v:0', vf.join(',')] : [])] };
     };
 
@@ -4750,17 +4805,23 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         return MDCV_PARTS.filter(([, p, q]) => !agree(p) || !agree(q)).map((part) => `${part[0]} ${show(a, part)}${sep}${show(b, part)}`).join(', ');
     };
     // The decoder's copies of a video's static HDR10 metadata, from one first-frame read -> { mdcv, cll } (hdrCopiesOf), rpu, whether that frame carries
-    // a Dolby Vision RPU, and afd, whether it carries an active format description - or null when the read failed or decoded no frame. It shows the
-    // stream's copy of each type wherever the stream has one and the container's otherwise - what a re-encode takes without -side_data_prefer_packet.
-    // frame_side_data is the spelling that prints the entries: frame=side_data_list prints empty objects (8.1.2). 0.08-0.13 s on a 4K HEVC, read once per
-    // stream (frameReads), so the Dolby Vision RPU gate and hdrCopyPlan share it. The harness answers from __awkCap.frameSideData[<absolute stream
-    // index>] - the read's stdout, or a function given the argv and spawn options that returns it - and never spawns; a missing key reads as a failed read.
+    // a Dolby Vision RPU, afd, whether it carries an active format description, and grain, whether it carries film-grain parameters - or null when the
+    // read failed or decoded no frame. It shows the stream's copy of each type wherever the stream has one and the container's otherwise - what a
+    // re-encode takes without -side_data_prefer_packet. frame_side_data is the spelling that prints the entries: frame=side_data_list prints empty objects
+    // (8.1.2). It reads two packets: a field-coded (PAFF) H.264 stream - broadcast, AVCHD - stores each field as a packet of its own, so one packet decodes
+    // no frame (four real 1080i files and three remuxes of one, 8.1.2). On 46 H.264, HEVC, AV1, VP9 and MPEG-2 files, frames[0] is the same picture as
+    // one packet's, with the same entries read here (8.1.2); an MPEG-2 .ts whose first packet is a picture it cannot decode reads the I frame behind it,
+    // and an H.264 .ts cut mid-GOP reads no frame at all, so hwDecodeOf decodes it in software. A decoder lists film grain only under -export_side_data
+    // film_grain, which changed no other entry on 13 SDR H.264/HEVC, HDR10+, HDR Vivid, Dolby Vision, AV1 and MPEG-2 files and added only the grain on an
+    // AV1 film-grain stream (8.1.2). 0.15-0.28 s on a 4K HEVC or AV1, read once per stream (frameReads), so the Dolby Vision RPU gate, hdrCopyPlan and
+    // hwDecodeOf share it. The harness answers from __awkCap.frameSideData[<absolute stream index>] - the read's stdout, or a function given the argv and
+    // spawn options that returns it - and never spawns; a missing key reads as a failed read.
     const frameReads = new Map();
     const frameHdrCopies = (filePath, absIndex) => {
         const key = `${absIndex} ${filePath}`;
         if (frameReads.has(key)) return frameReads.get(key);
-        const args = ['-v', 'error', '-select_streams', String(absIndex), '-read_intervals', '%+#1', '-show_entries', 'frame_side_data', '-of', 'json',
-            filePath];
+        const args = ['-v', 'error', '-export_side_data', 'film_grain', '-select_streams', String(absIndex), '-read_intervals', '%+#2', '-show_entries',
+            'frame_side_data', '-of', 'json', filePath];
         const opts = { encoding: 'utf8', maxBuffer: HDR_COPY_PROBE_MAX_BYTES, timeout: HDR_COPY_PROBE_TIMEOUT_MS, killSignal: 'SIGKILL',
             stdio: ['ignore', 'pipe', 'ignore'] };
         let stdout = null;
@@ -4780,7 +4841,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
             const types = (Array.isArray(frame?.side_data_list) ? frame.side_data_list : []).map((sd) => String(sd?.side_data_type || '').trim());
             if (frame) {
                 copies = { ...hdrCopiesOf(frame.side_data_list), rpu: types.some((t) => /^dolby vision (rpu data|metadata)$/i.test(t)),
-                    afd: types.some((t) => /^active format description$/i.test(t)) };
+                    afd: types.some((t) => /^active format description$/i.test(t)), grain: types.some((t) => /^film grain parameters$/i.test(t)) };
             }
         } catch (e) { copies = null; }
         frameReads.set(key, copies);
@@ -5712,17 +5773,19 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         // a test-encode line names, and the predicted output stream's width (an odd one less the column the crop takes, as outHeight).
         const outWidth = willDownscale && dispHeight > 0 ? Math.max(2, Math.round(dispWidth * outHeight / dispHeight / 2) * 2) : dispWidth - (dispWidth % 2);
 
-        // Neither the node's budget nor the NVDEC answer depends on the candidate, so each is read once per file, by the first check that needs it: the
-        // budget is a sysctl spawn on macOS and a set of cgroup and mountinfo reads on Linux. A read that throws leaves its memo unset, so the next
-        // candidate's check reads it again.
+        // The node's budget does not depend on the candidate, so it is read once per file, by the first check that needs it: a sysctl spawn on macOS and a
+        // set of cgroup and mountinfo reads on Linux. A read that throws leaves the memo unset, so the next candidate's check reads it again.
         let memBudget;
         const nodeBudget = () => (memBudget === undefined ? (memBudget = memNodeBudget(otherArguments)) : memBudget);
-        // Whether an nvenc encode of this file decodes on NVDEC, by the same call buildVideoArgs makes (nvencDecodeArgs); false for any other family, the only
-        // one memoryEstimate reads it for. A tonemap run is costed as the software decode its GPU island runs (the backend is resolved after this check); for
-        // hevc10, the HDR codec with an NVDEC figure, that is the larger.
-        let nvdecMemo;
-        const nvdecSourceFor = (family) => family === 'nvenc'
-            && (nvdecMemo === undefined ? (nvdecMemo = !tonemap && nvencDecodeArgs(file, srcCodecName) !== '') : nvdecMemo);
+        // The primary video's shape and whether its first frame reads free of film grain (a failed read is not), as hwDecodeOf reads them for
+        // buildVideoArgs and the memory model alike.
+        const srcProfile = String(primary.profile || '').trim();
+        const srcPixFmt = String(primary.pix_fmt || '').trim();
+        const srcGrainFree = () => frameHdrCopies(file.file, primary.index)?.grain === false;
+        // The hardware decoder an encode on candidate c runs at bit depth want10, by the call buildVideoArgs makes. A tonemap run is costed as the software
+        // decode its GPU island runs (the backend is resolved after this check); for hevc10, the HDR codec with an NVDEC figure, that is the larger.
+        const hwDecoderFor = (c, want10) => hwDecodeOf(c, { file, srcCodec: srcCodecName, srcProfile, srcPixFmt, want10Bit: want10, tonemap,
+            gpuTonemap: tonemap, grainFree: srcGrainFree }).decoder;
         // Say what an encode will cost the node BEFORE ffmpeg is ever spawned: a refusal where it provably cannot fit, a warning where it will fit only by
         // swapping. See the ENCODE MEMORY MODEL block for the coefficients, and for why the refusal reads a single-frame-thread FLOOR rather than the expected
         // figure. It decides nothing itself: resolveEncodeEncoder drops a refused candidate and tries the next, and emits the warnings of the one it uses, so
@@ -5734,7 +5797,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
             if (!budget || budget.scope === 'unknown') return none;
             const common = { family: sel.family, encoderName: sel.encoderName, srcCodec: srcCodecName, srcIs10, srcW: srcWidth, srcH: srcHeight,
                 dispH: dispHeight, outH: outHeight, want10: want10Bit, speedName: speed, cores: budget.cores, sliceOn,
-                nvdecSource: nvdecSourceFor(sel.family) };
+                hwDecoder: hwDecoderFor(sel, want10Bit) };
             const expectOf = (over) => memoryEstimate({ ...common, ...over, tonemapOn: tonemap, deintOn: !!resolveDeintFilter() });
             const floorMb = memoryEstimate({ ...common, floor: true });
             const expectMb = expectOf({});
@@ -5758,7 +5821,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
                     if (alt.family && alt.family !== 'cpu') { hwAlt = alt; forcedBy = 'guard_dv=enabled'; }   // a re-pick: it never ran
                 }
             }
-            const altOver = hwAlt && { family: hwAlt.family, encoderName: hwAlt.encoderName, nvdecSource: nvdecSourceFor(hwAlt.family) };
+            const altOver = hwAlt && { family: hwAlt.family, encoderName: hwAlt.encoderName, hwDecoder: hwDecoderFor(hwAlt, want10Bit) };
             const label = `${outHeight}p ${want10Bit ? '10-bit' : '8-bit'} ${sel.encoderName}`;
             const out = { refuse: null, floor: memGbFromMb(floorMb), allows: memGbFromBytes(limit + budget.swapBytes), lines: [] };
             if (refuse) {
@@ -5771,7 +5834,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
                     if (m !== null) trades.push({ text: `downscale=1080 (~${memGbFromMb(m)})`, mb: m });
                 }
                 if (want10Bit && targetCodecName !== 'h264') {
-                    const m = altFloor({ want10: false });
+                    const m = altFloor({ want10: false, hwDecoder: hwDecoderFor(sel, false) });
                     if (m !== null) trades.push({ text: `method_bitdepth=8 (~${memGbFromMb(m)})`, mb: m });
                 }
                 if (hwAlt) {
@@ -6103,10 +6166,11 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
                 }
                 if (!logOnly && captionGate === 'open' && dropsCaptions(c) && settleCaptions(c)) return { drop: 'captions' };
                 const tm0 = tonemap ? tonemapBackendFor(c.family) : null;
-                const build = (tonemapBackend) => buildVideoArgs({ family: c.family, encoderName: c.encoderName, device: c.device, targetCodec: targetCodecName,
-                    qNorm, speed, want10Bit, willDownscale, outHeight, dstContainer, file, srcCodec: srcCodecName, tonemap, tonemapBackend, colourStamp,
-                    chromaSiting, tonemapNoRpu, preserveDv, preserveDvNoBase, iptC2Relabel: preserveDv && srcIsIptC2, deintFilter: resolveDeintFilter(),
-                    dropCaptions: ccExported, sliceDecode, oddSize: srcWidth % 2 === 1 || srcHeight % 2 === 1, preferPacket: hdrCopyPlan().prefer.join(',') });
+                const build = (tonemapBackend) => buildVideoArgs({ family: c.family, encoderName: c.encoderName, device: c.device, decodeNode: c.decodeNode,
+                    targetCodec: targetCodecName, qNorm, speed, want10Bit, willDownscale, outHeight, dstContainer, file, srcCodec: srcCodecName, srcProfile,
+                    srcPixFmt, tonemap, tonemapBackend, colourStamp, chromaSiting, tonemapNoRpu, preserveDv, preserveDvNoBase,
+                    iptC2Relabel: preserveDv && srcIsIptC2, deintFilter: resolveDeintFilter(), dropCaptions: ccExported, sliceDecode,
+                    oddSize: srcWidth % 2 === 1 || srcHeight % 2 === 1, preferPacket: hdrCopyPlan().prefer.join(','), grainFree: srcGrainFree });
                 let enc = build(tm0);
                 if (!canTest) return { ok: true, enc, tm: tm0, tmWhy: '', mem };
                 const runOne = (e) => runTestEncode({ ...testFacts, inputArgv: e.inputArgv, videoArgv: e.videoArgv, isCpu, logOnly,
@@ -6445,10 +6509,11 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
                     + ' picture - downscale=disabled keeps it\n';
             }
             // A quality past the target's scale encodes at the scale's end (nativeQuality's clamp), so the line then names what is encoded beside the setting,
-            // in words every encoder family shares: only the CPU encoders take it as a crf.
+            // in words every encoder family shares: only the CPU encoders take it as a crf. A hardware decode (hwDecodeOf) is named after it.
             const clamped = cpuCrf !== Math.round(qNorm) + (targetCodecName === 'av1' ? AV1_Q_OFFSET : 0)
                 ? ` (clamped to ${cpuCrf} for ${targetCodecName})` : '';
-            response.infoLog += `☐${pTag}${encodeTag} Transcoding video @ ${sel.encoderName} q${Math.round(qNorm)}${clamped}\n`;
+            const decodedOn = enc.decoder ? `, decoding in hardware (${HW_DECODER_LABEL[enc.decoder]})${enc.decoder === 'vaapi' ? VAAPI_DAMAGE_NOTE : ''}` : '';
+            response.infoLog += `☐${pTag}${encodeTag} Transcoding video @ ${sel.encoderName} q${Math.round(qNorm)}${clamped}${decodedOn}\n`;
             response.infoLog += expectedResultsLine(predictTranscodedVideoToken(), encoded);
             return response;
         };
