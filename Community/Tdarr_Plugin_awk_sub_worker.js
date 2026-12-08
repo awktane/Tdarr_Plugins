@@ -48,7 +48,7 @@ const details = () => ({
                 beside the source, where the output never sees them.\n\nNo probe Tdarr runs can see four things every ffmpeg remux loses, so no log line
                 names them: a Matroska track its author disabled comes back enabled, a nested chapter is dropped and a hidden one shown, an ordered edition
                 loses its ordered flag and plays as a plain chapter list, and tags set at several Matroska levels with no level name collapse into one.`,
-    Version: '3.999.150',
+    Version: '3.999.151',
     Tags: 'pre-processing,post-processing,ffmpeg,subtitle only,configurable',
     Inputs: [
         {
@@ -5805,11 +5805,11 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     const copyStop = isPostProcessing || placeViaApi() ? '' : copyRefused || copyLostSkipLine(dstContainer, streams);
     const apiWriteSkips = !isPostProcessing && placeViaApi() && !!(copyRefused || copyLostSkipLine(dstContainer, streams));
     // Whether this pass holds its caption read back, and promises none: on the mapped route wherever the write skips (copyStop), ahead of the read; on the
-    // file API, whose read runs in-plugin, where the write skips (apiWriteSkips) on a container that records the read's memo (a refused .webm or .mov).
-    // Placed there, the caption sidecars would stand in the library with no read on record, so after the remux the refusal asks for no pass reads the
-    // captions again and none removes them from the video; held back, the remuxed file's pass reads, records and removes them. A container that records no
-    // read (a .ts) gives a later pass nothing more to go on, so there the file API still reads and places the sidecars.
-    const ccNoRead = !!copyStop || (apiWriteSkips && canRecord);
+    // file API, whose read runs in-plugin, wherever the container refuses the video's copy (copyRefused). Placed there, the caption sidecars would stand in
+    // the library with no read on record - the skipped write records none, and an .ogv or .mxf none at all - so after the remux the refusal asks for no pass
+    // reads the captions again and none records their removal from the video; held back, the remuxed file's pass reads them and records their removal. A
+    // .ts whose copy would lose a stream keeps its file-API read, so a file that is never remuxed still gets its caption sidecars.
+    const ccNoRead = !!(copyStop || copyRefused);
     // ====== END GUARDS + INPUT VALIDATION ======
 
     // ====== POST-PROCESSING: remove sidecars now that the import is ACCEPTED ======
@@ -6874,17 +6874,19 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
             // method_unmapped=mount on a node where the mount is not actually there. Extract does not need it - the file API still lands every sidecar in the
             // library - so failing here would be gratuitous when the work can be done. But it must not pass in silence: the user asked for a mount, the mount
             // is not working, and the next IMPORT pass hard-fails on this very thing (there the directory is the only way to FIND sidecars, so there is
-            // nothing to fall back to). Same wording as that failure, so the two read as one problem.
+            // nothing to fall back to). Same wording as that failure, so the two read as one problem. A pass whose write skips (apiWriteSkips) says its route
+            // only once it goes on to place a sidecar (below): it may place none, and it writes nothing.
+            let mountNote = '';
             if (isUnmappedNode && unmappedMode === 'mount' && !mountedLib().dir) {
-                response.infoLog += `☒[method_unmapped=mount] Could not reach the library from this node - ${mountedLib().why}\n`;
-                response.infoLog += '☒[method_unmapped=mount] Placing sidecars through the file API instead; '
-                    + 'import will FAIL on this node until the mount works\n';
+                mountNote = `☒[method_unmapped=mount] Could not reach the library from this node - ${mountedLib().why}\n`
+                    + '☒[method_unmapped=mount] Placing sidecars through the file API instead; import will FAIL on this node until the mount works\n';
             } else if (isUnmappedNode && unmappedMode === 'mount' && !mountedLib().writable) {
-                response.infoLog += `☒[method_unmapped=mount] The library at ${mountedLib().dir} (via ${mountedLib().via}) is read-only from this node - `
+                mountNote = `☒[method_unmapped=mount] The library at ${mountedLib().dir} (via ${mountedLib().via}) is read-only from this node - `
                     + 'reading through the mount, placing sidecars through the file API\n';
             } else if (isUnmappedNode && unmappedMode === 'mount') {
-                response.infoLog += `☑[method_unmapped=mount] Writing to the library at ${mountedLib().dir} (via ${mountedLib().via})\n`;
+                mountNote = `☑[method_unmapped=mount] Writing to the library at ${mountedLib().dir} (via ${mountedLib().via})\n`;
             }
+            if (!apiWriteSkips) response.infoLog += mountNote;
 
             // A styled subtitle is exported as a .mks BUNDLE carrying the subtitle plus every font attachment, because those fonts exist nowhere else
             // (see STYLED_BUNDLE.ext). Loose text sidecars stay the default for everything else: a plain srt, and an ass/ssa in a file with no fonts, have
@@ -7413,12 +7415,14 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
                     if (!apiWriteSkips) response.infoLog += titleTagGoes(s, name) + extractLoss(s);
                 }
             }
+            // The route line a pass whose write skips held back (mountNote), said ahead of its first placement.
+            if (apiWriteSkips && (placeJobs.length || (ccPlan.job && !ccNoRead))) response.infoLog += mountNote;
             // API placement: the caption read runs first, one field per call (ccReadViaApi). The empty-field answer arrives here as placeSidecars' `empty`
             // set: the decode ran and found no caption text, which is worth recording so no later pass repeats it - read as a set membership, never sniffed
             // out of the failure prose. Both fields empty is the `none` verdict. The read is known to have finished (it ran in-plugin, synchronously), so it is
             // recorded as the direct-write route records it - without the memo, every later pass would see the sidecar through a read-only mount as an
-            // interrupted read's prefix it cannot remove. With remove_source off this costs one tag-only mux on this pass; the file then settles. A pass whose
-            // write skips holds the read back where the memo would be recorded (ccNoRead).
+            // interrupted read's prefix it cannot remove. With remove_source off this costs one tag-only mux on this pass; the file then settles. A pass on a
+            // container that refuses the video's copy holds the read back (ccNoRead).
             if (ccPlan.job && placeViaApi() && !ccNoRead) {
                 const res = ccReadViaApi(ccPlan.job.fields);
                 response.infoLog += ccApiLines(res, ' - keeping them in the video so a later pass can retry');
@@ -7572,8 +7576,8 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
                 + ' tracks\n';
             return commitWithExpected(`${ccPresetInputs(fields, ccVideo.index)}${ccPresetOutputs(fields)} -map 0 -c copy${readMemo}`, streams);
         };
-        // A pass whose write skips gets no caption read (ccNoRead): the sidecar scan below decides - sidecars waiting to be imported skip a refused video and
-        // fail a lost stream, as every import a marker-hostile container refuses does, and with none the file is skipped.
+        // A pass that holds its caption read back (ccNoRead) gets none: the sidecar scan below decides - sidecars waiting to be imported skip a refused video
+        // and fail a lost stream, as every import a marker-hostile container refuses does, and with none the file is skipped.
         if (ccPlan.job && !placeViaApi() && !ccNoRead) return ccReadPass(ccPlan.job.fields);
         // With no writable library view to aim an extra ffmpeg output at, the same read runs in-plugin, one field per call, and uploads through the file API -
         // and then falls THROUGH into the import below rather than returning, because the sidecars are in the library now and this pass can still mux them.

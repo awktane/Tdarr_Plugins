@@ -18,7 +18,7 @@ const details = () => ({
                   No probe Tdarr runs can see four things every ffmpeg remux loses, so no log line names them: a Matroska track its author disabled comes
                   back enabled, a nested chapter is dropped and a hidden one shown, an ordered edition loses its ordered flag and plays as a plain chapter
                   list, and tags set at several Matroska levels with no level name collapse into one.`,
-    Version: '4.999.126',
+    Version: '4.999.127',
     Tags: 'pre-processing,ffmpeg,audio_only,configurable',
     Inputs: [
         {
@@ -4594,6 +4594,8 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         // English description set to delete ended as the description alone. A language with no secondary track is dropped as the tooltip
         // says. Why the floor kept each track, recorded here because the loop reports it AFTER the role deletes have changed what is left.
         const dropKeptWhy = new Map();
+        // The keeps a container wall caused (walledDerive below): their line is a wall's, so the force site sends it through wallSkip.
+        const dropKeptWalled = new Set();
         const dropFloor = (s) => {
             if (countSurvivingAudio() <= 1) return 'it is the last audio track';
             if (s.awkSecondaryTrack) return '';
@@ -4635,11 +4637,13 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
                 const floor = dropFloor(s);
                 if (floor) { dropKeptWhy.set(s.index, floor); continue; }
                 // Dropped, this track is replaced by the downmix derivative below - which a container that refuses its codec (CONTAINER AUDIO WALLS) cannot
-                // hold, leaving the language with neither. So it is kept; the pre-pass cannot yet see whether the language has a stereo of its own anyway.
+                // hold, leaving the language with neither. So it is kept, its line naming the codec a downmix would need rather than claiming one was due: the
+                // pre-pass cannot yet see whether the language has a stereo of its own.
                 const walledDerive = surroundPath && ((downmixToStereo !== 'disabled' && containerRefusesAudio(codecStereo)) ? codecStereo
                     : ((ch > 6 && downmixToSix !== 'disabled' && containerRefusesAudio(codecSurround)) ? codecSurround : ''));
                 if (walledDerive) {
-                    dropKeptWhy.set(s.index, `the downmix meant to replace it needs ${aacFamily(walledDerive)}, which a .${dstContainer} file cannot hold`);
+                    dropKeptWhy.set(s.index, `a downmix to replace it would need ${aacFamily(walledDerive)}, which a .${dstContainer} file cannot hold`);
+                    dropKeptWalled.add(s.index);
                     continue;
                 }
                 removedIndices.add(s.index);
@@ -4810,6 +4814,9 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         // the duplicate this rule avoids can never be collapsed, and downmix_secondary=stereo already makes one stereo per secondary beside the main one.
         // Takes the ffstream rather than a key so both sites read the same fields off the same object.
         const remixDefersToExistingStereo = (s, relabel) => !relabel && methodLayoutErr === 'remix' && !s.awkSecondaryTrack && hasStereoForLang(s.awkRegionKey);
+        // The clause a codec_stereo the container refuses stands the remix down with ('' where the container holds it): a wall's, so each remix site's skip
+        // line for it goes through wallSkip.
+        const remixWallWhy = containerRefusesAudio(codecStereo) ? `the remix would need codec_stereo=${codecStereo}, and ${wallText(codecStereo)}` : '';
         // Why the method_layout_err=remix fold leaves this track as it is, as the clause a skip line gives ('' when nothing stands it down): a track already
         // opus is never remixed, under any setting; under remix, an existing stereo of the language or a codec_stereo the container refuses stands it down.
         // The one decision remixFoldsTrack folds on and both remix sites' skip lines print, so a new reason cannot be explained as another.
@@ -4817,7 +4824,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
             if (codecNameOf(s) === 'opus') return 'it is already opus, which is never remixed';
             if (methodLayoutErr !== 'remix') return '';
             if (remixDefersToExistingStereo(s, relabel)) return 'a stereo already exists for this language';
-            return containerRefusesAudio(codecStereo) ? `the remix would need codec_stereo=${codecStereo}, and ${wallText(codecStereo)}` : '';
+            return remixWallWhy;
         };
         // "This remix will run" - a track whose opus target its layout walls off (no lossless relabel) and that method_layout_err=remix folds to a codec_stereo
         // stereo, nothing standing it down. Its operation is that fold, so both remix sites let only guardRefusesAnyEncode stop it up front and judge
@@ -5930,8 +5937,11 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
                             else if (methodLayoutErr === 'drop') why = dropKeptWhy.has(ffstream.index) ? ` (kept - ${dropKeptWhy.get(ffstream.index)})`
                                 : ' (kept - no downmix converted it to an opus-safe layout)';
                             else why = ', enable a downmix option or set method_layout_err to drop/remix';
-                            skipDone += `☒${streamTag(ffstream.index)}[codec_force=${codecForce}] Not forcing opus - `
-                                + `${opusLayout.why}; left as ${ffstreamCodec}${why}\n`;
+                            const line = `☒${streamTag(ffstream.index)}[codec_force=${codecForce}] Not forcing opus - ${opusLayout.why}; left as `
+                                + `${ffstreamCodec}${why}\n`;
+                            // A remix stood down by codec_stereo's wall, or a drop kept for its stand-in's, is a wall's line.
+                            if (standDown ? standDown === remixWallWhy : dropKeptWalled.has(ffstream.index)) wallSkip(line);
+                            else skipDone += line;
                         } else if (folds && guardBlocks(ffstream, codecStereo, 2, forceChannels)) {
                             // The remix drops channels, so it is judged against the stereo it emits, not the opus it can't: a track guard_quality protects
                             // keeps its channels and source codec, and the codec_stereo stereo is ADDED beside it - a downmix 'replace' becoming 'add'. The
@@ -6200,9 +6210,11 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
                             convert = true;
                             continue;
                         } else {
-                            const why = remixStandDown(ffstream, relabel) || `method_layout_err=${methodLayoutErr}`;
-                            skipDone += `☒${streamTag(ffstream.index)}[method_loudnorm=${methodLoudnorm}] Not normalizing - ${wallWhy}; `
-                                + `left as ${ffstreamCodec} (${why})\n`;
+                            const standDown = remixStandDown(ffstream, relabel);
+                            const line = `☒${streamTag(ffstream.index)}[method_loudnorm=${methodLoudnorm}] Not normalizing - ${wallWhy}; `
+                                + `left as ${ffstreamCodec} (${standDown || `method_layout_err=${methodLayoutErr}`})\n`;
+                            if (standDown && standDown === remixWallWhy) wallSkip(line);
+                            else skipDone += line;
                             continue;
                         }
                     }
