@@ -48,7 +48,7 @@ const details = () => ({
                 beside the source, where the output never sees them.\n\nNo probe Tdarr runs can see four things every ffmpeg remux loses, so no log line
                 names them: a Matroska track its author disabled comes back enabled, a nested chapter is dropped and a hidden one shown, an ordered edition
                 loses its ordered flag and plays as a plain chapter list, and tags set at several Matroska levels with no level name collapse into one.`,
-    Version: '3.999.151',
+    Version: '3.999.152',
     Tags: 'pre-processing,post-processing,ffmpeg,subtitle only,configurable',
     Inputs: [
         {
@@ -1244,7 +1244,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     };
     const noMuxerSkipLine = (container) => `☒A .${container} file has no ffmpeg muxer that can write it back - left untouched; remux it to mkv or mp4 first`
         + ' (clean_and_remux does that, or names any codec neither container stores)\n';
-    // -=-=-= CONTAINER_REFUSES_COPY (+ containerRefusesCopy, copyRefusedSkipLine)  [audio_clean, stream_ordering, sub_worker, video_clean] =-=-=-
+    // -=-=-= CONTAINER_REFUSES_COPY (+ OGG_HOLDS, containerRefusesCopy, copyRefusedSkipLine)  [audio_clean, stream_ordering, sub_worker, video_clean] =-=-=-
     // The cells where even a STREAM COPY back into the same container is refused: the muxer has no way to store the codec at all, so it refuses at header
     // write whatever tag the stream carries (measured on jellyfin-ffmpeg 8.1.2, 2026-12-02). Only another tool writes such a
     // file - an AV1 .mov the mp4 muxer wrote, say - and a copy of its video back fails it on every requeue with nothing but ffmpeg's message (exit 234;
@@ -1257,14 +1257,36 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         webm: ['hevc', 'h264'], mov: ['av1'], '3gp': ['hevc', 'av1'], '3g2': ['hevc', 'av1'],
         ogv: ['hevc', 'h264', 'av1'], ogg: ['hevc', 'h264', 'av1'], wtv: ['hevc'], mxf: ['hevc', 'av1'],
     };
+    // The .webm and Ogg muxers take only some codecs and refuse every other at header write, a copy included (exit 234): a .webm holds WEBM_HOLDS (unnamed
+    // subtitle codec section), and Ogg OGG_HOLDS - Theora and VP8 video, Vorbis, Opus, FLAC and Speex audio, no subtitle and no attachment. Measured on
+    // jellyfin-ffmpeg 8.1.2 (2026-12-07) by a copy of each: H.264, HEVC, MPEG-2, MPEG-4 and MJPEG video, TrueHD, DTS, AC-3, E-AC-3, AAC, MP3, MP2, PCM and
+    // ALAC audio and SubRip, ASS, mov_text, PGS, DVD and DVB subtitles were refused by .webm, .ogg and .ogv alike; Theora, FLAC and a cover picture by
+    // .webm, which keeps WebVTT and drops a font (webmAttachmentLossLines); VP9, AV1, WebVTT and a font by .ogg and .ogv. Speex is the Ogg muxer's own
+    // listing, which no encoder or sample here writes. Only a Matroska file named .webm or .ogv holds anything else, and every write that copied it back
+    // failed.
+    const OGG_HOLDS = { video: ['theora', 'vp8'], audio: ['vorbis', 'opus', 'flac', 'speex'], subtitle: [], attachment: [] };
     const containerRefusesCopy = (container, codec) => (Object.prototype.hasOwnProperty.call(CONTAINER_REFUSES_COPY, container)
         ? CONTAINER_REFUSES_COPY[container] : []).includes(codec);
-    // The skip for a copy of `streams` back into `container` when it refuses one of their video codecs ('' when it refuses none), tagged with that stream
-    // and `tag`, the input that asked for the copy.
+    // The skip for a copy of `streams` back into `container` when it refuses one of them ('' when it refuses none) - a video codec CONTAINER_REFUSES_COPY
+    // lists, or a codec the container's holds leave out (any stream of a kind it holds none of, named or not, as a font ffmpeg maps to no codec) - tagged with
+    // that stream and `tag`, the input that asked for the copy. A .webm's cover is no copy: every write-back plugin leaves it out there (matroskaCovers;
+    // video_clean drops every cover). A file holding a subtitle ffmpeg cannot name is the unnamed-subtitle rule's (unnamedSubsRefused), whose stop names
+    // what else a .webm cannot hold and the routes that keep it, which a remux does not: clean_and_remux refuses such a subtitle too.
     const copyRefusedSkipLine = (container, streams, tag = '') => {
-        const v = (streams || []).find((s) => codecTypeOf(s) === 'video' && containerRefusesCopy(container, codecNameOf(s)));
-        return v ? `☒${streamTag(v.index)}${tag} A .${container} file cannot hold ${codecNameOf(v)} video, so even a lossless copy is refused - left untouched;`
-            + ' remux it to mkv or mp4 first (clean_and_remux does that)\n' : '';
+        const holds = unnamedSubsRefused(container, streams || []).length ? {}
+            : container === 'webm' ? WEBM_HOLDS : ['ogg', 'ogv'].includes(container) ? OGG_HOLDS : {};
+        const refused = (s) => {
+            const h = holds[codecTypeOf(s)];
+            if (codecTypeOf(s) === 'video' && containerRefusesCopy(container, codecNameOf(s))) return true;
+            if (!Array.isArray(h) || (container === 'webm' && isCoverArt(s))) return false;
+            return !h.length || (!!codecNameOf(s) && !h.includes(codecNameOf(s)));
+        };
+        const v = (streams || []).find(refused);
+        if (!v) return '';
+        const kind = { audio: 'audio', subtitle: 'subtitles', attachment: 'attachments' }[codecTypeOf(v)] || 'video';
+        const what = codecNameOf(v) ? `${codecNameOf(v)} ${kind}` : kind;
+        return `☒${streamTag(v.index)}${tag} A .${container} file cannot hold ${what}, so even a lossless copy is refused - left untouched;`
+            + ' remux it to mkv or mp4 first (clean_and_remux does that)\n';
     };
     // -=-=-= CONTAINER_LOSES_COPY (+ COPY_LOSS_TAIL)  [audio_clean, stream_ordering, sub_worker, video_clean] =-=-=-
     // The cells where a stream copy back into the same container SUCCEEDS and loses the stream: the MPEG-TS muxer has no stream type for the codec in the
@@ -2421,7 +2443,8 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     // Extract every pending sidecar in ONE ffmpeg pass (even a tiny subtitle stream demuxes the whole container), then upload each. Returns the names
     // genuinely in the library - a caller may strip only those; anything in `failed` keeps its embedded stream, exactly as a refused export does. `empty`
     // names the subset whose extraction produced zero bytes - an answer about the source, not a transport fault, memoisable so no later pass pays for the
-    // same decode. A Set precisely so nobody has to read it back out of a prose message.
+    // same decode. A Set precisely so nobody has to read it back out of a prose message. A job's `beforeUpload`, where it carries one, runs on its staged
+    // output ahead of its upload: '' lets the upload go on, anything else is why it must not, and the job fails with it as a refused upload does.
     const placeSidecars = (jobs) => {
         const os = require('os');
         const { spawnSync } = require('child_process');
@@ -2450,6 +2473,8 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
             return failAll(why);
         }
         for (const j of staged) {
+            const held = j.beforeUpload ? j.beforeUpload(j.tmp) : '';
+            if (held) { failed.set(j.name, held); continue; }
             const up = uploadLibraryFile(j.dest, j.tmp, SIDECAR_SPAWN_TIMEOUT_MS / 1000);
             if (up.ok) { placed.add(j.name); continue; }
             if (up.empty) empty.add(j.name);
@@ -5791,8 +5816,9 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     // Pre-processing stops here on a container it cannot write back: an extension no muxer writes (outputMuxerArg). Post-processing writes nothing, so it
     // still deletes the sidecars of such a file.
     if (!isPostProcessing && outputMuxerArg(dstContainer) === null) return skip(noMuxerSkipLine(dstContainer));
-    // The skip for a video codec the container refuses even on a copy (CONTAINER_REFUSES_COPY), or a stream the copy back would lose (CONTAINER_LOSES_COPY):
-    // every write here copies every stream but the text subtitles it extracts, imports or de-duplicates, and neither table lists one of those. Each action
+    // The skip for a stream the container refuses even on a copy (copyRefusedSkipLine), or one the copy back would lose (CONTAINER_LOSES_COPY): every write
+    // here copies every stream but what an extract under remove_source=true takes out (extractTakes, fontsLeave), which the write meets at its commit
+    // (commitWithExpected), and the subtitles it imports or de-duplicates, which neither table lists bar a .webm's or Ogg's own refusals. Each action
     // meets it where it first knows it has work - extract past its nothing-to-do test; import at its sidecar scan, where waiting sidecars meet a refused
     // video first, which skips the file, and then the marker refusal (every container the loss table lists is marker-hostile), which names the lost stream
     // too and fails it, while a caption read with none waiting skips - before the caption read, which decodes the video, and before any sidecar is written,
@@ -5801,7 +5827,15 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     // its sidecars through the file API (placeViaApi) puts them in the library without writing the video, so it meets the check at its write instead
     // (commitWithExpected) and still places its subtitles' sidecars; post-processing writes nothing. apiWriteSkips is that skip known up front, so such a
     // pass says no removal or loss its write does not make.
-    const copyRefused = isPostProcessing ? '' : copyRefusedSkipLine(dstContainer, streams);
+    // What an extract under remove_source=true takes out of the video, so its write copies none of it: the text subtitles in only_languages, and the fonts
+    // their styled bundle archives once no styled subtitle stays behind (the font removal's own test). A bundle that fails keeps its fonts, which the write
+    // then meets at its commit.
+    const extractTakes = (s) => action === 'extract' && removeSource && codecTypeOf(s) === 'subtitle' && isTextSub(s)
+        && !(langFilter && !langFilter.has(langMatchKey(resolveLang(s) || 'und')));
+    const styledSubs = streams.filter((s) => codecTypeOf(s) === 'subtitle' && isStyledSub(s.codec_name));
+    const fontsLeave = styledSubs.length > 0 && styledSubs.every(extractTakes);
+    const copyRefused = isPostProcessing ? '' : copyRefusedSkipLine(dstContainer, streams.filter((s) => !extractTakes(s)
+        && !(fontsLeave && codecTypeOf(s) === 'attachment' && isFontAttachment(s))));
     const copyStop = isPostProcessing || placeViaApi() ? '' : copyRefused || copyLostSkipLine(dstContainer, streams);
     const apiWriteSkips = !isPostProcessing && placeViaApi() && !!(copyRefused || copyLostSkipLine(dstContainer, streams));
     // Whether this pass holds its caption read back, and promises none: on the mapped route wherever the write skips (copyStop), ahead of the read; on the
@@ -6217,7 +6251,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
             .concat(keptCovers.map(keptCoverStream));
     };
     // Every commit ends the same way: the preset, then the Expected results line - right only once commitPreset has filled leftOut - then the response.
-    // A write that would copy a video the container refuses (CONTAINER_REFUSES_COPY) or lose a stream it copies (CONTAINER_LOSES_COPY) is skipped instead:
+    // A write that would copy a stream the container refuses (copyRefusedSkipLine) or lose one it copies (CONTAINER_LOSES_COPY) is skipped instead:
     // the file-API route meets those checks only here (see the guards). `said` holds ☐ lines printed only once the write is certain.
     const commitWithExpected = (out, list, asWritten, said = '') => {
         const lost = copyRefusedSkipLine(dstContainer, list) || copyLostSkipLine(dstContainer, list);
@@ -6488,6 +6522,35 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
             const long = `.${name.replace(/^\./, '')}.${h}.prev`;
             return Buffer.byteLength(long, 'utf8') <= NAME_BYTE_CAP ? long : `.awk_cc.${h}.prev`;
         };
+        // Why a caption sidecar holding text is not taken as this video's read: none of its finished reads is on record.
+        const ccUnbacked = 'no finished read of this video stands behind them (an interrupted pass, a container that could not record it, or a tool that'
+            + ' dropped the tags)';
+        // A caption sidecar no finished read stands behind, beside a video that still carries captions, on a container that records the read, where this node
+        // places through the file API - read through a read-only mount, whose judge cannot move it aside, or held by the server: this pass reads the captions
+        // again and places them over it, the upload replacing the file, so the read is recorded and the removal handed on. Its earlier text is kept beside it
+        // first as the judge's move aside keeps it, at prevNameOf's name, unless the read holds the same text (ccKeepEarlier), which is what a sidecar an
+        // earlier pass read on a container that records no read holds after its remux. ccReplacing holds each such field's { name, bytes, text, prev, note }
+        // for the read. The extract's ask for the import's hidden record is answered as absent instead: the read writes the visible name, and the record stays.
+        const ccReplacing = new Map();
+        const ccReplaceAt = (name, field, bytes) => {
+            if (action === 'extract' && name !== ccNameOf(field)) return null;
+            ccReplacing.set(field, { name, bytes, text: ffmpegText(bytes, 'srt').text, prev: '',
+                note: `☒[embedded_cc=enabled] ${name} holds captions, but ${ccUnbacked} - reading the captions again to replace it\n` });
+            return { replaced: true };
+        };
+        // The same for a sidecar the server holds, whose text is fetched for it first: one that cannot be fetched is left alone, and the captions with it.
+        const ccReplaceRemote = (at, field) => {
+            let dir = ''; let bytes = null; let why = '';
+            try {
+                dir = fs.mkdtempSync(path.join(os.tmpdir(), 'awk_ccprev_'));
+                const local = path.join(dir, 'earlier.srt');
+                const got = downloadLibraryFile(serverDestFor(at), local, SIDECAR_HASH_MAX);
+                if (got.ok) bytes = fs.readFileSync(local); else why = got.why;
+            } catch (e) { why = logPath(e && e.message ? e.message : e); }
+            if (dir) { try { fs.rmSync(dir, { recursive: true, force: true }); } catch (e) { /* best effort - a temp dir left behind is harmless */ } }
+            return bytes ? ccReplaceAt(at, field, bytes)
+                : { plan: { job: null, note: `☒[embedded_cc=enabled] Could not read ${at} to check it (${why}) - leaving it alone\n` } };
+        };
         // A caption sidecar ccPlan found in the library on a LOCAL view, judged as field 1's or field 2's: { plan } answers the plan outright, { leftoverNote }
         // means it was cleared away and the captions are read again, and { state, field, name, note } reports it 'text' (the captions are out), 'kept' (it is
         // their only copy) or 'empty' (judged, and unlinked unless `unlinked` says otherwise).
@@ -6507,8 +6570,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
             const staleWhy = ccReadStaleWhy();
             const finished = (field === 1 ? ccHas(CC_TOKENS.decoded) || ccHas(CC_TOKENS.decoded2) : ccHas(CC_TOKENS.decoded2)) && !ccWithdrawn && !staleWhy;
             const cause = staleWhy ? `the video changed since they were read (${staleWhy})`
-                : ccWithdrawn ? 'video_clean withdrew the caption read: it belongs to another video'
-                    : 'no finished read of this video stands behind them (an interrupted pass, or a tool that dropped the tags)';
+                : ccWithdrawn ? 'video_clean withdrew the caption read: it belongs to another video' : ccUnbacked;
             const cueless = hasNoCues(text, 'srt');
             if (!cueless && (finished || !canRecord)) {
                 // A copy moved aside earlier with this very text is the re-read's twin: the text is in the library under this name, so the copy goes.
@@ -6536,8 +6598,15 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
                         + ' check the video for captions - leaving it, and the captions in the video\n' } };
                 }
                 // A pass that reads no captions (ccNoRead) leaves it where it is - moved aside, it would be gone from the library until a pass that can read
-                // them runs - and keeps the read as this file's work, which the copy checks then skip.
+                // them runs - and keeps the read as this file's work, which the copy checks then skip. One with no read on record, where this node places
+                // through the file API (a read-only mount), is read over instead (ccReplaceAt), as the server's own copy is (lookFor); one whose read went
+                // stale or was withdrawn still meets the move aside.
                 if (ccNoRead) return { plan: { job: { fields: [1, 2] }, note: '' } };
+                if (placeViaApi() && !staleWhy && !ccWithdrawn) {
+                    let bytes = null;
+                    try { bytes = fs.readFileSync(full); } catch (e) { bytes = null; }
+                    if (bytes) return ccReplaceAt(name, field, bytes);
+                }
                 const prev = prevNameOf(name, sha8(text));
                 try { fs.renameSync(full, libPathOf(prev)); } catch (e) {
                     return { plan: { job: null, untrusted: true, note: `☒[embedded_cc=enabled] ${name} holds captions, but ${cause}, and could not be moved`
@@ -6606,7 +6675,8 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
             // mount, read-only included - it can also be opened, which is the only way to tell a field that carried no text from one that was never read: A53
             // side data is present whether or not anyone was speaking, so an empty field looks exactly like a full one to the probe. On the API route an
             // unconfirmed answer stops here: a job would upload over whatever is there, and the captions stay put for a later pass; a sidecar the server holds
-            // is trusted as it is, unless the read behind it was withdrawn or no longer matches a video that may still carry captions. Returns null when that
+            // is trusted as it is, unless the read behind it was withdrawn or no longer matches a video that may still carry captions, or none stands behind it
+            // where the container records the read and the video still carries captions, when it is read over (ccReplaceRemote). Returns null when that
             // spelling is absent, { remote } for a trusted one on the server, or what judgeLocalCaptionSidecar answers. A name this pass never writes
             // (`optional`: extract's ask for the import's hidden record) is absent when the answer is unconfirmed or a link stands there - nothing is written
             // over it, so neither may stop the read.
@@ -6628,8 +6698,14 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
                     : ((() => { try { return fs.existsSync(atFull) ? 'local' : ''; } catch (e) { return ''; } })());
                 if (existing === 'remote') {
                     const stale = ccWithdrawn ? 'video_clean withdrew the caption read' : ccReadStaleWhy();
-                    // With no captions left in the video it is their only copy, as the local judge keeps one.
-                    if (!stale || ccProbeVerdict() === false) return { remote: at };
+                    // With no captions left in the video it is their only copy, as the local judge keeps one. A pass that reads no captions (ccNoRead) keeps
+                    // the read as this file's work, as the local judge does.
+                    if (!stale || ccProbeVerdict() === false) {
+                        const read = field === 1 ? ccHas(CC_TOKENS.decoded) || ccHas(CC_TOKENS.decoded2) : ccHas(CC_TOKENS.decoded2);
+                        if (!canRecord || read || ccProbeVerdict() !== true) return { remote: at };
+                        if (ccNoRead) return { plan: { job: { fields: [1, 2] }, note: '' } };
+                        return optional ? null : ccReplaceRemote(at, field);
+                    }
                     return { plan: { job: null, untrusted: true, note: `☒[embedded_cc=enabled] ${at} in the library was read from another video (${stale}) -`
                         + ' not importing it or removing any captions; delete it and requeue to read this video\'s captions\n' } };
                 }
@@ -6647,7 +6723,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
             if (!ccHas(CC_TOKENS.decoded2) && (ccHas(CC_TOKENS.strip) || ccHas(CC_TOKENS.decoded)) && ccProbeVerdict() !== false
                 && (ccHas(CC_TOKENS.imported) || !ccReadStaleWhy())) {
                 const found = nameWhy ? null : lookFor(ccName2, 2);
-                const decline = nameWhy || (!found || found.leftoverNote ? '' : found.plan ? found.plan.note
+                const decline = nameWhy || (!found || found.leftoverNote || found.replaced ? '' : found.plan ? found.plan.note
                     : `☒[embedded_cc=enabled] ${ccName2} is already in the library with no finished read of the second field behind it - not writing`
                         + ` over it; delete ${ccName2} and requeue to read the second field, or set embedded_cc=disabled\n`);
                 if (decline) {
@@ -6708,6 +6784,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
                     if (!found) continue;
                     if (found.plan) return { ...found.plan, note: `${notes}${found.plan.note}` };
                     if (found.leftoverNote) { notes += found.leftoverNote; continue; }
+                    if (found.replaced) break;
                     notes += found.note || '';
                     let name = at; let uncopied = false;
                     if (record && (found.remote || found.state !== 'empty')) {
@@ -6800,18 +6877,41 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
             return { job: { fields: [1, 2] }, note: notes };
         })();
         response.infoLog += ccPlan.note;
+        // ccReadViaApi's beforeUpload for a field it reads over a sidecar (rep, from ccReplacing): its earlier text goes up as rep.prev first, from the read's
+        // own staging directory, unless the read holds the same text or none - '' then, or why it could not be kept.
+        const ccKeepEarlier = (rep) => (tmp) => {
+            let now = null;
+            try { now = readTextCapped(tmp, SIDECAR_HASH_MAX); } catch (e) { now = null; }
+            if (now === '' || now === rep.text) return '';
+            const prev = prevNameOf(rep.name, sha8(rep.text));
+            const local = path.join(path.dirname(tmp), 'earlier');
+            try { fs.writeFileSync(local, rep.bytes); }
+            catch (e) { return `its earlier text could not be staged to keep (${logPath(e && e.message ? e.message : e)})`; }
+            const up = uploadLibraryFile(serverDestFor(prev), local, SIDECAR_SPAWN_TIMEOUT_MS / 1000);
+            if (!up.ok) return `its earlier text could not be kept as ${prev} - ${up.why}`;
+            rep.prev = prev;
+            return '';
+        };
         // The API routes' caption read: ONE placeSidecars call per field, field 1 first and field 2 only once field 1 finished (placed, or empty), both ahead
         // of the subtitle jobs' own call - so a partial result never means "field 2 read, field 1 not", and a slow caption decode cannot fail the subtitle
         // extraction (each call has its own spawn and budget; the decodes are additive, so this costs what one run reading both would). Returns { placed,
-        // empty, failed: { name, why } | null, read }, read holding decoded for a finished field 1 and decoded2 for a finished field 2.
+        // empty, failed: { name, why } | null, read }, read holding decoded for a finished field 1 and decoded2 for a finished field 2. A field read over a
+        // sidecar (ccReplacing) is placed at that sidecar's name, its earlier text kept first (ccKeepEarlier); one that reads empty there fails, as the
+        // upload writes nothing and the text left at the name is not this video's read.
         const ccReadViaApi = (fields) => {
             const res = { placed: [], empty: [], failed: null, read: [] };
             for (const f of fields) {
-                const name = ccNameOf(f);
-                const got = placeSidecars([{ name, dest: ccDestOf(f), args: ccLavfiArgs(f - 1, ccVideo.index) }]);
+                const rep = ccReplacing.get(f);
+                const name = rep ? rep.name : ccNameOf(f);
+                const got = placeSidecars([{ name, dest: rep ? serverDestFor(name) : ccDestOf(f), args: ccLavfiArgs(f - 1, ccVideo.index),
+                    beforeUpload: rep && ccKeepEarlier(rep) }]);
                 if (got.placed.has(name)) res.placed.push(name);
-                else if (got.empty.has(name)) res.empty.push(name);
-                else { res.failed = { name, why: got.failed.get(name) || 'it was not placed' }; break; }
+                else if (got.empty.has(name) && !rep) res.empty.push(name);
+                else {
+                    res.failed = { name, why: rep && got.empty.has(name) ? 'this video\'s read of that caption field holds no text, so the text it holds is'
+                        + ' not this video\'s captions - delete it and requeue' : got.failed.get(name) || 'it was not placed' };
+                    break;
+                }
                 res.read.push(f === 1 ? CC_TOKENS.decoded : CC_TOKENS.decoded2);
             }
             ccReadRan = fields;
@@ -6821,16 +6921,21 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         };
         // What an API read leaves on record (decoded2 alone for a field-2 read; field 1's read carries the video's fingerprint), and its lines: one per
         // placed field, one per empty field beside another outcome - both empty is the `none` verdict, reported by the caller - and the failure, with
-        // `failTail` after it.
+        // `failTail` after it. A field read over a sidecar (ccReplacing) says so ahead of its outcome, and once placed what became of its earlier text, so a
+        // field the read never reached says nothing.
         const ccApiTokens = (res) => [...res.read, ...(res.read.includes(CC_TOKENS.decoded) ? [ccFpToken()] : [])];
         const ccApiBothEmpty = (res) => res.empty.length === 2;
-        const ccApiLines = (res, failTail) => [
-            ...res.placed.map((n) => ccReadLine(ccVideo.index, n)),
-            ...(ccApiBothEmpty(res) ? [] : res.empty.map((n) => `☑${streamTag(ccVideo.index)}[embedded_cc=enabled] Caption field ${n === ccName2 ? 2 : 1}`
-                + ` carries no caption text - nothing written to ${n}\n`)),
-            ...(res.failed ? [`☒${streamTag(ccVideo.index)}[embedded_cc=enabled] Could not place ${res.failed.name} in the library - ${res.failed.why}`
-                + `${failTail}\n`] : []),
-        ].join('');
+        const ccApiLines = (res, failTail) => {
+            const repOf = (n) => [...ccReplacing.values()].find((r) => r.name === n);
+            return [
+                ...res.placed.map((n) => `${repOf(n)?.note || ''}${ccReadLine(ccVideo.index, n)}${!repOf(n) ? '' : `☑[embedded_cc=enabled] Replaced ${n}${
+                    repOf(n).prev ? ` - its earlier text is kept beside it as ${repOf(n).prev}` : ', which held the same text'}\n`}`),
+                ...(ccApiBothEmpty(res) ? [] : res.empty.map((n) => `☑${streamTag(ccVideo.index)}[embedded_cc=enabled] Caption field ${n === ccName2 ? 2 : 1}`
+                    + ` carries no caption text - nothing written to ${n}\n`)),
+                ...(res.failed ? [`${repOf(res.failed.name)?.note || ''}☒${streamTag(ccVideo.index)}[embedded_cc=enabled] Could not place`
+                    + ` ${res.failed.name} in the library - ${res.failed.why}${failTail}\n`] : []),
+            ].join('');
+        };
 
         // Union with whatever the tag already holds rather than replacing it: an earlier extract pass may have recorded a pending `strip` that video_clean has
         // not reached yet, and overwriting it would turn a deferred removal into one nothing will ever perform. The fingerprint is rebound by a new field-1

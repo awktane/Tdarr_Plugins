@@ -39,7 +39,7 @@ const details = () => ({
                      -No probe Tdarr runs can see four things every ffmpeg remux loses, so no log line names them: a Matroska track its author
                          disabled comes back enabled, a nested chapter is dropped and a hidden one shown, an ordered edition loses its ordered flag and
                          plays as a plain chapter list, and tags set at several Matroska levels with no level name collapse into one.\n\n`,
-    Version: '4.999.120',
+    Version: '4.999.121',
     Tags: 'pre-processing,ffmpeg,configurable',
     Inputs: [
         {
@@ -2719,7 +2719,8 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     // Extract every pending sidecar in ONE ffmpeg pass (even a tiny subtitle stream demuxes the whole container), then upload each. Returns the names
     // genuinely in the library - a caller may strip only those; anything in `failed` keeps its embedded stream, exactly as a refused export does. `empty`
     // names the subset whose extraction produced zero bytes - an answer about the source, not a transport fault, memoisable so no later pass pays for the
-    // same decode. A Set precisely so nobody has to read it back out of a prose message.
+    // same decode. A Set precisely so nobody has to read it back out of a prose message. A job's `beforeUpload`, where it carries one, runs on its staged
+    // output ahead of its upload: '' lets the upload go on, anything else is why it must not, and the job fails with it as a refused upload does.
     const placeSidecars = (jobs) => {
         const os = require('os');
         const { spawnSync } = require('child_process');
@@ -2748,6 +2749,8 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
             return failAll(why);
         }
         for (const j of staged) {
+            const held = j.beforeUpload ? j.beforeUpload(j.tmp) : '';
+            if (held) { failed.set(j.name, held); continue; }
             const up = uploadLibraryFile(j.dest, j.tmp, SIDECAR_SPAWN_TIMEOUT_MS / 1000);
             if (up.ok) { placed.add(j.name); continue; }
             if (up.empty) empty.add(j.name);

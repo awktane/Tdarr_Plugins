@@ -18,7 +18,7 @@ const details = () => ({
                   No probe Tdarr runs can see four things every ffmpeg remux loses, so no log line names them: a Matroska track its author disabled comes
                   back enabled, a nested chapter is dropped and a hidden one shown, an ordered edition loses its ordered flag and plays as a plain chapter
                   list, and tags set at several Matroska levels with no level name collapse into one.`,
-    Version: '4.999.127',
+    Version: '4.999.128',
     Tags: 'pre-processing,ffmpeg,audio_only,configurable',
     Inputs: [
         {
@@ -1477,7 +1477,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     };
     const noMuxerSkipLine = (container) => `☒A .${container} file has no ffmpeg muxer that can write it back - left untouched; remux it to mkv or mp4 first`
         + ' (clean_and_remux does that, or names any codec neither container stores)\n';
-    // -=-=-= CONTAINER_REFUSES_COPY (+ containerRefusesCopy, copyRefusedSkipLine)  [audio_clean, stream_ordering, sub_worker, video_clean] =-=-=-
+    // -=-=-= CONTAINER_REFUSES_COPY (+ OGG_HOLDS, containerRefusesCopy, copyRefusedSkipLine)  [audio_clean, stream_ordering, sub_worker, video_clean] =-=-=-
     // The cells where even a STREAM COPY back into the same container is refused: the muxer has no way to store the codec at all, so it refuses at header
     // write whatever tag the stream carries (measured on jellyfin-ffmpeg 8.1.2, 2026-12-02). Only another tool writes such a
     // file - an AV1 .mov the mp4 muxer wrote, say - and a copy of its video back fails it on every requeue with nothing but ffmpeg's message (exit 234;
@@ -1490,14 +1490,36 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         webm: ['hevc', 'h264'], mov: ['av1'], '3gp': ['hevc', 'av1'], '3g2': ['hevc', 'av1'],
         ogv: ['hevc', 'h264', 'av1'], ogg: ['hevc', 'h264', 'av1'], wtv: ['hevc'], mxf: ['hevc', 'av1'],
     };
+    // The .webm and Ogg muxers take only some codecs and refuse every other at header write, a copy included (exit 234): a .webm holds WEBM_HOLDS (unnamed
+    // subtitle codec section), and Ogg OGG_HOLDS - Theora and VP8 video, Vorbis, Opus, FLAC and Speex audio, no subtitle and no attachment. Measured on
+    // jellyfin-ffmpeg 8.1.2 (2026-12-07) by a copy of each: H.264, HEVC, MPEG-2, MPEG-4 and MJPEG video, TrueHD, DTS, AC-3, E-AC-3, AAC, MP3, MP2, PCM and
+    // ALAC audio and SubRip, ASS, mov_text, PGS, DVD and DVB subtitles were refused by .webm, .ogg and .ogv alike; Theora, FLAC and a cover picture by
+    // .webm, which keeps WebVTT and drops a font (webmAttachmentLossLines); VP9, AV1, WebVTT and a font by .ogg and .ogv. Speex is the Ogg muxer's own
+    // listing, which no encoder or sample here writes. Only a Matroska file named .webm or .ogv holds anything else, and every write that copied it back
+    // failed.
+    const OGG_HOLDS = { video: ['theora', 'vp8'], audio: ['vorbis', 'opus', 'flac', 'speex'], subtitle: [], attachment: [] };
     const containerRefusesCopy = (container, codec) => (Object.prototype.hasOwnProperty.call(CONTAINER_REFUSES_COPY, container)
         ? CONTAINER_REFUSES_COPY[container] : []).includes(codec);
-    // The skip for a copy of `streams` back into `container` when it refuses one of their video codecs ('' when it refuses none), tagged with that stream
-    // and `tag`, the input that asked for the copy.
+    // The skip for a copy of `streams` back into `container` when it refuses one of them ('' when it refuses none) - a video codec CONTAINER_REFUSES_COPY
+    // lists, or a codec the container's holds leave out (any stream of a kind it holds none of, named or not, as a font ffmpeg maps to no codec) - tagged with
+    // that stream and `tag`, the input that asked for the copy. A .webm's cover is no copy: every write-back plugin leaves it out there (matroskaCovers;
+    // video_clean drops every cover). A file holding a subtitle ffmpeg cannot name is the unnamed-subtitle rule's (unnamedSubsRefused), whose stop names
+    // what else a .webm cannot hold and the routes that keep it, which a remux does not: clean_and_remux refuses such a subtitle too.
     const copyRefusedSkipLine = (container, streams, tag = '') => {
-        const v = (streams || []).find((s) => codecTypeOf(s) === 'video' && containerRefusesCopy(container, codecNameOf(s)));
-        return v ? `☒${streamTag(v.index)}${tag} A .${container} file cannot hold ${codecNameOf(v)} video, so even a lossless copy is refused - left untouched;`
-            + ' remux it to mkv or mp4 first (clean_and_remux does that)\n' : '';
+        const holds = unnamedSubsRefused(container, streams || []).length ? {}
+            : container === 'webm' ? WEBM_HOLDS : ['ogg', 'ogv'].includes(container) ? OGG_HOLDS : {};
+        const refused = (s) => {
+            const h = holds[codecTypeOf(s)];
+            if (codecTypeOf(s) === 'video' && containerRefusesCopy(container, codecNameOf(s))) return true;
+            if (!Array.isArray(h) || (container === 'webm' && isCoverArt(s))) return false;
+            return !h.length || (!!codecNameOf(s) && !h.includes(codecNameOf(s)));
+        };
+        const v = (streams || []).find(refused);
+        if (!v) return '';
+        const kind = { audio: 'audio', subtitle: 'subtitles', attachment: 'attachments' }[codecTypeOf(v)] || 'video';
+        const what = codecNameOf(v) ? `${codecNameOf(v)} ${kind}` : kind;
+        return `☒${streamTag(v.index)}${tag} A .${container} file cannot hold ${what}, so even a lossless copy is refused - left untouched;`
+            + ' remux it to mkv or mp4 first (clean_and_remux does that)\n';
     };
     // -=-=-= CONTAINER_LOSES_COPY (+ COPY_LOSS_TAIL)  [audio_clean, stream_ordering, sub_worker, video_clean] =-=-=-
     // The cells where a stream copy back into the same container SUCCEEDS and loses the stream: the MPEG-TS muxer has no stream type for the codec in the
@@ -3876,10 +3898,11 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     // marker-hostile branch. The response.container default above deliberately keeps the RAW value: that string becomes the output file's extension, and
     // lowercasing it there would rename the file rather than answer a question about it.
     const dstContainer = String(file.container || '').toLowerCase().trim();
-    // The skip for a video codec this container refuses even on a copy (CONTAINER_REFUSES_COPY), '' when it takes the copy. No write gets past it, so each
-    // decision that can only lead to a write gives way to it and the pass ends on this line at the write: the duplicate -error abort (abortRefused), a
-    // container wall's codec advice (wallSkip), the unnamed-subtitle stop and the loudness analysis.
-    const copyRefused = copyRefusedSkipLine(dstContainer, file.ffProbeData.streams);
+    // The skip for a stream this container refuses even on a copy (copyRefusedSkipLine) that every write copies - any but an audio track, which a write may
+    // drop or re-encode, so the write meets the audio it copies there (copiedStreams) - '' when it takes them all. No write gets past it, so each decision
+    // that can only lead to a write gives way to it and the pass ends on this line at the write: the duplicate -error abort (abortRefused), a container
+    // wall's codec advice (wallSkip), the unnamed-subtitle stop and the loudness analysis.
+    const copyRefused = copyRefusedSkipLine(dstContainer, file.ffProbeData.streams.filter((s) => codecTypeOf(s) !== 'audio'));
     // Does codec_force's scope cover a track of this shape? ('6below' takes every stereo track plus any surround track up to 6ch; 'all' drops that 6ch bound.)
     // ONE predicate for every place that consults the setting, because they ask DIFFERENT questions of it: the FORCE CODEC block asks "is a re-encode worth
     // spending on this track?", while loudnorm's leftovers loop - which only runs once a re-encode is already happening for the gain correction - asks "since
@@ -6347,13 +6370,14 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         // The last point for the unnamed-subtitle stop (stopOnUnnamedSubs): a write no loudness analysis preceded, or one a leftover's analysis decided.
         if (convert === true) stopOnUnnamedSubs();
         // What this write COPIES: a track removedIndices drops, or an in-place transcode replaces (recorded in outputAudioOverride, keyed by output audio
-        // index), is left out. A video codec the container refuses even on a copy (CONTAINER_REFUSES_COPY), or a copy the container would lose
+        // index), is left out. A stream the container refuses even on a copy (copyRefusedSkipLine), or a copy the container would lose
         // (CONTAINER_LOSES_COPY), leaves the file as it is, met before workDone is printed, so none of its ☐ lines promises a change; a write that removes or
         // re-encodes such a track keeps no copy of it and goes ahead. A pass a wall or the refusal stood down (walledOps) meets the refusal too, ahead of
         // the wall's own skip: no codec a wall line offers gets a write past it.
         const copiedStreams = file.ffProbeData.streams
             .filter((s) => !removedIndices.has(s.index) && !outputAudioOverride.has(outputAudioIdxMap.get(s.index)));
-        const copyLost = convert === true ? copyRefused || copyLostSkipLine(dstContainer, copiedStreams) : (walledOps ? copyRefused : '');
+        const copyLost = convert === true ? copyRefusedSkipLine(dstContainer, copiedStreams) || copyLostSkipLine(dstContainer, copiedStreams)
+            : (walledOps ? copyRefused : '');
         response.infoLog += (copyLost ? '' : workDone) + skipDone;
         if (copyLost) return skip(copyLost);
         if (convert === true) {

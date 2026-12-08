@@ -17,7 +17,7 @@ const details = () => ({
                      -No probe Tdarr runs can see four things every ffmpeg remux loses, so no log line names them: a Matroska track its author disabled
                      comes back enabled, a nested chapter is dropped and a hidden one shown, an ordered edition loses its ordered flag and plays as a plain
                      chapter list, and tags set at several Matroska levels with no level name collapse into one.\n\n`,
-    Version: '3.999.125',
+    Version: '3.999.126',
     Tags: 'pre-processing,ffmpeg,video only,hevc,h265,h264,av1,configurable',
     Inputs: [
         {
@@ -1130,7 +1130,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     };
     const noMuxerSkipLine = (container) => `☒A .${container} file has no ffmpeg muxer that can write it back - left untouched; remux it to mkv or mp4 first`
         + ' (clean_and_remux does that, or names any codec neither container stores)\n';
-    // -=-=-= CONTAINER_REFUSES_COPY (+ containerRefusesCopy, copyRefusedSkipLine)  [audio_clean, stream_ordering, sub_worker, video_clean] =-=-=-
+    // -=-=-= CONTAINER_REFUSES_COPY (+ OGG_HOLDS, containerRefusesCopy, copyRefusedSkipLine)  [audio_clean, stream_ordering, sub_worker, video_clean] =-=-=-
     // The cells where even a STREAM COPY back into the same container is refused: the muxer has no way to store the codec at all, so it refuses at header
     // write whatever tag the stream carries (measured on jellyfin-ffmpeg 8.1.2, 2026-12-02). Only another tool writes such a
     // file - an AV1 .mov the mp4 muxer wrote, say - and a copy of its video back fails it on every requeue with nothing but ffmpeg's message (exit 234;
@@ -1143,14 +1143,36 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         webm: ['hevc', 'h264'], mov: ['av1'], '3gp': ['hevc', 'av1'], '3g2': ['hevc', 'av1'],
         ogv: ['hevc', 'h264', 'av1'], ogg: ['hevc', 'h264', 'av1'], wtv: ['hevc'], mxf: ['hevc', 'av1'],
     };
+    // The .webm and Ogg muxers take only some codecs and refuse every other at header write, a copy included (exit 234): a .webm holds WEBM_HOLDS (unnamed
+    // subtitle codec section), and Ogg OGG_HOLDS - Theora and VP8 video, Vorbis, Opus, FLAC and Speex audio, no subtitle and no attachment. Measured on
+    // jellyfin-ffmpeg 8.1.2 (2026-12-07) by a copy of each: H.264, HEVC, MPEG-2, MPEG-4 and MJPEG video, TrueHD, DTS, AC-3, E-AC-3, AAC, MP3, MP2, PCM and
+    // ALAC audio and SubRip, ASS, mov_text, PGS, DVD and DVB subtitles were refused by .webm, .ogg and .ogv alike; Theora, FLAC and a cover picture by
+    // .webm, which keeps WebVTT and drops a font (webmAttachmentLossLines); VP9, AV1, WebVTT and a font by .ogg and .ogv. Speex is the Ogg muxer's own
+    // listing, which no encoder or sample here writes. Only a Matroska file named .webm or .ogv holds anything else, and every write that copied it back
+    // failed.
+    const OGG_HOLDS = { video: ['theora', 'vp8'], audio: ['vorbis', 'opus', 'flac', 'speex'], subtitle: [], attachment: [] };
     const containerRefusesCopy = (container, codec) => (Object.prototype.hasOwnProperty.call(CONTAINER_REFUSES_COPY, container)
         ? CONTAINER_REFUSES_COPY[container] : []).includes(codec);
-    // The skip for a copy of `streams` back into `container` when it refuses one of their video codecs ('' when it refuses none), tagged with that stream
-    // and `tag`, the input that asked for the copy.
+    // The skip for a copy of `streams` back into `container` when it refuses one of them ('' when it refuses none) - a video codec CONTAINER_REFUSES_COPY
+    // lists, or a codec the container's holds leave out (any stream of a kind it holds none of, named or not, as a font ffmpeg maps to no codec) - tagged with
+    // that stream and `tag`, the input that asked for the copy. A .webm's cover is no copy: every write-back plugin leaves it out there (matroskaCovers;
+    // video_clean drops every cover). A file holding a subtitle ffmpeg cannot name is the unnamed-subtitle rule's (unnamedSubsRefused), whose stop names
+    // what else a .webm cannot hold and the routes that keep it, which a remux does not: clean_and_remux refuses such a subtitle too.
     const copyRefusedSkipLine = (container, streams, tag = '') => {
-        const v = (streams || []).find((s) => codecTypeOf(s) === 'video' && containerRefusesCopy(container, codecNameOf(s)));
-        return v ? `☒${streamTag(v.index)}${tag} A .${container} file cannot hold ${codecNameOf(v)} video, so even a lossless copy is refused - left untouched;`
-            + ' remux it to mkv or mp4 first (clean_and_remux does that)\n' : '';
+        const holds = unnamedSubsRefused(container, streams || []).length ? {}
+            : container === 'webm' ? WEBM_HOLDS : ['ogg', 'ogv'].includes(container) ? OGG_HOLDS : {};
+        const refused = (s) => {
+            const h = holds[codecTypeOf(s)];
+            if (codecTypeOf(s) === 'video' && containerRefusesCopy(container, codecNameOf(s))) return true;
+            if (!Array.isArray(h) || (container === 'webm' && isCoverArt(s))) return false;
+            return !h.length || (!!codecNameOf(s) && !h.includes(codecNameOf(s)));
+        };
+        const v = (streams || []).find(refused);
+        if (!v) return '';
+        const kind = { audio: 'audio', subtitle: 'subtitles', attachment: 'attachments' }[codecTypeOf(v)] || 'video';
+        const what = codecNameOf(v) ? `${codecNameOf(v)} ${kind}` : kind;
+        return `☒${streamTag(v.index)}${tag} A .${container} file cannot hold ${what}, so even a lossless copy is refused - left untouched;`
+            + ' remux it to mkv or mp4 first (clean_and_remux does that)\n';
     };
     // -=-=-= CONTAINER_LOSES_COPY (+ COPY_LOSS_TAIL)  [audio_clean, stream_ordering, sub_worker, video_clean] =-=-=-
     // The cells where a stream copy back into the same container SUCCEEDS and loses the stream: the MPEG-TS muxer has no stream type for the codec in the
@@ -4848,12 +4870,14 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         // Primary video stream - the one we actually encode (primaryVideo).
         const videoStreams = file.ffProbeData.streams.filter((s) => codecTypeOf(s) === 'video');
         const primary = primaryVideo(videoStreams);
-        // The skip for a stream the copy back would lose (CONTAINER_LOSES_COPY): every exit copies every stream but the primary video (keptFor), so an encode
-        // of a listed video codec goes ahead. Only the lossless strip (HEVC and AV1), the tag-only remux and the restore copy the primary, and an MPEG-TS file
-        // reaches neither of the last two: it keeps no global tag to act on, and staticRefusal refuses a TS original. The strip and the encode each meet it
-        // ahead of their own work and lines, so a pass that writes nothing logs its own. A primary that is the MVC second view of a 3D stream (nothing flagged
-        // default, the view listed first) stops here instead, since every decision below would be about the view.
-        const copyLost = copyLostSkipLine(dstContainer, file.ffProbeData.streams.filter((s) => s !== primary));
+        // The skip for a stream the container refuses even on a copy (copyRefusedSkipLine), or one the copy back would lose (CONTAINER_LOSES_COPY): every exit
+        // copies every stream but the primary video (keptFor), so an encode of a listed video codec goes ahead, while a .webm's TrueHD, say, stops every
+        // exit. Only the lossless strip (HEVC and AV1), the tag-only remux and the restore copy the primary, and an MPEG-TS file reaches neither of the last
+        // two: it keeps no global tag to act on, and staticRefusal refuses a TS original. The strip and the encode each meet it ahead of their own work and
+        // lines, so a pass that writes nothing logs its own. A primary that is the MVC second view of a 3D stream (nothing flagged default, the view listed
+        // first) stops here instead, since every decision below would be about the view.
+        const copied = file.ffProbeData.streams.filter((s) => s !== primary);
+        const copyLost = copyRefusedSkipLine(dstContainer, copied) || copyLostSkipLine(dstContainer, copied);
         const viewLost = primary && isMvcDependentView(primary) ? copyLostSkipLine(dstContainer, [primary]) : '';
         if (viewLost) return skip(viewLost);
 
