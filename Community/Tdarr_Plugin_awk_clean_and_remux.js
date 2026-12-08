@@ -39,7 +39,7 @@ const details = () => ({
                      -No probe Tdarr runs can see four things every ffmpeg remux loses, so no log line names them: a Matroska track its author
                          disabled comes back enabled, a nested chapter is dropped and a hidden one shown, an ordered edition loses its ordered flag and
                          plays as a plain chapter list, and tags set at several Matroska levels with no level name collapse into one.\n\n`,
-    Version: '4.999.121',
+    Version: '4.999.122',
     Tags: 'pre-processing,ffmpeg,configurable',
     Inputs: [
         {
@@ -1566,9 +1566,9 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     // mediaInfo still reads the CodecID ffmpeg cannot map, which tells the user which format such a subtitle is: ' (S_TEXT/USF)', or '' unread.
     const codecIdNote = (s) => { const id = mediaInfoFor(s)?.CodecID; return id ? ` (${logSafe(id)})` : ''; };
     // -=-=-= WEBM_HOLDS  [all five] =-=-=-
-    // The codecs a .webm holds - its muxer refuses any other (exit 234) and drops an attachment - so ffmpeg's routes out of a Matroska file named .webm that
-    // holds anything else write a .mkv: written as a .webm, both routes failed (measured on jellyfin-ffmpeg 8.1.2).
-    const WEBM_HOLDS = { video: ['vp8', 'vp9', 'av1'], audio: ['vorbis', 'opus'], subtitle: ['webvtt'] };
+    // The codecs a .webm holds - its muxer refuses any other, and any data stream (exit 234), and drops an attachment - so ffmpeg's routes out of a
+    // Matroska file named .webm that holds anything else write a .mkv: written as a .webm, both routes failed (measured on jellyfin-ffmpeg 8.1.2).
+    const WEBM_HOLDS = { video: ['vp8', 'vp9', 'av1'], audio: ['vorbis', 'opus'], subtitle: ['webvtt'], data: [] };
     // -=-=-= VTT_ROLE_FLAGS  [all five] =-=-=-
     // The role flags a converted track takes back, by the disposition ffprobe reads on it: mkvmerge's option for each, and ffmpeg's disposition into a .mkv
     // and into a .webm. Without them mkvmerge wrote every srt default and none of its roles, so a forced-only track came back as a default full one and an

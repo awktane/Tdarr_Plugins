@@ -18,7 +18,7 @@ const details = () => ({
                   No probe Tdarr runs can see four things every ffmpeg remux loses, so no log line names them: a Matroska track its author disabled comes
                   back enabled, a nested chapter is dropped and a hidden one shown, an ordered edition loses its ordered flag and plays as a plain chapter
                   list, and tags set at several Matroska levels with no level name collapse into one.`,
-    Version: '4.999.128',
+    Version: '4.999.129',
     Tags: 'pre-processing,ffmpeg,audio_only,configurable',
     Inputs: [
         {
@@ -1463,11 +1463,12 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     // mpeg2video muxer, which takes only MPEG-2 video (an H.264, HEVC or AV1 write-back fails), and no muxer takes .mpv at all. .rm's muxer exits 0 but writes
     // every video as an RV20 stream (RV10 for rv10) that no longer decodes - a copy of rv10, rv20 or H.264 and an HEVC encode all decoded 0 frames - so a
     // write-back would replace the file with one whose picture is gone (an audio-only .ra writes back whole, so it has no row); .rmvb, .ogm, .qt, .3gpp, .wm,
-    // .mpe and .dvr-ms have no muxer by extension (exit 234).
+    // .mpe, .dvr-ms, .ogx and .mpg2 have no muxer by extension (exit 234).
     // awk-ffmpeg-test's muxmatrix mirrors this table (guarded by selftest_mirrors) and re-measures its rows.
     const OUTPUT_MUXER_BY_EXT = {
         m4v: 'mp4', m4a: 'mp4', tp: 'mpegts', trp: 'mpegts', tod: 'mpegts', divx: 'avi', mk3d: 'matroska', m2p: null, vro: null, mod: null,
         evo: null, dat: null, m2v: null, mpv: null, rm: null, rmvb: null, ogm: null, qt: null, '3gpp': null, wm: null, mpe: null, 'dvr-ms': null,
+        ogx: null, mpg2: null,
     };
     // The output-side -f a container needs: '' where ffmpeg's own pick by extension is right, null where no muxer can write the extension back at all.
     const outputMuxerArg = (container) => {
@@ -1491,20 +1492,26 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         ogv: ['hevc', 'h264', 'av1'], ogg: ['hevc', 'h264', 'av1'], wtv: ['hevc'], mxf: ['hevc', 'av1'],
     };
     // The .webm and Ogg muxers take only some codecs and refuse every other at header write, a copy included (exit 234): a .webm holds WEBM_HOLDS (unnamed
-    // subtitle codec section), and Ogg OGG_HOLDS - Theora and VP8 video, Vorbis, Opus, FLAC and Speex audio, no subtitle and no attachment. Measured on
-    // jellyfin-ffmpeg 8.1.2 (2026-12-07) by a copy of each: H.264, HEVC, MPEG-2, MPEG-4 and MJPEG video, TrueHD, DTS, AC-3, E-AC-3, AAC, MP3, MP2, PCM and
-    // ALAC audio and SubRip, ASS, mov_text, PGS, DVD and DVB subtitles were refused by .webm, .ogg and .ogv alike; Theora, FLAC and a cover picture by
-    // .webm, which keeps WebVTT and drops a font (webmAttachmentLossLines); VP9, AV1, WebVTT and a font by .ogg and .ogv. Speex is the Ogg muxer's own
-    // listing, which no encoder or sample here writes. Only a Matroska file named .webm or .ogv holds anything else, and every write that copied it back
-    // failed.
-    const OGG_HOLDS = { video: ['theora', 'vp8'], audio: ['vorbis', 'opus', 'flac', 'speex'], subtitle: [], attachment: [] };
+    // subtitle codec section), and Ogg OGG_HOLDS - Theora and VP8 video, Vorbis, Opus, FLAC and Speex audio, and no subtitle, attachment or data stream.
+    // Measured on jellyfin-ffmpeg 8.1.2 (2026-12-07) by a copy of each: H.264, HEVC, MPEG-2, MPEG-4 and MJPEG video, TrueHD, DTS, AC-3, E-AC-3, AAC, MP3,
+    // MP2, PCM and ALAC audio and SubRip, ASS, mov_text, PGS, DVD and DVB subtitles were refused by .webm, .ogg and .ogv alike; Theora, FLAC and a cover
+    // picture by .webm, which keeps WebVTT and drops a font (webmAttachmentLossLines); VP9, AV1, WebVTT and a font by .ogg and .ogv. Speex, which no
+    // encoder here writes, was copied off a shipped Ogg Speex cut. The Ogg Skeleton track ffmpeg2theora and Firefogg write by default reads as a data
+    // stream with no codec at index 0, and both Ogg muxers refuse it, as the matroska and webm muxers refuse any data stream (2026-12-08). No Matroska
+    // file presents one (a WebM metadata track reads back as a WebVTT subtitle), but an MP4 named .webm presents its tmcd timecode track, so WEBM_HOLDS
+    // holds no data kind either. Beyond a data stream, only a file of another format named .webm or .ogv holds anything else, and every write that
+    // copied it back failed. awk-ffmpeg-test's webmux and oggmux rows re-measure every cell (webmux:data off an ffmpeg-made tmcd track, oggmux:data off
+    // a shipped Skeleton cut), held to both tables by selftest_mirrors (fmtprobe:webm-holds-measured, ogg-holds-measured).
+    const OGG_HOLDS = { video: ['theora', 'vp8'], audio: ['vorbis', 'opus', 'flac', 'speex'], subtitle: [], attachment: [], data: [] };
     const containerRefusesCopy = (container, codec) => (Object.prototype.hasOwnProperty.call(CONTAINER_REFUSES_COPY, container)
         ? CONTAINER_REFUSES_COPY[container] : []).includes(codec);
     // The skip for a copy of `streams` back into `container` when it refuses one of them ('' when it refuses none) - a video codec CONTAINER_REFUSES_COPY
-    // lists, or a codec the container's holds leave out (any stream of a kind it holds none of, named or not, as a font ffmpeg maps to no codec) - tagged with
-    // that stream and `tag`, the input that asked for the copy. A .webm's cover is no copy: every write-back plugin leaves it out there (matroskaCovers;
-    // video_clean drops every cover). A file holding a subtitle ffmpeg cannot name is the unnamed-subtitle rule's (unnamedSubsRefused), whose stop names
-    // what else a .webm cannot hold and the routes that keep it, which a remux does not: clean_and_remux refuses such a subtitle too.
+    // lists, or a codec the container's holds leave out (any stream of a kind it holds none of, named or not: a font ffmpeg maps to no codec, an Ogg
+    // Skeleton track) - tagged with that stream and `tag`, the input that asked for the copy. A .webm's cover is no copy: every write-back plugin leaves
+    // it out there (matroskaCovers; video_clean drops every cover). A file holding a subtitle ffmpeg cannot name is the unnamed-subtitle rule's
+    // (unnamedSubsRefused), whose stop names what else a .webm cannot hold and the routes that keep it, which a remux does not: clean_and_remux refuses
+    // such a subtitle too. A data stream's line says the remux must leave it out: a plain copy into mkv or mp4 refuses a codec-less one too (exit 234),
+    // and clean_and_remux removes it.
     const copyRefusedSkipLine = (container, streams, tag = '') => {
         const holds = unnamedSubsRefused(container, streams || []).length ? {}
             : container === 'webm' ? WEBM_HOLDS : ['ogg', 'ogv'].includes(container) ? OGG_HOLDS : {};
@@ -1516,10 +1523,11 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         };
         const v = (streams || []).find(refused);
         if (!v) return '';
-        const kind = { audio: 'audio', subtitle: 'subtitles', attachment: 'attachments' }[codecTypeOf(v)] || 'video';
+        const kind = { audio: 'audio', subtitle: 'subtitles', attachment: 'attachments', data: 'data streams' }[codecTypeOf(v)] || 'video';
         const what = codecNameOf(v) ? `${codecNameOf(v)} ${kind}` : kind;
+        const leave = codecTypeOf(v) === 'data' ? ', leaving the data stream out' : '';
         return `☒${streamTag(v.index)}${tag} A .${container} file cannot hold ${what}, so even a lossless copy is refused - left untouched;`
-            + ' remux it to mkv or mp4 first (clean_and_remux does that)\n';
+            + ` remux it to mkv or mp4 first${leave} (clean_and_remux does that)\n`;
     };
     // -=-=-= CONTAINER_LOSES_COPY (+ COPY_LOSS_TAIL)  [audio_clean, stream_ordering, sub_worker, video_clean] =-=-=-
     // The cells where a stream copy back into the same container SUCCEEDS and loses the stream: the MPEG-TS muxer has no stream type for the codec in the
@@ -2220,9 +2228,9 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     // mediaInfo still reads the CodecID ffmpeg cannot map, which tells the user which format such a subtitle is: ' (S_TEXT/USF)', or '' unread.
     const codecIdNote = (s) => { const id = mediaInfoFor(s)?.CodecID; return id ? ` (${logSafe(id)})` : ''; };
     // -=-=-= WEBM_HOLDS  [all five] =-=-=-
-    // The codecs a .webm holds - its muxer refuses any other (exit 234) and drops an attachment - so ffmpeg's routes out of a Matroska file named .webm that
-    // holds anything else write a .mkv: written as a .webm, both routes failed (measured on jellyfin-ffmpeg 8.1.2).
-    const WEBM_HOLDS = { video: ['vp8', 'vp9', 'av1'], audio: ['vorbis', 'opus'], subtitle: ['webvtt'] };
+    // The codecs a .webm holds - its muxer refuses any other, and any data stream (exit 234), and drops an attachment - so ffmpeg's routes out of a
+    // Matroska file named .webm that holds anything else write a .mkv: written as a .webm, both routes failed (measured on jellyfin-ffmpeg 8.1.2).
+    const WEBM_HOLDS = { video: ['vp8', 'vp9', 'av1'], audio: ['vorbis', 'opus'], subtitle: ['webvtt'], data: [] };
     // -=-=-= VTT_ROLE_FLAGS  [all five] =-=-=-
     // The role flags a converted track takes back, by the disposition ffprobe reads on it: mkvmerge's option for each, and ffmpeg's disposition into a .mkv
     // and into a .webm. Without them mkvmerge wrote every srt default and none of its roles, so a forced-only track came back as a default full one and an
