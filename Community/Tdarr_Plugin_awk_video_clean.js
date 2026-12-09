@@ -17,7 +17,7 @@ const details = () => ({
                      -No probe Tdarr runs can see four things every ffmpeg remux loses, so no log line names them: a Matroska track its author disabled
                      comes back enabled, a nested chapter is dropped and a hidden one shown, an ordered edition loses its ordered flag and plays as a plain
                      chapter list, and tags set at several Matroska levels with no level name collapse into one.\n\n`,
-    Version: '3.999.128',
+    Version: '3.999.129',
     Tags: 'pre-processing,ffmpeg,video only,hevc,h265,h264,av1,configurable',
     Inputs: [
         {
@@ -6637,9 +6637,10 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         // The free checks, for a fence no stamp vouches for (normalize and exempt encodes, guard_shrink_savings=0, every fence older than awk_vq): each reads
         // a fact the fence claims and the stream contradicts, with zero spawns, and an absent fact is unknown, never stale. Returns [claimed, found] or null.
         // Not checked: interlace (a decode verdict, not metadata) and sdr. Tonemap output does read SDR on both production probes where it was measured (CPU
-        // tonemapx and the videotoolbox island, 2026-11-13; build-facts.md), but the cuda and opencl islands are not measured, and a tonemap fence rests on
-        // these checks alone (tonemap_sdr is size-exempt, so no awk_vq stamp vouches for it): one island whose output read HDR on either probe would re-encode
-        // every tonemapped file on every pass. An sdr check would add only an HDR stream of the same codec and box, with no x26x settings line, swapped in.
+        // tonemapx and the videotoolbox island, jellyfin 8.1.2, 2026-12-02; build-facts.md), but the cuda and opencl islands are not measured, and a tonemap
+        // fence rests on these checks alone (tonemap_sdr is size-exempt, so no awk_vq stamp vouches for it): one island whose output read HDR on either probe
+        // would re-encode every tonemapped file on every pass. An sdr check would add only an HDR stream of the same codec and box, with no x26x settings
+        // line, swapped in.
         // The height check reads only a fence 3.28.0 or later wrote: h<N> has meant "fits a 16:9 box N tall, in display orientation" only since then (before,
         // the cap was on the height alone, and before 3.12.0 on the coded height), and older fences were left to stand on purpose - a 2592x1080 scope film
         // fenced h1080 by 3.27.0 fails today's box without anything having touched it. A fence with no version that parses is not height-checked.
