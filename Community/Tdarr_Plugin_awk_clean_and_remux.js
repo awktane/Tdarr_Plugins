@@ -39,7 +39,7 @@ const details = () => ({
                      -No probe Tdarr runs can see four things every ffmpeg remux loses, so no log line names them: a Matroska track its author
                          disabled comes back enabled, a nested chapter is dropped and a hidden one shown, an ordered edition loses its ordered flag and
                          plays as a plain chapter list, and tags set at several Matroska levels with no level name collapse into one.\n\n`,
-    Version: '4.999.122',
+    Version: '4.999.123',
     Tags: 'pre-processing,ffmpeg,configurable',
     Inputs: [
         {
@@ -1902,7 +1902,15 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         return lowRateMp3 || list.some((s) => codecTypeOf(s) === 'video' && !isCoverArt(s) && (dvDeclared(s, mediaInfoFor(s)) || sphericalMapping(s)))
             ? ' -strict unofficial' : '';
     };
-    // -=-=-= poseLossLine [all five] =-=-=-
+    // -=-=-= viewDirectionOf [all five] =-=-=-
+    // A 360-degree video's view direction as its lines name it, 'view direction (yaw Y, pitch P, roll R)', or '' for the pose of 0/0/0 nearly every
+    // 360-degree file has.
+    const viewDirectionOf = (s) => {
+        const m = sphericalMapping(s);
+        const pose = ['yaw', 'pitch', 'roll'].map((k) => Number(m?.[k]) || 0);
+        return pose.some(Boolean) ? `view direction (yaw ${pose[0]}, pitch ${pose[1]}, roll ${pose[2]})` : '';
+    };
+    // -=-=-= sphericalLossLine [all five] =-=-=-
     // One warning per video in `streams` (as a write maps them) whose projection, or its view direction - a yaw, pitch or roll - the write loses. Into the
     // mp4 family: an mp4 or m4v keeps an equirectangular one's pose on disk where ffmpeg reads it back as 0, beside the vexu box (mp4StrictArg), and a .mov
     // holds none, so this is the last write that can say so (jellyfin-ffmpeg 8.1.2, a copy and an encode alike). A cubemap or tiled one gets no vexu box,
@@ -1911,24 +1919,22 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     // 360-degree file's, loses nothing else. At every write, Matroska too, a projection no write keeps (unwritableProjection), with its view direction
     // where there is one: no setting decides that loss, so its line carries no tag and no way to keep it. `act` names a write that is not a remux; `tag`
     // and `keep` are the input tag and the way to keep it of a plugin with a container input.
-    const poseLossLine = (container, streams, { act = 'remux', tag = '', keep = 'Matroska keeps it' } = {}) => streams
+    const sphericalLossLine = (container, streams, { act = 'remux', tag = '', keep = 'Matroska keeps it' } = {}) => streams
         .filter((s) => codecTypeOf(s) === 'video' && !isCoverArt(s)).map((s) => {
-            const m = sphericalMapping(s);
-            const pose = ['yaw', 'pitch', 'roll'].map((k) => Number(m?.[k]) || 0);
-            const dir = `view direction (yaw ${pose[0]}, pitch ${pose[1]}, roll ${pose[2]})`;
+            const dir = viewDirectionOf(s);
+            const posed = dir ? `, with its ${dir},` : '';
             if (unwritableProjection(s)) {
-                const posed = pose.some(Boolean) ? `, with its ${dir},` : '';
                 return `☒${streamTag(s.index)} The video's parametric immersive projection${posed} is lost in this ${act} - no container ffmpeg writes keeps`
                     + ' it, so players no longer treat it as immersive video\n';
             }
             if (!isMp4Family(container)) return '';
             const mov = String(container).toLowerCase() === 'mov';
-            const packed = (String(m?.projection || '').trim().toLowerCase().match(/^(cubemap|tiled equirectangular)$/) || [])[0];
+            const packed = (String(sphericalMapping(s)?.projection || '').trim().toLowerCase().match(/^(cubemap|tiled equirectangular)$/) || [])[0];
             if (mov && packed) {
-                return `☒${streamTag(s.index)}${tag} The 360-degree video's ${packed} projection${pose.some(Boolean) ? `, with its ${dir},` : ''} is lost`
+                return `☒${streamTag(s.index)}${tag} The 360-degree video's ${packed} projection${posed} is lost`
                     + ` in this ${act} - ffmpeg writes none into the .mov, so players show the flat packed picture; ${keep}\n`;
             }
-            if (!pose.some(Boolean) || packed) return '';
+            if (!dir || packed) return '';
             const why = mov ? 'ffmpeg writes none into the .mov' : `ffmpeg reads it back as 0 off the .${container} it writes`;
             return `☒${streamTag(s.index)}${tag} The 360-degree video's ${dir} is lost in this ${act} - ${why}, so players and the next write see`
                 + ` none; ${keep}\n`;
@@ -4234,9 +4240,10 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     };
     // What the mp4 write that would keep such a projection loses of this file beside it - each loss that write says - as { index, what } (index -1 for
     // global tags; `refused` marks a stream): a stream mp4 refuses and Matroska stores (refusedBy), a stereo 3D layout (stereoLayoutOf), a 360-degree
-    // video's view direction (poseLossLine, less the parametric immersive line it says at every write) and a global tag mp4 has no standard form for
-    // (mp4TagPlan, read as the guard reads it below). The projection alone never keeps a file in mp4 at a cost: with any of these the file converts, and
-    // the conversion's line names it.
+    // video's view direction (sphericalLossLine, less the parametric immersive line it says at every write) - the projection video's own included, which
+    // the mp4 write reads back as 0 beside the vexu box it keeps - and a global tag mp4 has no standard form for (mp4TagPlan, read as the guard reads it
+    // below; the first three named, then how many more). The projection alone never keeps a file in mp4 at a cost: with any of these the file converts,
+    // and the conversion's line names it.
     const mp4ProjectionCosts = () => {
         const out = [];
         for (const s of streams) {
@@ -4246,10 +4253,11 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
             if (type === 'audio') continue;
             const layout = stereoLayoutOf(s);
             if (layout) out.push({ index: s.index, what: `the video's stereo 3D layout (${logSafe(layout)})` });
-            if (!unwritableProjection(s) && poseLossLine('mp4', [s])) out.push({ index: s.index, what: 'the 360-degree video\'s view direction' });
+            if (!unwritableProjection(s) && sphericalLossLine('mp4', [s])) out.push({ index: s.index, what: `the 360-degree video's ${viewDirectionOf(s)}` });
         }
         const tags = mp4TagPlan('mp4', file.ffProbeData.format?.tags, recoverRequested ? { [RECOVERED_TAG]: 'stamp' } : {}).dropped;
-        if (tags.length) out.push({ index: -1, what: `the ${tags.map((k) => logSafe(k, TAG_KEY_LOG_MAX)).join(', ')} tag${tags.length > 1 ? 's' : ''}` });
+        const named = tags.slice(0, 3).map((k) => logSafe(k, TAG_KEY_LOG_MAX)).join(', ');
+        if (tags.length) out.push({ index: -1, what: `the ${named}${tags.length > 3 ? ` and ${tags.length - 3} more` : ''} tag${tags.length > 1 ? 's' : ''}` });
         return out;
     };
     // The losses, as { kind, index, what } (index -1 for a global tag, which carries its `key`; a region its `region`), `what` worded for a log line.
@@ -4286,7 +4294,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
                 // mp4 keeps no stereo 3D layout through ffmpeg: a copy writes none, and under -strict unofficial one that ffmpeg reads back as 'unspecified'
                 // and drops on the next write (measured on jellyfin-ffmpeg 8.1.2, a copy and an encode alike), so -strict is no way to keep it.
                 const layout = stereoLayoutOf(s);
-                if (layout) add('stereo', s, `the video's stereo 3D layout (${logSafe(layout)} - ffmpeg keeps none through mp4)`);
+                if (layout) add('stereo', s, `the video's stereo 3D layout (${logSafe(layout)} - ffmpeg keeps none in the .mp4 it writes)`);
                 // VP9's HDR10+ rides beside the picture, as a Matroska BlockAdditional, which no mp4 write keeps at any -strict (8.1.2); HEVC and AV1 carry
                 // theirs in the bitstream, which mp4 keeps.
                 if (codec === 'vp9' && HDR10P_RE.test(hdrFormatOf(s))) add('hdr10plus', s, 'the VP9 video\'s HDR10+ layer');
@@ -4368,6 +4376,15 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         const GUARD_ON = '[guard_container_loss=enabled]';
         const KEEP_IN_MP4 = { [GUARD_ON]: 'set guard_container_loss=disabled to keep the file in mp4',
             '[method_unmuxable=mkv_fallback]': 'set method_unmuxable=drop to keep the file in mp4 without the stream mp4 cannot store' };
+        // Set where mkv_fallback moved the file and dropping what mp4 refuses would leave it no video or no audio, which method_unmuxable=drop stops at:
+        // then nothing in Tdarr keeps both, and the lines say that instead of offering drop.
+        let keptNowhere = '';
+        // The way to keep what a line says the container written loses: `plain`, a container change, unless a setting moved the file there - then the way
+        // out of that setting, the guard's into mkv for a file it kept in mp4 (where the container setting already asks for mkv), KEEP_IN_MP4's out of mkv.
+        // A line about a stream mp4 refuses itself (`s`, under mkv_fallback one of its offenders) gets that nothing keeps both, as drop would remove it.
+        const wayBack = (plain, s) => keptNowhere || (s && movedBy === '[method_unmuxable=mkv_fallback]' && refusedBy('mp4', s)
+            ? `mp4 cannot store ${unmuxableName(s)}, so nothing in Tdarr keeps both` : (!movedBy ? plain
+                : dstContainer === 'mp4' ? 'set guard_container_loss=disabled to convert it to mkv' : KEEP_IN_MP4[movedBy]));
         if (guardLosses.length && guardContainerLoss === 'enabled') {
             const refused = [...new Set(streams.filter((s) => ['audio', 'video'].includes(codecTypeOf(s)) && refusedBy(other, s) && !refusedBy(chosen, s))
                 .map(unmuxableName))];
@@ -4387,7 +4404,8 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
                 + ` ${other} instead${how}; set guard_container_loss=disabled to convert it anyway\n`;
         }
         // A loss the guard judged that guard_container_loss=disabled lets through, or undefined: its line carries that setting and the way back (guardFix).
-        const guardLetThrough = (kind, index) => (guardContainerLoss === 'disabled'
+        // Only while the file is written in the container the guard judged: one method_unmuxable=mkv_fallback moves out of mp4 loses none of them.
+        const guardLetThrough = (kind, index) => (guardContainerLoss === 'disabled' && dstContainer === chosen
             ? guardLosses.find((l) => l.kind === kind && l.index === index) : undefined);
         const GUARD_OFF = '[guard_container_loss=disabled]';
         const guardFix = `set guard_container_loss=enabled to keep this file in ${other}`;
@@ -4470,6 +4488,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
                     dstContainer = 'mkv';
                     response.container = `.${dstContainer}`;
                     movedBy = '[method_unmuxable=mkv_fallback]';
+                    if (dropHere) keptNowhere = `mp4 cannot store ${names}, so nothing in Tdarr keeps both`;
                     // Say the target was abandoned even when the fallback is a no-op. Landing back on the source's own container can leave nothing to do at
                     // all, and then the file is simply skipped - so without this line the user's container setting appears to have silently done nothing.
                     response.infoLog += `☒${streamTag(offenders[0].s.index)}[method_unmuxable=mkv_fallback] ${names} cannot be stored in ${abandoned}`
@@ -5090,7 +5109,10 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
             // subtitle branch resolves its own working language first - resolveWorkLang - since it must decide keep/drop before writing a tag.)
             // Then what an mp4 write loses of the language, each said: a region guard_container_loss=disabled lets through; a region bcp47 writes into mkv
             // that mp4 drops with no line of its own (only mediaInfo reads it, so no standardise line names it); and, under tag_language=disabled, a tag mp4
-            // cannot store at all - a 2-letter, region or spelled-out one reads back as no language (measured on 8.1.2), which Expected results show.
+            // does not store as it is: mp4 keeps the first three characters where each is a lower-case letter (ffmpeg's ff_mov_iso639_to_lang takes any byte
+            // 0x60-0x7f) and none otherwise - english goes in as eng, japanese as jap and eng-US as eng, while en, ENG and pt-BR read back as no language and
+            // abc is kept (measured on 8.1.2). Expected results show what is stored; a spelling of the same language needs no line - english, or eng-US,
+            // whose region the guard's own line names.
             const emitLangMeta = (typeLetter, idx, typeWord, allowFill) => {
                 const langMeta = canonicalLangMeta(typeLetter, idx, ffstream, typeWord, allowFill);
                 if (langMeta.meta) {
@@ -5107,17 +5129,21 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
                     workDone += `☒${st}${GUARD_OFF} The ${typeWord} language's region (${logSafe(guarded.region)}) is lost - mp4 stores only a 3-letter code;`
                         + ` ${guardFix}\n`;
                 } else if (bcp47Region) {
-                    workDone += `☒${st}[method_tag_language=bcp47] The ${typeWord} language's region (${logSafe(bcp47Region)}) is lost - mp4 stores only a`
-                        + ' 3-letter code; set container=mkv to keep it\n';
+                    workDone += `☒${st}${movedBy || '[method_tag_language=bcp47]'} The ${typeWord} language's region (${logSafe(bcp47Region)}) is lost - mp4`
+                        + ` stores only a 3-letter code; ${wayBack('set container=mkv to keep it')}\n`;
                 }
-                if (tagLanguage === 'disabled' && rawTag && !isNonLang(langKey(rawTag)) && !storesCleanly(rawTag)) {
-                    const as = toCanonicalTag(rawTag);
-                    workDone += `☒${st}[tag_language=disabled] The ${typeWord} language "${logSafe(rawTag)}" is lost - mp4 stores only a 3-letter code`
-                        + `${/^[a-z]{3}$/.test(as) ? `; set tag_language=invalid to keep it as ${as}` : ''}\n`;
-                    overlay(ffstream.index, { tags: { ...(ffstream.tags || {}), language: 'und' } });
+                const stored = /^[\x60-\x7f]{3}/.test(rawTag) ? rawTag.slice(0, 3) : '';
+                if (tagLanguage === 'disabled' && rawTag && !isNonLang(langKey(rawTag)) && stored !== rawTag) {
+                    overlay(ffstream.index, { tags: { ...(ffstream.tags || {}), language: stored || 'und' } });
+                    if (!stored || langKey(stored) !== langKey(rawTag)) {
+                        const as = toCanonicalTag(rawTag);
+                        const keep = /^[a-z]{3}$/.test(as) && as !== stored ? `; set tag_language=invalid to keep it as ${as}` : '';
+                        workDone += `☒${st}[tag_language=disabled] The ${typeWord} language "${logSafe(rawTag)}" ${stored ? `is cut to "${logSafe(stored)}"`
+                            : 'is lost'} - mp4 stores only a 3-letter code${keep}\n`;
+                    }
                 }
             };
-            // The per-track tags an mp4 write drops, said (☐) for each kept stream: a copy keeps language, handler_name, the title (as its name box) and a
+            // The per-track tags an mp4 write drops, said (☒) for each kept stream: a copy keeps language, handler_name, the title (as its name box) and a
             // video's encoder, and drops every other key - a custom one, COMMENT, DESCRIPTION (measured on 8.1.2). Left out: what a remux writes afresh or
             // nothing reads (MP4_TRACK_TAGS_UNSAID), a comment remove_comments clears, and a description naming a role, which the role's own line says.
             const emitTagLoss = (typeWord) => {
@@ -5126,7 +5152,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
                     || (/^description$/i.test(k) && rolesNamed(ffstream.tags[k], typeWord).length > 0);
                 const keys = Object.keys(ffstream.tags || {}).filter((k) => !said(k));
                 if (!keys.length) return;
-                workDone += `☐${streamTag(ffstream.index)}[container=mp4] Not carrying the ${keys.map((k) => logSafe(k, TAG_KEY_LOG_MAX)).join(', ')} tag`
+                workDone += `☒${streamTag(ffstream.index)}[container=mp4] Not carrying the ${keys.map((k) => logSafe(k, TAG_KEY_LOG_MAX)).join(', ')} tag`
                     + `${keys.length > 1 ? 's' : ''} (${typeWord}) - mp4 keeps no custom per-track tag\n`;
             };
 
@@ -5458,12 +5484,12 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
                 }
 
                 // What mp4 loses of the video (containerLosses has each reason), said where it is lost: a stereo 3D layout, so a side-by-side or
-                // top-and-bottom video plays as one flat picture, a VP9 HDR10+ layer and a Dolby Vision record no mp4 fourcc keeps (dvCopyLossLine says one
-                // the guard does not judge). Each names guard_container_loss=disabled where that let it through; a stereo layout an mp4-family source still
-                // reads is lost all the same, the container being the user's choice there. Losses no guard judges are said after them: a 360-degree video's
-                // view direction into mp4 and, at any write, a projection no write keeps (poseLossLine), a Matroska light level ffmpeg cannot read, which
-                // leaves with any remux (mkvCllLossLine), and an mp4-family one with a zero field, which a conversion into Matroska puts where ffmpeg cannot
-                // read it (mkvUnreadCll).
+                // top-and-bottom video plays as one flat picture, a VP9 HDR10+ layer and a Dolby Vision record no mp4 fourcc keeps (dvCopyLossLine says
+                // one the guard does not judge). Each names guard_container_loss=disabled where that let it through; a stereo layout an mp4-family source
+                // still reads is lost all the same, the container being the user's choice there, or the setting's that kept the file in mp4 (movedBy, with
+                // its way out: wayBack). Losses no guard judges are said after them: a 360-degree video's view direction into mp4 and, at any write, a
+                // projection no write keeps (sphericalLossLine), a Matroska light level ffmpeg cannot read, which leaves with any remux (mkvCllLossLine),
+                // and an mp4-family one with a zero field, which a conversion into Matroska puts where ffmpeg cannot read it (mkvUnreadCll).
                 const st = streamTag(ffstream.index);
                 // An LCEVC enhancement track (a dual-track MPEG-TS beside its base video) has no Matroska codec: ffmpeg writes it as an unidentified video
                 // stream nothing decodes, while the base video plays on alone (FATE's dual-track capture, jellyfin-ffmpeg 8.1.2, 2026-12-06). mp4 refuses it
@@ -5475,9 +5501,9 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
                 const stereoLayout = stereoLayoutOf(ffstream);
                 if (stereoLayout && isMp4Family(dstContainer)) {
                     const off = guardLetThrough('stereo', ffstream.index);
-                    const way = off ? guardFix : 'set container=mkv to keep it';
-                    workDone += `☒${st}${off ? GUARD_OFF : `[container=${dstContainer}]`} The video's stereo 3D layout (${logSafe(stereoLayout)}) is lost -`
-                        + ` ffmpeg keeps none through mp4, so players show both views as one flat picture; ${way}\n`;
+                    const tag = off ? GUARD_OFF : movedBy || `[container=${dstContainer}]`;
+                    workDone += `☒${st}${tag} The video's stereo 3D layout (${logSafe(stereoLayout)}) is lost - ffmpeg keeps none in the .${dstContainer} it`
+                        + ` writes, so players show both views as one flat picture; ${off ? guardFix : wayBack('set container=mkv to keep it')}\n`;
                 }
                 if (guardLetThrough('hdr10plus', ffstream.index)) {
                     workDone += `☒${st}${GUARD_OFF} The VP9 video's HDR10+ layer is lost - mp4 cannot store it, so players fall back to the static HDR10`
@@ -5500,14 +5526,14 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
                     const refused = [...new Set(costs.filter((l) => l.refused).map((l) => l.what))];
                     const named = costs.map((l) => `${l.index >= 0 && l.index !== ffstream.index ? `${streamTag(l.index)} ` : ''}${l.what}`);
                     const cost = named.length > 1 ? `${named.slice(0, -1).join(', ')} and ${named[named.length - 1]}` : named[0];
-                    const way = off ? guardFix : KEEP_IN_MP4[movedBy] || (refused.length
+                    const way = off ? guardFix : wayBack(refused.length
                         ? `mp4 keeps it but cannot store ${refused.join(', ')}, so nothing in Tdarr keeps both`
-                        : `set container=mp4 to keep it${cost ? ` at the cost of ${cost}` : ''}`);
+                        : `set container=mp4 to keep it${cost ? ` at the cost of ${cost}` : ''}`, ffstream);
                     workDone += `☒${st}${tag} The video's ${mkvProjection} projection is lost - ${dstContainer} cannot store it, so players no longer treat it`
                         + ` as immersive video; ${way}\n`;
                 }
-                workDone += poseLossLine(dstContainer, [ffstream], { tag: `[container=${dstContainer}]`, keep: 'set container=mkv to keep it' })
-                    + mkvCllLossLine([ffstream]);
+                workDone += sphericalLossLine(dstContainer, [ffstream], { tag: movedBy || `[container=${dstContainer}]`,
+                    keep: wayBack('set container=mkv to keep it', ffstream) }) + mkvCllLossLine([ffstream]);
                 // The light level ffmpeg reads off an mp4-family file is its clli box, the stream's side data; whether the bitstream holds each field too is
                 // read off the stream's mediaInfo track, so without one nothing is said.
                 const clliMi = isMp4Family(srcContainer) && isMatroskaFamily(dstContainer) ? mediaInfoFor(ffstream) : undefined;
@@ -5518,7 +5544,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
                     workDone += `☒${st}${movedBy || `[container=${dstContainer}]`} The video's content light level MaxCLL/MaxFALL ${unread[0]}/${unread[1]}`
                         + ' cd/m2 goes into the Matroska container alone in this remux, where ffmpeg cannot read it (it reads one only with both values)'
                         + ' - ffprobe, ffmpeg-based players and every later write will not see it;'
-                        + ` ${KEEP_IN_MP4[movedBy] || 'set container=mp4 to keep it readable'}\n`;
+                        + ` ${wayBack('set container=mp4 to keep it readable', ffstream)}\n`;
                 }
 
                 // Standardise the video language tag (tag_language): video carries the same mdhd language field, so e.g. a 2-letter code is dropped by mp4.
@@ -5536,13 +5562,16 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
                     const inputTag = `${streamTag(ffstream.index)}[container=${dstContainer}]`;
                     // Matroska refuses dvh1 (exit 183) and the plan gives this one no other tag, its record being Profile 20 or one no copy keeps, so a remux
                     // could only fail in ffmpeg on every requeue: the file stops here, before any remux, with the reason, and keeps its Dolby Vision. Where
-                    // a setting moved the file out of the mp4 the container setting asks for (movedBy), that setting is the one to change.
+                    // a setting moved the file out of the mp4 the container setting asks for (movedBy), that setting is the one to change. A multi-layer (3D)
+                    // one video_clean re-encodes only flattened to SDR: under guard_dv it leaves one bound for mp4 untouched.
                     if (isMatroskaFamily(dstContainer) && plan.have === 'dvh1' && plan.state === 'ok') {
                         const why20 = Number(doviRecord(ffstream)?.dv_profile) > 10 ? 'Matroska stores no Profile 20 record'
                             : 'its record does not match the video\'s colour, so the only fourcc Matroska takes would lose it';
-                        const fix = KEEP_IN_MP4[movedBy] || 'set container=mp4 to keep its Dolby Vision';
-                        failWithBuffers(`${movedBy ? `${streamTag(ffstream.index)}${movedBy}` : inputTag} This dvh1 Dolby Vision stream`
-                            + ` cannot be copied into Matroska - the muxer refuses the dvh1 fourcc, and ${why20}; ${fix}, or re-encode it with video_clean`);
+                        const encode = ffstream.disposition?.multilayer === 1 ? 'flatten it to SDR with video_clean (action=normalize, guard_dv=disabled,'
+                            + ' hdr_mode=tonemap_sdr)' : 're-encode it with video_clean';
+                        failWithBuffers(`${movedBy ? `${streamTag(ffstream.index)}${movedBy}` : inputTag} This dvh1 Dolby Vision stream cannot be copied`
+                            + ` into Matroska - the muxer refuses the dvh1 fourcc, and ${why20}; ${wayBack('set container=mp4 to keep its Dolby Vision')}`
+                            + `${keptNowhere ? ';' : ', or'} ${encode}`);
                     }
                     const why = plan.want === 'dvhe' ? 'Matroska stores no fourcc but refuses dvh1, and keeps a Profile 5 Dolby Vision box only under a'
                         + ' Dolby Vision fourcc' : plan.want === 'dvh1' ? 'Dolby Vision with no compatible base keeps its Dolby Vision box in mp4 only as'
@@ -5600,11 +5629,15 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
                 }
                 // 'other' - unidentifiable attachment. mkv carries anything, so the "never remove what we can't identify" policy holds
                 // there (see attachmentKind) - remove one with a separate plugin if needed. It has to yield for mp4: the mp4/mov muxer
-                // has NO attachment stream support at all, so leaving one in -map 0 doesn't just lose it - the whole remux fails.
+                // has NO attachment stream support at all, so leaving one in -map 0 doesn't just lose it - the whole remux fails. ffprobe gives such an
+                // attachment no codec name, so its line names its file (else its MIME type).
                 if (dstContainer === 'mp4') {
                     const off = guardLetThrough('attachment', ffstream.index);
+                    const fname = (ffstream.tags?.filename || '').trim();
+                    const named = fname ? `"${logSafe(fname)}"` : logSafe(ffstream.tags?.mimetype || '');
+                    const what = ffstreamCodec ? `${ffstreamType}-${ffstreamCodec}` : named ? `${ffstreamType} ${named}` : ffstreamType;
                     workDone += `${off ? '☒' : '☐'}${streamTag(ffstream.index)}${off ? GUARD_OFF : `[container=${dstContainer}]`} Remove attachment mp4 can't`
-                        + ` carry (${ffstreamType}-${ffstreamCodec})${off ? `; ${guardFix}` : ''}\n`;
+                        + ` carry (${what})${off ? `; ${guardFix}` : ''}\n`;
                     dropStream(ffstream.index);
                     continue;
                 }

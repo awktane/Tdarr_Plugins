@@ -29,7 +29,7 @@ const details = () => ({
         that file is checked in full again. This check has no setting.\n\nNo probe Tdarr runs can see four things every ffmpeg remux loses, so no log
         line names them: a Matroska track its author disabled comes back enabled, a nested chapter is dropped and a hidden one shown, an ordered edition
         loses its ordered flag and plays as a plain chapter list, and tags set at several Matroska levels with no level name collapse into one.\n`,
-    Version: '4.999.89',
+    Version: '4.999.90',
     Tags: 'pre-processing,ffmpeg,stream-order',
     Inputs: [
         {
@@ -3108,7 +3108,15 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         return lowRateMp3 || list.some((s) => codecTypeOf(s) === 'video' && !isCoverArt(s) && (dvDeclared(s, mediaInfoFor(s)) || sphericalMapping(s)))
             ? ' -strict unofficial' : '';
     };
-    // -=-=-= poseLossLine [all five] =-=-=-
+    // -=-=-= viewDirectionOf [all five] =-=-=-
+    // A 360-degree video's view direction as its lines name it, 'view direction (yaw Y, pitch P, roll R)', or '' for the pose of 0/0/0 nearly every
+    // 360-degree file has.
+    const viewDirectionOf = (s) => {
+        const m = sphericalMapping(s);
+        const pose = ['yaw', 'pitch', 'roll'].map((k) => Number(m?.[k]) || 0);
+        return pose.some(Boolean) ? `view direction (yaw ${pose[0]}, pitch ${pose[1]}, roll ${pose[2]})` : '';
+    };
+    // -=-=-= sphericalLossLine [all five] =-=-=-
     // One warning per video in `streams` (as a write maps them) whose projection, or its view direction - a yaw, pitch or roll - the write loses. Into the
     // mp4 family: an mp4 or m4v keeps an equirectangular one's pose on disk where ffmpeg reads it back as 0, beside the vexu box (mp4StrictArg), and a .mov
     // holds none, so this is the last write that can say so (jellyfin-ffmpeg 8.1.2, a copy and an encode alike). A cubemap or tiled one gets no vexu box,
@@ -3117,24 +3125,22 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     // 360-degree file's, loses nothing else. At every write, Matroska too, a projection no write keeps (unwritableProjection), with its view direction
     // where there is one: no setting decides that loss, so its line carries no tag and no way to keep it. `act` names a write that is not a remux; `tag`
     // and `keep` are the input tag and the way to keep it of a plugin with a container input.
-    const poseLossLine = (container, streams, { act = 'remux', tag = '', keep = 'Matroska keeps it' } = {}) => streams
+    const sphericalLossLine = (container, streams, { act = 'remux', tag = '', keep = 'Matroska keeps it' } = {}) => streams
         .filter((s) => codecTypeOf(s) === 'video' && !isCoverArt(s)).map((s) => {
-            const m = sphericalMapping(s);
-            const pose = ['yaw', 'pitch', 'roll'].map((k) => Number(m?.[k]) || 0);
-            const dir = `view direction (yaw ${pose[0]}, pitch ${pose[1]}, roll ${pose[2]})`;
+            const dir = viewDirectionOf(s);
+            const posed = dir ? `, with its ${dir},` : '';
             if (unwritableProjection(s)) {
-                const posed = pose.some(Boolean) ? `, with its ${dir},` : '';
                 return `☒${streamTag(s.index)} The video's parametric immersive projection${posed} is lost in this ${act} - no container ffmpeg writes keeps`
                     + ' it, so players no longer treat it as immersive video\n';
             }
             if (!isMp4Family(container)) return '';
             const mov = String(container).toLowerCase() === 'mov';
-            const packed = (String(m?.projection || '').trim().toLowerCase().match(/^(cubemap|tiled equirectangular)$/) || [])[0];
+            const packed = (String(sphericalMapping(s)?.projection || '').trim().toLowerCase().match(/^(cubemap|tiled equirectangular)$/) || [])[0];
             if (mov && packed) {
-                return `☒${streamTag(s.index)}${tag} The 360-degree video's ${packed} projection${pose.some(Boolean) ? `, with its ${dir},` : ''} is lost`
+                return `☒${streamTag(s.index)}${tag} The 360-degree video's ${packed} projection${posed} is lost`
                     + ` in this ${act} - ffmpeg writes none into the .mov, so players show the flat packed picture; ${keep}\n`;
             }
-            if (!pose.some(Boolean) || packed) return '';
+            if (!dir || packed) return '';
             const why = mov ? 'ffmpeg writes none into the .mov' : `ffmpeg reads it back as 0 off the .${container} it writes`;
             return `☒${streamTag(s.index)}${tag} The 360-degree video's ${dir} is lost in this ${act} - ${why}, so players and the next write see`
                 + ` none; ${keep}\n`;
@@ -3920,7 +3926,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
                 + ' other track - cover art is never sorted among the real video\n').join('')
             + mp4TagPlanLog(tagPlan, dstContainer, mapped) + mp4TimecodeLog(dstContainer, outStreams)
             + dvCopyLossLine(dstContainer, mapped) + movDvLossLine(dstContainer, mapped) + roleLossLine(dstContainer, mapped)
-            + poseLossLine(dstContainer, mapped) + stereoLossLine(dstContainer, mapped) + mkvCllLossLine(mapped) + copyUnnamedLines(dstContainer, mapped)
+            + sphericalLossLine(dstContainer, mapped) + stereoLossLine(dstContainer, mapped) + mkvCllLossLine(mapped) + copyUnnamedLines(dstContainer, mapped)
             + webmAttachmentLossLines(dstContainer, webmAttachments) + coverFlagLossLines(dstContainer, mapped) + mebxLossLines(dstContainer, mapped)
             + regionLossLines(dstContainer, mapped) + chapterLossLine() + tagLevelLossLine(dstContainer) + tsServiceLossLine(dstContainer);
         const goneData = mp4LostData(uncopyable, mapped);

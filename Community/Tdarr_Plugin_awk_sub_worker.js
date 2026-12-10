@@ -48,7 +48,7 @@ const details = () => ({
                 beside the source, where the output never sees them.\n\nNo probe Tdarr runs can see four things every ffmpeg remux loses, so no log line
                 names them: a Matroska track its author disabled comes back enabled, a nested chapter is dropped and a hidden one shown, an ordered edition
                 loses its ordered flag and plays as a plain chapter list, and tags set at several Matroska levels with no level name collapse into one.`,
-    Version: '3.999.153',
+    Version: '3.999.154',
     Tags: 'pre-processing,post-processing,ffmpeg,subtitle only,configurable',
     Inputs: [
         {
@@ -2170,7 +2170,15 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         return lowRateMp3 || list.some((s) => codecTypeOf(s) === 'video' && !isCoverArt(s) && (dvDeclared(s, mediaInfoFor(s)) || sphericalMapping(s)))
             ? ' -strict unofficial' : '';
     };
-    // -=-=-= poseLossLine [all five] =-=-=-
+    // -=-=-= viewDirectionOf [all five] =-=-=-
+    // A 360-degree video's view direction as its lines name it, 'view direction (yaw Y, pitch P, roll R)', or '' for the pose of 0/0/0 nearly every
+    // 360-degree file has.
+    const viewDirectionOf = (s) => {
+        const m = sphericalMapping(s);
+        const pose = ['yaw', 'pitch', 'roll'].map((k) => Number(m?.[k]) || 0);
+        return pose.some(Boolean) ? `view direction (yaw ${pose[0]}, pitch ${pose[1]}, roll ${pose[2]})` : '';
+    };
+    // -=-=-= sphericalLossLine [all five] =-=-=-
     // One warning per video in `streams` (as a write maps them) whose projection, or its view direction - a yaw, pitch or roll - the write loses. Into the
     // mp4 family: an mp4 or m4v keeps an equirectangular one's pose on disk where ffmpeg reads it back as 0, beside the vexu box (mp4StrictArg), and a .mov
     // holds none, so this is the last write that can say so (jellyfin-ffmpeg 8.1.2, a copy and an encode alike). A cubemap or tiled one gets no vexu box,
@@ -2179,24 +2187,22 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     // 360-degree file's, loses nothing else. At every write, Matroska too, a projection no write keeps (unwritableProjection), with its view direction
     // where there is one: no setting decides that loss, so its line carries no tag and no way to keep it. `act` names a write that is not a remux; `tag`
     // and `keep` are the input tag and the way to keep it of a plugin with a container input.
-    const poseLossLine = (container, streams, { act = 'remux', tag = '', keep = 'Matroska keeps it' } = {}) => streams
+    const sphericalLossLine = (container, streams, { act = 'remux', tag = '', keep = 'Matroska keeps it' } = {}) => streams
         .filter((s) => codecTypeOf(s) === 'video' && !isCoverArt(s)).map((s) => {
-            const m = sphericalMapping(s);
-            const pose = ['yaw', 'pitch', 'roll'].map((k) => Number(m?.[k]) || 0);
-            const dir = `view direction (yaw ${pose[0]}, pitch ${pose[1]}, roll ${pose[2]})`;
+            const dir = viewDirectionOf(s);
+            const posed = dir ? `, with its ${dir},` : '';
             if (unwritableProjection(s)) {
-                const posed = pose.some(Boolean) ? `, with its ${dir},` : '';
                 return `☒${streamTag(s.index)} The video's parametric immersive projection${posed} is lost in this ${act} - no container ffmpeg writes keeps`
                     + ' it, so players no longer treat it as immersive video\n';
             }
             if (!isMp4Family(container)) return '';
             const mov = String(container).toLowerCase() === 'mov';
-            const packed = (String(m?.projection || '').trim().toLowerCase().match(/^(cubemap|tiled equirectangular)$/) || [])[0];
+            const packed = (String(sphericalMapping(s)?.projection || '').trim().toLowerCase().match(/^(cubemap|tiled equirectangular)$/) || [])[0];
             if (mov && packed) {
-                return `☒${streamTag(s.index)}${tag} The 360-degree video's ${packed} projection${pose.some(Boolean) ? `, with its ${dir},` : ''} is lost`
+                return `☒${streamTag(s.index)}${tag} The 360-degree video's ${packed} projection${posed} is lost`
                     + ` in this ${act} - ffmpeg writes none into the .mov, so players show the flat packed picture; ${keep}\n`;
             }
-            if (!pose.some(Boolean) || packed) return '';
+            if (!dir || packed) return '';
             const why = mov ? 'ffmpeg writes none into the .mov' : `ffmpeg reads it back as 0 off the .${container} it writes`;
             return `☒${streamTag(s.index)}${tag} The 360-degree video's ${dir} is lost in this ${act} - ${why}, so players and the next write see`
                 + ` none; ${keep}\n`;
@@ -6232,8 +6238,8 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
             + mp4TagPlanLog(tagPlan, dstContainer, mapped) + mp4TimecodeLog(dstContainer, mapped)
             + mp4NameCarryLog(dstContainer, list.filter((s) => mapped.includes(s)), titleWritten) + dvCopyFourccLog(dstContainer, mapped)
             + colourRestateLog(mapped) + dvCopyLossLine(dstContainer, mapped) + movDvLossLine(dstContainer, mapped)
-            + roleLossLine(dstContainer, list.filter((s) => mapped.includes(s))) + poseLossLine(dstContainer, mapped) + stereoLossLine(dstContainer, mapped)
-            + mkvCllLossLine(mapped) + copyUnnamedLines(dstContainer, mapped)
+            + roleLossLine(dstContainer, list.filter((s) => mapped.includes(s))) + sphericalLossLine(dstContainer, mapped)
+            + stereoLossLine(dstContainer, mapped) + mkvCllLossLine(mapped) + copyUnnamedLines(dstContainer, mapped)
             + movLangRespellLog(dstContainer, list.filter((s) => mapped.includes(s) || !streams.includes(s)))
             + webmAttachmentLossLines(dstContainer, keptSrc) + coverFlagLossLines(dstContainer, keptSrc) + mebxLossLines(dstContainer, mapped)
             + regionLossLines(dstContainer, keptSrc) + chapterLossLine() + tagLevelLossLine(dstContainer) + tsServiceLossLine(dstContainer);
@@ -7136,6 +7142,14 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
             // fails against a read-only mount cannot be caught and rerouted, only quarantined.
             let sidecarOut = ''; const removedIndices = new Set(dupes.dropIdx); let wrote = 0; let skipped = 0; let refused = 0; let bundled = 0;
             let deferred = 0; let held = 0; let unread = 0; let titleTruncated = false; let blank = 0; let unsure = 0; let ahead = 0;
+            // The ☐ lines the write itself makes true on the mapped route - each Extract, each removal and what a removal loses - held for the commit, which
+            // prints them only once the write is certain (commitWithExpected's `said`): a write the container's copy refusal skips extracts nothing. The file
+            // API route places its sidecars in the loop and knows a skipped write up front (apiWriteSkips), so its lines go straight to the log.
+            let atWrite = '';
+            const sayAtWrite = (line) => { if (placeViaApi()) response.infoLog += line; else atWrite += line; };
+            // One file a stream holds back as its cut copy ('short') and another as another subtitle's copy ('other', at its own name) gets the 'short' line
+            // alone, whose advice is the one to follow: the 'other' line waits at its place in the log until the loop has seen every stream.
+            const shortRels = new Set(); const otherHolds = [];
             // A subtitle whose sidecar would land more than SUBTITLE_LEAD_MAX_S out of time once the file is remuxed, by the import or any later pass
             // (subtitleLead), is not extracted, whatever it is written as - srt, WebVTT, ASS or a bundle - and stays embedded, said, before anything is
             // renamed or replaced for it. That holds under remove_source=false too, though the track stays: whatever starts the file ahead of the picture is
@@ -7302,9 +7316,9 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
                     const tag = `☒${streamTag(s.index)}[remove_source=true] ${x.name} from an earlier run holds`;
                     if (!x.shared) oldLeft.push(x.name);
                     response.infoLog += x.shared ? `${tag} this track's text, which another track holds too, so neither takes it - left as it is\n`
-                        : `${tag} text this track does not (an edit?), and the import would bring it back beside the track - rename it to ${name} to make it`
-                        + ' this track\'s sidecar, or give it a title of its own to bring it back as a track of its own, and requeue;'
-                        + ' keeping the embedded subtitle until then\n';
+                        : `${tag} text this track does not (an edit?), and the import would bring it back beside the track - if it is your edit of this`
+                        + ` track, rename it to ${name} to make it this track's sidecar, or give it a title of its own to bring it back as a track of its own,`
+                        + ' and requeue; keeping the embedded subtitle until then\n';
                 }
                 // The bytes the title had are the 255-byte cap's leftover before any role token took its share.
                 if (name === cutSpelling) {
@@ -7395,7 +7409,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
                     deferred += 1;
                     response.infoLog += remote.unreadable
                         ? `☒${streamTag(s.index)}[remove_source=true] ${name} in the library is not text ffmpeg can read whole (it holds a NUL`
-                            + ' character); keeping the embedded subtitle (save it as UTF-8, or delete it to extract it again)\n'
+                            + ' character); keeping the embedded subtitle (save it as UTF-8)\n'
                         : `☒${streamTag(s.index)} Could not confirm whether ${name} is already in the library (${remote.why}) - `
                             + 'not overwriting it, keeping the embedded subtitle for a later pass\n';
                     continue;
@@ -7419,7 +7433,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
                 }
                 // The hold a copy cut short of this stream (existingSidecarVerdict's 'short') puts on it, the copy on disk named as `shown`.
                 const holdShort = (shown, verdict) => {
-                    held += 1;
+                    held += 1; shortRels.add(shown);
                     response.infoLog += `☒${streamTag(s.index)}[remove_source=true] ${shown} already on disk has its last cue at`
                         + ` ${verdict.last.toFixed(2)} s but this subtitle's is at ${verdict.streamLast.toFixed(2)} s - a run that failed partway, or an`
                         + ' edit that cut the end, so it cannot be trusted with the only copy; keeping the embedded subtitle - delete it, or move it out of'
@@ -7453,16 +7467,17 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
                     if (verdict.state === 'short') { holdShort(onDiskName(name), verdict); continue; }
                     if (verdict.state === 'other') {
                         held += 1;
-                        response.infoLog += `☒${streamTag(s.index)}[remove_source=true] ${onDiskName(name)} already on disk holds neither this subtitle's text`
-                            + ' nor its cue times - another subtitle\'s copy, or an edit of both, so it cannot be trusted with the only copy;'
-                            + ' keeping the embedded subtitle - give it a title of its own to import it as a track of its own, or move it out of the library,'
-                            + ' and requeue\n';
+                        otherHolds.push({ rel: onDiskName(name), at: response.infoLog.length,
+                            line: `☒${streamTag(s.index)}[remove_source=true] ${onDiskName(name)} already on disk holds neither this subtitle's text nor`
+                                + ' its cue times - another subtitle\'s copy, or an edit of both, so it cannot be trusted with the only copy;'
+                                + ' keeping the embedded subtitle - give it a title of its own to import it as a track of its own, or move it out of'
+                                + ' the library, and requeue\n' });
                         continue;
                     }
                     if (verdict.state === 'unreadable') {
                         held += 1;
                         response.infoLog += `☒${streamTag(s.index)}[remove_source=true] ${onDiskName(name)} already on disk is not text ffmpeg can read`
-                            + ' whole (it holds a NUL character); keeping the embedded subtitle (save it as UTF-8, or delete it to extract it again)\n';
+                            + ' whole (it holds a NUL character); keeping the embedded subtitle (save it as UTF-8)\n';
                         continue;
                     }
                     if (remote ? verdict.state === 'aborted' : leftIncomplete(verdict, name)) {
@@ -7492,8 +7507,8 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
                     // The stream still leaves the file (its text is in that sidecar), which is a change, so it gets a ☐ line of its own - unless the
                     // file-API write skips (apiWriteSkips).
                     if (removeSource && !keepStream && !apiWriteSkips) {
-                        response.infoLog += `☐${streamTag(s.index)}[remove_source=true] Removing the subtitle from the file - its text is already in`
-                            + ` ${onDiskName(name)}\n`;
+                        sayAtWrite(`☐${streamTag(s.index)}[remove_source=true] Removing the subtitle from the file - its text is already in`
+                            + ` ${onDiskName(name)}\n`);
                     }
                     if (removeSource && keepStream) held += 1;   // kept for the reason said above, so the pass does not read as done
                 }
@@ -7515,18 +7530,21 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
                 // A bundle is muxed with -c copy so the subtitle and every font stay byte-exact; matroska auto-detects .mkv but NOT .mks, so -f is required.
                 else if (bundle) {
                     sidecarOut += ` -map 0:${s.index}${fontMaps} -c copy -f ${STYLED_BUNDLE.fmt} "${full}"`; wrote += 1;
-                    response.infoLog += `☐${streamTag(s.index)} Extract -> ${name} (styled subtitle bundled with ${fontIndices.length} font${
+                    atWrite += `☐${streamTag(s.index)} Extract -> ${name} (styled subtitle bundled with ${fontIndices.length} font${
                         fontIndices.length === 1 ? '' : 's'})\n`;
                 }
                 else {
                     sidecarOut += ` -map 0:${s.index} ${encArgs.join(' ')} "${full}"`; wrote += 1;
-                    response.infoLog += `☐${streamTag(s.index)} Extract -> ${name}${plainCc(s)}\n`;
+                    atWrite += `☐${streamTag(s.index)} Extract -> ${name}${plainCc(s)}\n`;
                 }
                 if (bundle) bundled += 1;
                 if (removeSource && !keepStream) {
                     removedIndices.add(s.index); extractedRels.add(name);
-                    if (!apiWriteSkips) response.infoLog += titleTagGoes(s, name) + extractLoss(s);
+                    if (!apiWriteSkips) sayAtWrite(titleTagGoes(s, name) + extractLoss(s));
                 }
+            }
+            for (const o of otherHolds.reverse()) {
+                if (!shortRels.has(o.rel)) response.infoLog = `${response.infoLog.slice(0, o.at)}${o.line}${response.infoLog.slice(o.at)}`;
             }
             // The route line a pass whose write skips held back (mountNote), said ahead of its first placement.
             if (apiWriteSkips && (placeJobs.length || (ccPlan.job && !ccNoRead))) response.infoLog += mountNote;
@@ -7592,8 +7610,8 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
                 && !streams.some((s) => codecTypeOf(s) === 'subtitle' && isStyledSub(s.codec_name) && !removedIndices.has(s.index))) {
                 for (const idx of fontIndices) removedIndices.add(idx);
                 if (!apiWriteSkips) {
-                    response.infoLog += `☐[remove_source=true] Removing ${fontIndices.length} font attachment${
-                        fontIndices.length === 1 ? '' : 's'} - now archived in the styled-subtitle bundle\n`;
+                    sayAtWrite(`☐[remove_source=true] Removing ${fontIndices.length} font attachment${
+                        fontIndices.length === 1 ? '' : 's'} - now archived in the styled-subtitle bundle\n`);
                 }
             }
             if (titleTruncated) response.infoLog += '☒A subtitle title was too long for the filename and was truncated\n';
@@ -7649,7 +7667,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
             const markerNow = decodeMarkerEntries(getTagCI(file.ffProbeData.format?.tags || {}, SUB_MARKER_TAG));
             const markerLeft = markerNow.filter((e) => !extractedRels.has(e.rel));
             if (markerLeft.length !== markerNow.length) out += globalMetaArg(SUB_MARKER_TAG, encodeMarkerEntries(markerLeft));
-            return commitWithExpected(out, streams.filter((s) => !removedIndices.has(s.index)), (st) => foldedView(dupes.retag, st));
+            return commitWithExpected(out, streams.filter((s) => !removedIndices.has(s.index)), (st) => foldedView(dupes.retag, st), atWrite);
             // ====== END EXTRACT ======
         }
 
@@ -8633,6 +8651,33 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
                     + `hand) - not importing it again, which would undo that every cycle; the sidecar stays on disk - ${
                         allSdh(f) ? `rename it, ${sdhDropWords(f.members)}` : 'rename it to import it again'}\n`;
         });
+        let refusedText = 0;
+        // A copy cut short of a subtitle the file still holds is held back: muxed, it went in as a partial second track of the same language and title, which
+        // no player tells from the whole one, and under remove_source=true post-processing then deleted it (measured on 8.1.2: an srt and a bundle cut to 20
+        // of their 40 cues, a killed extract's bundle holding 98 of 1200, renumbered or not). Its candidates are the text tracks whose own sidecar name it is
+        // at their index (atIndex) - a bundle's styled, a caption sidecar's (ccCaptionNames) none - and the extract's own 'short' decides, so the line may
+        // say to delete it. Nothing records it, so it stays on disk, named every pass; a title of its own makes it no track's, and it goes in. It is judged
+        // ahead of the refusals below: a copy cut inside a multibyte character ends in a byte that is not UTF-8, and the re-save advice is no remedy for a
+        // cut (cueTimesFit reads the U+FFFD it decodes to).
+        withdraw((f) => {
+            for (const m of f.members) {
+                const read = m.bundle ? bundleContent(m) : null;
+                const origins = ccCaptionNames.includes(m.name) || (m.bundle && !read) ? [] : embeddedSubs.filter((s) => isTextSub(s)
+                    && (!m.bundle || isStyledSub(s.codec_name)) && atIndex(m.name, s.index) === sidecarBasename(s, m.bundle));
+                for (const s of origins) {
+                    const verdict = existingSidecarVerdict(s, m.rel, m.bundle, embeddedSubs, libPathOf(m.rel), read);
+                    if (verdict.state === 'short') return { ...verdict, index: s.index };
+                }
+            }
+            return '';
+        }, (f, cut) => {
+            refusedText += 1;
+            const n = f.members.length; const it = plural(n, 'it', 'them'); const its = plural(n, 'its', 'their');
+            response.infoLog += `☒${streamTag(cut.index)} Not importing ${f.members.map((m) => logSafe(m.rel)).join(', ')} - ${its} last cue is at`
+                + ` ${cut.last.toFixed(2)} s but the subtitle ${plural(n, 'it was', 'they were')} extracted from, still in the file, has its last at`
+                + ` ${cut.streamLast.toFixed(2)} s: an extract cut short, or an edit that cut the end; delete ${it}, or give ${it} a title of ${its} own if the`
+                + ' cut is your own edit\n';
+        });
         // A sidecar ffmpeg cannot read whole (sidecarContent's unreadable) is never muxed. Not UTF-8: the track would hold only the cues ffmpeg could
         // decode - into mp4 at once, into Matroska as raw bytes every later read drops - and with more than two thirds undecodable the job fails. A NUL:
         // the track ends at it, and UTF-16 without its mark fails the job as an srt (exit 183) and imports as an empty track as an ass or vtt (exit 0; both
@@ -8640,7 +8685,6 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         // on every pass until it is re-saved.
         // Into mp4 the whole file must be UTF-8 (unreadableMp4): mov_text puts an ass font name into every cue it gives back, so a legacy byte in one is a
         // cue's (measured on 8.1.2: each cue extracted back as <font face="Fr\xe9d">, and that srt re-read loses all three, exit 69).
-        let refusedText = 0;
         withdraw((f) => (f.bundle ? '' : sidecarContent(f)?.[isMp4 ? 'unreadableMp4' : 'unreadable']), (f, why) => {
             refusedText += 1;
             response.infoLog += `☒Not importing ${f.members.map((m) => logSafe(m.rel)).join(', ')} - it ${why}, which ffmpeg cannot read whole; save it as`
@@ -8682,30 +8726,6 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
                         : 'ffmpeg cannot open this styled-subtitle bundle (a bundle of a subtitle with no events, or an export cut short), and muxing it would'
                         + ' fail the whole import; mkvextract can still take out any fonts it holds - then delete it';
             response.infoLog += `☒Not importing ${f.members.map((m) => logSafe(m.rel)).join(', ')} - ${what}\n`;
-        });
-        // A copy cut short of a subtitle the file still holds is held back: muxed, it went in as a partial second track of the same language and title, which
-        // no player tells from the whole one, and under remove_source=true post-processing then deleted it (measured on 8.1.2: an srt and a bundle cut to 20
-        // of their 40 cues, a killed extract's bundle holding 98 of 1200, renumbered or not). Its candidates are the text tracks whose own sidecar name it is
-        // at their index (atIndex) - a bundle's styled, a caption sidecar's (ccCaptionNames) none - and the extract's own 'short' decides, so the line may
-        // say to delete it. Nothing records it, so it stays on disk, named every pass; a title of its own makes it no track's, and it goes in.
-        withdraw((f) => {
-            for (const m of f.members) {
-                const read = m.bundle ? bundleContent(m) : null;
-                const origins = ccCaptionNames.includes(m.name) || (m.bundle && !read) ? [] : embeddedSubs.filter((s) => isTextSub(s)
-                    && (!m.bundle || isStyledSub(s.codec_name)) && atIndex(m.name, s.index) === sidecarBasename(s, m.bundle));
-                for (const s of origins) {
-                    const verdict = existingSidecarVerdict(s, m.rel, m.bundle, embeddedSubs, libPathOf(m.rel), read);
-                    if (verdict.state === 'short') return { ...verdict, index: s.index };
-                }
-            }
-            return '';
-        }, (f, cut) => {
-            refusedText += 1;
-            const n = f.members.length; const it = plural(n, 'it', 'them'); const its = plural(n, 'its', 'their');
-            response.infoLog += `☒${streamTag(cut.index)} Not importing ${f.members.map((m) => logSafe(m.rel)).join(', ')} - ${its} last cue is at`
-                + ` ${cut.last.toFixed(2)} s but the subtitle ${plural(n, 'it was', 'they were')} extracted from, still in the file, has its last at`
-                + ` ${cut.streamLast.toFixed(2)} s: an extract cut short, or an edit that cut the end; delete ${it}, or give ${it} a title of ${its} own if the`
-                + ' cut is your own edit\n';
         });
         // A group no one title covers (apart) goes in as one track per sidecar, each under its own name as deduplicate=disabled imports it, and each is
         // consumed as a merged group's members are.

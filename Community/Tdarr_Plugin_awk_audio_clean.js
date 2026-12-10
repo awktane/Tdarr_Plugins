@@ -18,7 +18,7 @@ const details = () => ({
                   No probe Tdarr runs can see four things every ffmpeg remux loses, so no log line names them: a Matroska track its author disabled comes
                   back enabled, a nested chapter is dropped and a hidden one shown, an ordered edition loses its ordered flag and plays as a plain chapter
                   list, and tags set at several Matroska levels with no level name collapse into one.`,
-    Version: '4.999.129',
+    Version: '4.999.130',
     Tags: 'pre-processing,ffmpeg,audio_only,configurable',
     Inputs: [
         {
@@ -2668,7 +2668,15 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         return lowRateMp3 || list.some((s) => codecTypeOf(s) === 'video' && !isCoverArt(s) && (dvDeclared(s, mediaInfoFor(s)) || sphericalMapping(s)))
             ? ' -strict unofficial' : '';
     };
-    // -=-=-= poseLossLine [all five] =-=-=-
+    // -=-=-= viewDirectionOf [all five] =-=-=-
+    // A 360-degree video's view direction as its lines name it, 'view direction (yaw Y, pitch P, roll R)', or '' for the pose of 0/0/0 nearly every
+    // 360-degree file has.
+    const viewDirectionOf = (s) => {
+        const m = sphericalMapping(s);
+        const pose = ['yaw', 'pitch', 'roll'].map((k) => Number(m?.[k]) || 0);
+        return pose.some(Boolean) ? `view direction (yaw ${pose[0]}, pitch ${pose[1]}, roll ${pose[2]})` : '';
+    };
+    // -=-=-= sphericalLossLine [all five] =-=-=-
     // One warning per video in `streams` (as a write maps them) whose projection, or its view direction - a yaw, pitch or roll - the write loses. Into the
     // mp4 family: an mp4 or m4v keeps an equirectangular one's pose on disk where ffmpeg reads it back as 0, beside the vexu box (mp4StrictArg), and a .mov
     // holds none, so this is the last write that can say so (jellyfin-ffmpeg 8.1.2, a copy and an encode alike). A cubemap or tiled one gets no vexu box,
@@ -2677,24 +2685,22 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     // 360-degree file's, loses nothing else. At every write, Matroska too, a projection no write keeps (unwritableProjection), with its view direction
     // where there is one: no setting decides that loss, so its line carries no tag and no way to keep it. `act` names a write that is not a remux; `tag`
     // and `keep` are the input tag and the way to keep it of a plugin with a container input.
-    const poseLossLine = (container, streams, { act = 'remux', tag = '', keep = 'Matroska keeps it' } = {}) => streams
+    const sphericalLossLine = (container, streams, { act = 'remux', tag = '', keep = 'Matroska keeps it' } = {}) => streams
         .filter((s) => codecTypeOf(s) === 'video' && !isCoverArt(s)).map((s) => {
-            const m = sphericalMapping(s);
-            const pose = ['yaw', 'pitch', 'roll'].map((k) => Number(m?.[k]) || 0);
-            const dir = `view direction (yaw ${pose[0]}, pitch ${pose[1]}, roll ${pose[2]})`;
+            const dir = viewDirectionOf(s);
+            const posed = dir ? `, with its ${dir},` : '';
             if (unwritableProjection(s)) {
-                const posed = pose.some(Boolean) ? `, with its ${dir},` : '';
                 return `☒${streamTag(s.index)} The video's parametric immersive projection${posed} is lost in this ${act} - no container ffmpeg writes keeps`
                     + ' it, so players no longer treat it as immersive video\n';
             }
             if (!isMp4Family(container)) return '';
             const mov = String(container).toLowerCase() === 'mov';
-            const packed = (String(m?.projection || '').trim().toLowerCase().match(/^(cubemap|tiled equirectangular)$/) || [])[0];
+            const packed = (String(sphericalMapping(s)?.projection || '').trim().toLowerCase().match(/^(cubemap|tiled equirectangular)$/) || [])[0];
             if (mov && packed) {
-                return `☒${streamTag(s.index)}${tag} The 360-degree video's ${packed} projection${pose.some(Boolean) ? `, with its ${dir},` : ''} is lost`
+                return `☒${streamTag(s.index)}${tag} The 360-degree video's ${packed} projection${posed} is lost`
                     + ` in this ${act} - ffmpeg writes none into the .mov, so players show the flat packed picture; ${keep}\n`;
             }
-            if (!pose.some(Boolean) || packed) return '';
+            if (!dir || packed) return '';
             const why = mov ? 'ffmpeg writes none into the .mov' : `ffmpeg reads it back as 0 off the .${container} it writes`;
             return `☒${streamTag(s.index)}${tag} The 360-degree video's ${dir} is lost in this ${act} - ${why}, so players and the next write see`
                 + ` none; ${keep}\n`;
@@ -5660,12 +5666,20 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         // survives in the output. Every one is written through this: the -c:a/filter/title/-metadata emit, the appendedAudio record, the language's slot in
         // `createdSet`, and the newStreamOutputIdx/convert bookkeeping, so an appended 5.1 and an appended stereo cannot be written differently. Its title goes
         // beside the handler handlerFor leaves, so a source handler naming a role the title lacks rides -map onto the new track (measured in place: 'Main Audio
-        // -> 2.0' written over an mp4 'Commentary' handler read as main audio on the next pass, and method_deduplicate deleted the real main track).
+        // -> 2.0' written over an mp4 'Commentary' handler read as main audio on the next pass, and method_deduplicate deleted the real main track). On .mov a
+        // non-ASCII title has no box beside that kept handler, so the new track goes out under the handler alone, and its line says the name is dropped, as
+        // the carry's line says of a source's own name.
         const appendTrack = (srcStream, srcAudioIdx, title, enc, arg, createdSet, regionKeyVal) => {
+            const handler = handlerFor(srcStream, title, dstContainer);
             extraArguments += ` -map 0:a:${srcAudioIdx} -c:a:${newStreamOutputIdx} ${enc.frag}${arg.arg}`
                 + `${loudnormRideStamp(newStreamOutputIdx, arg, srcStream, enc.record)}`
-                + `${titleMetaArgs('a', newStreamOutputIdx, title, dstContainer, handlerFor(srcStream, title, dstContainer))}`
+                + `${titleMetaArgs('a', newStreamOutputIdx, title, dstContainer, handler)}`
                 + clearStatsArgs(newStreamOutputIdx, srcStream);
+            if (handler === null && !titleBoxTakes(title, dstContainer)) {
+                const kept = quotedName(handlerTextOf(getTagCI(srcStream.tags, 'handler_name')));
+                workDone += `☒${streamTag(srcStream.index)} Dropping the added track's name "${logShown(title)}" - mov takes a non-ASCII name only in the`
+                    + ` handler, and the handler keeps ${kept} for a role the name does not give\n`;
+            }
             extraArguments += langMetaArg(newStreamOutputIdx, langForWrite(srcStream));
             appendedAudio.push({ srcStream, title, outIdx: newStreamOutputIdx, ...enc.record });
             newStreamOutputIdx++;
@@ -6419,7 +6433,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
             response.infoLog += mp4UncopyableLog(dstContainer, uncopyable, mapped) + matroskaCoverLog(staged) + mp4TagPlanLog(tagPlan, dstContainer, mapped)
                 + mp4TimecodeLog(dstContainer, mapped) + mp4NameCarryLog(dstContainer, mapped, titleWrittenSrc) + titleTagLost
                 + dvCopyFourccLog(dstContainer, mapped) + colourRestateLog(mapped) + dvCopyLossLine(dstContainer, mapped) + movDvLossLine(dstContainer, mapped)
-                + roleLossLine(dstContainer, mapped) + movLangRespellLog(dstContainer, mapped) + poseLossLine(dstContainer, mapped)
+                + roleLossLine(dstContainer, mapped) + movLangRespellLog(dstContainer, mapped) + sphericalLossLine(dstContainer, mapped)
                 + stereoLossLine(dstContainer, mapped) + mkvCllLossLine(mapped) + copyUnnamedLines(dstContainer, mapped)
                 + webmAttachmentLossLines(dstContainer, mapped) + coverFlagLossLines(dstContainer, mapped) + mebxLossLines(dstContainer, mapped)
                 + regionLossLines(dstContainer, mapped) + chapterLossLine() + tagLevelLossLine(dstContainer) + tsServiceLossLine(dstContainer);

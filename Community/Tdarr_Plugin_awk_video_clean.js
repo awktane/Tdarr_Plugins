@@ -17,7 +17,7 @@ const details = () => ({
                      -No probe Tdarr runs can see four things every ffmpeg remux loses, so no log line names them: a Matroska track its author disabled
                      comes back enabled, a nested chapter is dropped and a hidden one shown, an ordered edition loses its ordered flag and plays as a plain
                      chapter list, and tags set at several Matroska levels with no level name collapse into one.\n\n`,
-    Version: '3.999.129',
+    Version: '3.999.130',
     Tags: 'pre-processing,ffmpeg,video only,hevc,h265,h264,av1,configurable',
     Inputs: [
         {
@@ -115,7 +115,8 @@ const details = () => ({
                 \\n1080 fits anything larger into 1920x1080 - the classic "shrink 4K to 1080p to save space". 720 does the same at 1280x720, while 2160
                 and 1440 only shrink sources larger than their own frame. Cinema geometry is fitted by WIDTH too, so a 4096x1716 scope master lands
                 1920x804 instead of staying 2578 wide, and a 2048x858 DCI 2K master is fitted too - it overflows the 1920x1080 box by width, though
-                858 <= 1080. Portrait video is fitted into the same landscape frame, so a 1080x1920 phone clip at 1080 lands 608x1080.`,
+                858 <= 1080. Portrait video is fitted into the same landscape frame, so a 1080x1920 phone clip at 1080 lands 608x1080. A downscale
+                drops a 360-degree video's projection, so players show it as a flat picture - the job log says so on each file it happens to.`,
         },
         {
             name: 'hdr_mode',
@@ -125,9 +126,10 @@ const details = () => ({
                 type: 'dropdown',
                 options: ['preserve', 'strip_dynamic', 'tonemap_sdr'],
             },
-            tooltip: `How to handle HDR. Static HDR10/HLG colour metadata is carried through an encode automatically - except by an Apple VideoToolbox
-                (Mac) encoder into a .ts or .m2ts, which has no place for it, and the log says so; this controls the dynamic layer - Dolby Vision, HDR10+
-                and HDR Vivid - and whether to keep HDR at all.
+            tooltip: `How to handle HDR. Static HDR10/HLG colour metadata is carried through an encode automatically - except into a .ts or .m2ts, which
+                has no place for what an Apple VideoToolbox (Mac) encoder writes of it, nor for the light level an NVIDIA, Intel QSV or VAAPI H.264
+                encoder writes, and the log says so; this controls the dynamic layer - Dolby Vision, HDR10+ and HDR Vivid - and whether to keep HDR at
+                all.
                 \\n=====
                 \\nActions
                 \\n=====
@@ -2841,7 +2843,15 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         return lowRateMp3 || list.some((s) => codecTypeOf(s) === 'video' && !isCoverArt(s) && (dvDeclared(s, mediaInfoFor(s)) || sphericalMapping(s)))
             ? ' -strict unofficial' : '';
     };
-    // -=-=-= poseLossLine [all five] =-=-=-
+    // -=-=-= viewDirectionOf [all five] =-=-=-
+    // A 360-degree video's view direction as its lines name it, 'view direction (yaw Y, pitch P, roll R)', or '' for the pose of 0/0/0 nearly every
+    // 360-degree file has.
+    const viewDirectionOf = (s) => {
+        const m = sphericalMapping(s);
+        const pose = ['yaw', 'pitch', 'roll'].map((k) => Number(m?.[k]) || 0);
+        return pose.some(Boolean) ? `view direction (yaw ${pose[0]}, pitch ${pose[1]}, roll ${pose[2]})` : '';
+    };
+    // -=-=-= sphericalLossLine [all five] =-=-=-
     // One warning per video in `streams` (as a write maps them) whose projection, or its view direction - a yaw, pitch or roll - the write loses. Into the
     // mp4 family: an mp4 or m4v keeps an equirectangular one's pose on disk where ffmpeg reads it back as 0, beside the vexu box (mp4StrictArg), and a .mov
     // holds none, so this is the last write that can say so (jellyfin-ffmpeg 8.1.2, a copy and an encode alike). A cubemap or tiled one gets no vexu box,
@@ -2850,24 +2860,22 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     // 360-degree file's, loses nothing else. At every write, Matroska too, a projection no write keeps (unwritableProjection), with its view direction
     // where there is one: no setting decides that loss, so its line carries no tag and no way to keep it. `act` names a write that is not a remux; `tag`
     // and `keep` are the input tag and the way to keep it of a plugin with a container input.
-    const poseLossLine = (container, streams, { act = 'remux', tag = '', keep = 'Matroska keeps it' } = {}) => streams
+    const sphericalLossLine = (container, streams, { act = 'remux', tag = '', keep = 'Matroska keeps it' } = {}) => streams
         .filter((s) => codecTypeOf(s) === 'video' && !isCoverArt(s)).map((s) => {
-            const m = sphericalMapping(s);
-            const pose = ['yaw', 'pitch', 'roll'].map((k) => Number(m?.[k]) || 0);
-            const dir = `view direction (yaw ${pose[0]}, pitch ${pose[1]}, roll ${pose[2]})`;
+            const dir = viewDirectionOf(s);
+            const posed = dir ? `, with its ${dir},` : '';
             if (unwritableProjection(s)) {
-                const posed = pose.some(Boolean) ? `, with its ${dir},` : '';
                 return `☒${streamTag(s.index)} The video's parametric immersive projection${posed} is lost in this ${act} - no container ffmpeg writes keeps`
                     + ' it, so players no longer treat it as immersive video\n';
             }
             if (!isMp4Family(container)) return '';
             const mov = String(container).toLowerCase() === 'mov';
-            const packed = (String(m?.projection || '').trim().toLowerCase().match(/^(cubemap|tiled equirectangular)$/) || [])[0];
+            const packed = (String(sphericalMapping(s)?.projection || '').trim().toLowerCase().match(/^(cubemap|tiled equirectangular)$/) || [])[0];
             if (mov && packed) {
-                return `☒${streamTag(s.index)}${tag} The 360-degree video's ${packed} projection${pose.some(Boolean) ? `, with its ${dir},` : ''} is lost`
+                return `☒${streamTag(s.index)}${tag} The 360-degree video's ${packed} projection${posed} is lost`
                     + ` in this ${act} - ffmpeg writes none into the .mov, so players show the flat packed picture; ${keep}\n`;
             }
-            if (!pose.some(Boolean) || packed) return '';
+            if (!dir || packed) return '';
             const why = mov ? 'ffmpeg writes none into the .mov' : `ffmpeg reads it back as 0 off the .${container} it writes`;
             return `☒${streamTag(s.index)}${tag} The 360-degree video's ${dir} is lost in this ${act} - ${why}, so players and the next write see`
                 + ` none; ${keep}\n`;
@@ -3242,17 +3250,20 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         }
         // Why there is no GPU candidate, worded for the refusal node_strict issues and for the Encoder line of a CPU fallback. The cpuWhy ladder is
         // exhaustive over the four values encoderOpt can hold, so its trailing '' is a default that no accepted value reaches. A family this platform has
-        // reads as one this node could not use, never as unsupported, even where it is filtered out above (VideoToolbox on an Intel Mac: the note says why).
+        // reads as one this node could not use, never as unsupported, even where it is filtered out above (VideoToolbox on an Intel Mac: the note says why);
+        // Tdarr's own 'cpu' hardware type asks for the CPU, so it is named as that, neither unsupported nor unavailable.
         const strictWhy = !nodeIsSpecific ? 'no usable GPU encoder on this node'
-            : platformHw.includes(nodeHw) ? `node hardware '${nodeHw}' could not encode ${targetCodec} on this node`
-                : `node hardware '${nodeHw}' is not supported by this plugin`;
+            : nodeHw === 'cpu' ? 'node hardware \'cpu\' asks for no GPU encoder'
+                : platformHw.includes(nodeHw) ? `node hardware '${nodeHw}' could not encode ${targetCodec} on this node`
+                    : `node hardware '${nodeHw}' is not supported by this plugin`;
         const cpuWhy = !isGpuWorker && (encoderOpt === 'auto' || isNodeMode) ? 'CPU worker'
             : encoderOpt === 'auto' ? 'no usable GPU encoder on this node'
                 : encoderOpt === 'cpu' ? nodeLabel
-                    : isNodeMode ? `${nodeIsSpecific
-                        ? `node hardware '${nodeHw}' ${platformHw.includes(nodeHw) ? 'unavailable' : 'unsupported'}`
-                        : 'no usable GPU encoder'} on this node`
+                    : isNodeMode ? `${!nodeIsSpecific ? 'no usable GPU encoder' : nodeHw === 'cpu' ? 'node hardware \'cpu\''
+                        : `node hardware '${nodeHw}' ${platformHw.includes(nodeHw) ? 'unavailable' : 'unsupported'}`} on this node`
                         : '';
+        // The path of render node n where a Linux encode may decode on it - an Intel one (HW_DECODE_VENDORS) - else null.
+        const intelPath = (n) => (platform === 'linux' && n && HW_DECODE_VENDORS.includes(n.vendor) ? n.path : null);
         function* hardware() {
             if (forceCpu) return;
             for (const family of families) {
@@ -3275,7 +3286,6 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
                 // decodeNode is the Intel node a Linux vaapi or qsv encode may decode on: vaapi's own, or for qsv the first Intel one, which FFmpeg opens
                 // for its encode too.
                 const nodes = family === 'vaapi' ? nodesFor(cap, VAAPI_VENDORS) : [null];
-                const intelPath = (n) => (platform === 'linux' && n && HW_DECODE_VENDORS.includes(n.vendor) ? n.path : null);
                 for (const [i, node] of nodes.entries()) {
                     const device = node ? node.path : null;
                     const label = nodes.length > 1 ? `${encoderName}@${device.split('/').pop()}` : encoderName;
@@ -4174,7 +4184,8 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         hevc: { Main: 'yuv420p', 'Main 10': 'yuv420p10le' },
         vp9: { 'Profile 0': 'yuv420p', 'Profile 2': 'yuv420p10le' },
     };
-    // How the encode line names a hardware decode, by hwDecodeOf's decoder.
+    // How the encode line names a hardware decode, by hwDecodeOf's decoder. The line says the decode is asked of the GPU: where a GPU has no decoder for the
+    // shape, ffmpeg decodes it in software and exits 0 (VAAPI_DECODE_SHAPES: Skylake on HEVC Main 10 and VP9).
     const HW_DECODER_LABEL = { nvdec: 'NVDEC', vaapi: 'VA-API' };
     // What the encode line adds to a VA-API decode, so the job report beside a 'Failed to sync surface' stop names the cause and both remedies
     // (VAAPI_DECODE_SHAPES has the measurement).
@@ -4736,11 +4747,11 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     };
 
     // ====== HDR10 STATIC METADATA COPIES ======
-    // An HDR video can hold its mastering display (MDCV) and content light level (CLL) twice: in the bitstream (an HEVC or H.264 SEI, an AV1 metadata OBU)
-    // and in the container (Matroska Colour, mp4 mdcv/clli). The decoder hands every frame the stream's copy of each type wherever there is one, and a
-    // re-encode writes the copy it was handed into its output: into both places on libx265 and libsvtav1, into the container alone on hevc_videotoolbox,
-    // which writes no SEI, and the light level into the container alone on h264_nvenc, h264_qsv and h264_vaapi (NO_INBAND_CLL_ENCODERS); libsvtav1 writes
-    // no light level with MaxCLL 0 into the bitstream (jellyfin-ffmpeg 8.1.2, 2026-11-27: 0 of 91 videotoolbox outputs carry one).
+    // An HDR video can hold its mastering display (MDCV) and content light level (CLL) twice: in the bitstream (an HEVC or H.264 SEI, an AV1 metadata OBU) and
+    // in the container (Matroska Colour, mp4 mdcv/clli). The decoder hands every frame the stream's copy of each type wherever there is one, and a re-encode
+    // writes the copy it was handed into its output: into both places on libx265 and libsvtav1, into the container alone on hevc_videotoolbox, which writes no
+    // mastering-display or light-level SEI, and the light level into the container alone on h264_nvenc, h264_qsv and h264_vaapi (NO_INBAND_CLL_ENCODERS);
+    // libsvtav1 writes no light level with MaxCLL 0 into the bitstream (jellyfin-ffmpeg 8.1.2, 2026-11-27: 0 of 91 videotoolbox outputs carry one).
     // So a broken stream copy overwrites a good container copy: one with its primaries in an impossible order (jellyfin's
     // hevc_nvenc from 5.1.2-5 to 8.1.2-1 wrote every one rotated) is carried rotated, and one the decoder rejects as out of range leaves no usable MDCV in
     // the output (a videotoolbox tonemap of such a file came out 7.7% darker in mean luma). -side_data_prefer_packet <type>, a DECODER option, makes the
@@ -5108,7 +5119,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         // under its own fourcc, so a stand-in keeps its output ordinal, and the restore says its copied original's own loss beside its Expected results.
         // The colour restatement (colourRestateArgs) takes the same list, and the restore states its original's own.
         // On an encode the copied streams' loss line names the encode's copy. dropsProjection says the exit's downscale takes the primary's 360-degree
-        // projection away, which its own line says, so poseLossLine leaves it out. A Matroska light level ffmpeg cannot read is said of every video taken
+        // projection away, which its own line says, so sphericalLossLine leaves it out. A Matroska light level ffmpeg cannot read is said of every video taken
         // from this file as it is: an encode's own is hdrCopyPlan's, and the restore says its original's.
         const sealPreset = (inputSide, out, writes, written = primary, { dropsDv = false, dropsProjection = false, act = 'remux', copied = false } = {}) => {
             stopOnUnnamedSubs();
@@ -5128,7 +5139,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
             response.infoLog += dropLog(written) + mp4TimecodeLog(dstContainer, kept) + mp4TagPlanLog(tagPlan, dstContainer)
                 + dvCopyLossLine(dstContainer, copies, act === 'encode' ? 'encode\'s copy' : act)
                 + movDvLossLine(dstContainer, kept.filter((s) => !dropsDv || s !== written), act) + roleLossLine(dstContainer, kept, act)
-                + poseLossLine(dstContainer, kept.filter((s) => !dropsProjection || s !== written), { act }) + stereoLossLine(dstContainer, kept, act)
+                + sphericalLossLine(dstContainer, kept.filter((s) => !dropsProjection || s !== written), { act }) + stereoLossLine(dstContainer, kept, act)
                 + mkvCllLossLine(written === primary ? kept : kept.filter((s) => s !== written)) + copyUnnamedLines(dstContainer, copies)
                 + webmAttachmentLossLines(dstContainer, kept) + coverFlagLossLines(dstContainer, copies) + mebxLossLines(dstContainer, kept)
                 + regionLossLines(dstContainer, kept) + chapterLossLine() + tagLevelLossLine(dstContainer) + tsServiceLossLine(dstContainer);
@@ -5196,6 +5207,13 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         // and the MDCV and CLL kept, at the default guard_dv it kept the Dolby Vision, and an in-band HDR10+ one lost its 2094-40 under action=shrink alone.
         const dvGuardBlocks = dvSignal && srcCodecName === 'hevc' && guardDvOn;
         const reencodeAwayAdvice = `; to re-encode it away instead, use action=shrink${dvGuardBlocks ? ' with guard_dv=disabled' : ''}`;
+        // A Dolby Vision only its matrix names (dvMatrixOnly) is decoded by the RPU on its frames, and the first frame's read says whether there is one
+        // (a read that fails decides nothing). With none, libx265 -dolbyvision exits 183 on the first frame ('a frame reached the encoder without its Dolby
+        // Vision RPU') and fails the file on every requeue, while a tonemap or a plain encode has nothing to turn the IPT picture into correct colour - so
+        // every route, a re-encode and the strip's tonemap advice alike, ends on this line.
+        const rpuMissing = () => dvMatrixOnly && frameHdrCopies(file.file, primary.index)?.rpu === false;
+        const NO_RPU_LINE = `☒${pTag} The video is on Dolby Vision's IPT-C2 colour matrix but its frames carry no Dolby Vision RPU to decode it - left`
+            + ' untouched, as no re-encode can give it a correct picture\n';
 
         // Lossless dynamic-HDR strip eligibility, shared by hdr_cleanup_only and the no-real-transcode strip path: a no-base DV, any HDR Vivid, a DV signal
         // on a codec dovi_rpu refuses, an HDR10+ layer with nothing else strippable, a container whose muxer refuses the codec even on a copy, and an in-band
@@ -5205,7 +5223,9 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         // worse than none, because nothing about it converges.
         const tryLosslessStrip = (tonemapAdvice, reencodeAdvice) => {
             const head = `☒${pTag}[hdr_mode=strip_dynamic] `;
-            if (dvNoBaseLayer) { return skip(`${head}${dvLabel} has no HDR10 base layer - can't strip losslessly; ${tonemapAdvice}\n`); }
+            if (dvNoBaseLayer) {
+                return skip(rpuMissing() ? NO_RPU_LINE : `${head}${dvLabel} has no HDR10 base layer - can't strip losslessly; ${tonemapAdvice}\n`);
+            }
             if (isHdrVivid) {
                 return skip(`${head}HDR Vivid has no lossless strip path (no bitstream filter here can remove a CUVA block)${vividAlso}`
                     + ` - left untouched; ${tonemapAdvice}\n`);
@@ -5620,13 +5640,8 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
                 + `${willDownscale ? 'downscale' : (tonemap ? 'tonemap' : 'interlace repair')}`
                 + `; set codec=hevc/h264/av1 to convert it\n`);
         }
-        // A Dolby Vision only its matrix names (dvMatrixOnly) is decoded by the RPU on its frames, and the first frame's read says whether there is one. With
-        // none, libx265 -dolbyvision exits 183 on the first frame ('a frame reached the encoder without its Dolby Vision RPU') and fails the file on every
-        // requeue, while a tonemap or a plain encode has nothing to turn the IPT picture into correct colour. A read that fails decides nothing.
-        if (dvMatrixOnly && realTranscode() && frameHdrCopies(file.file, primary.index)?.rpu === false) {
-            return skip(`☒${pTag} The video is on Dolby Vision's IPT-C2 colour matrix but its frames carry no Dolby Vision RPU to decode it - left`
-                + ' untouched, as no re-encode can give it a correct picture\n');
-        }
+        // A Dolby Vision only its matrix names with no RPU on its frames (rpuMissing) has no re-encode that gives it a correct picture.
+        if (dvMatrixOnly && realTranscode() && rpuMissing()) return skip(NO_RPU_LINE);
         // A multi-layer (MV-HEVC, 3D) source whose second layer still decodes (disposition multilayer): its re-encode into mp4 or m4v under dvh1 (or hev1)
         // exits 0 with an empty lhvC box, and then neither ffmpeg nor ffprobe can open the file (jellyfin-ffmpeg 8.1.2, a real Profile 20 and its
         // record-less dvh1 copy). The layer, not the profile or the matrix, is the cause: the multilayer-0 copy of the same Profile 20 preserves fine, and a
@@ -5917,9 +5932,10 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         // encoder the run settled on }. An MDCV failing mdcvFault gives way to a complete container copy passing it, a light level as cllTakesContainer says.
         // Where both are usable and differ, ffmpeg's default (the stream's) stays: neither kind of copy is the more reliable, and the stream's is the one
         // libavcodec players show. A tonemap takes the swaps too, and writes no line about the output's own records, which its SDR output does not carry. A
-        // GPU tonemap maps its picture from the copy it is handed (videotoolbox: -24.1% to +22.0% mean luma between two differing light levels on 18 of 70
-        // measured runs), so it names that copy where the two differ, the MDCV only where the light level gives it no MaxCLL; CPU tonemapx renders the same
-        // from every copy (measured), so it names none.
+        // GPU tonemap maps its picture from the peak of the copy it is handed - MaxCLL, else the MDCV's max luminance (ff_determine_signal_peak;
+        // videotoolbox: -24.1% to +22.0% mean luma between two differing light levels on 18 of 70 measured runs, and 1000/400 against 1000/200 the same) -
+        // so it names a copy only where that peak differs, or where a stream MDCV with its luminance faulty is all there is to map from; CPU tonemapx
+        // renders the same from every copy (measured), so it names none and says no swap, which leaves its picture as it was.
         let hdrCopyMemo = null;
         const hdrCopyPlan = () => {
             if (hdrCopyMemo) return hdrCopyMemo;
@@ -5945,6 +5961,8 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
             const cll = (c) => `MaxCLL/MaxFALL ${c[0]}/${c[1]} cd/m2`;
             memo.lines = ({ family, encoderName }, gpuTonemap) => {
                 const plain = !tonemap;   // the output carries HDR10 records of its own
+                const cpuTonemap = tonemap && !gpuTonemap;
+                const noMaxCll = !(carried?.[0] > 0);   // a GPU tonemap's peak is then the MDCV's
                 // VideoToolbox writes the MDCV and light level into the container alone, and the MPEG-TS family has no place for them: a 4K HDR10 .ts
                 // downscaled on it read back with neither, frame or stream, its transfer still PQ (jellyfin-ffmpeg 8.1.2, 2026-12-05), so no copy is kept.
                 if (plain && family === 'videotoolbox' && TS_FAMILY_EXTS.includes(dstContainer) && (dec.mdcv || dec.cll || cont.mdcv || cont.cll)) {
@@ -5952,18 +5970,33 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
                         + ' place for them - this encode loses the HDR10 static metadata, though the picture still plays as HDR\n'];
                 }
                 const named = plain || gpuTonemap;   // a line names the copy the output keeps, or the one a GPU tonemap maps from
+                // An encoder that writes no light level into the bitstream (NO_INBAND_CLL_ENCODERS) loses the one it carries into
+                // the MPEG-TS family, which has no place for it either: h264_nvenc (nebulous), h264_qsv and h264_vaapi (tiny) read
+                // back with none, stream or container, from a 1000/0 or a 0/400 into .ts (jellyfin-ffmpeg 8.1.2, 2026-12-08 node
+                // runs). What they do with the MDCV there is unmeasured, so only the light level's lines give way to this one.
+                const tsLosesCll = plain && NO_INBAND_CLL_ENCODERS.has(encoderName) && TS_FAMILY_EXTS.includes(dstContainer) && !!carried
+                    && carried.some((v) => v > 0);
                 const keeps = plain ? 'the re-encode keeps the stream\'s copy' : 'the SDR picture is mapped from the stream\'s copy';
                 const out = [];
+                // The max luminance two complete copies give apart by more than HDR_COPY_SLACK, the one MDCV field a GPU tonemap reads.
+                const peakDiffers = mdcvDiffers && Math.abs(dec.mdcv.max_luminance - cont.mdcv.max_luminance) > HDR_COPY_SLACK;
                 if (mdcvSwap) {
-                    out.push(`☐${pTag} Taking the container's mastering-display metadata - the video stream's own copy ${decFault}: `
-                        + `${mdcvDiff(dec.mdcv, cont.mdcv, ' -> ')}\n`);
+                    if (!cpuTonemap) {
+                        out.push(`☐${pTag} Taking the container's mastering-display metadata - the video stream's own copy ${decFault}: `
+                            + `${mdcvDiff(dec.mdcv, cont.mdcv, ' -> ')}\n`);
+                    }
                 } else if (decFault && plain) {
                     // VideoToolbox and SVT-AV1 drop such a record, and with it a light level of 0/0 (into mkv; an mp4 keeps that light level), where
                     // libx265 carries both (jellyfin-ffmpeg 8.1.2, 2026-12-05/06).
                     const drops = family === 'videotoolbox' || encoderName === 'libsvtav1';
                     out.push(`☒${pTag} The mastering-display metadata ${decFault}, and the container holds no usable copy to take instead - ${drops
                         ? `${encoderName} drops it, so the output has no mastering-display metadata` : 'the re-encode carries it as it is'}\n`);
-                } else if (mdcvDiffers && (plain || (gpuTonemap && !(carried?.[0] > 0)))) {
+                } else if (decFault && gpuTonemap && noMaxCll && /luminance/.test(decFault)) {
+                    // A missing luminance gives the frame no peak, and the decoder drops an out-of-range one, so the peak falls to the tonemap's default
+                    // (a videotoolbox tonemap of such a file came out 7.7% darker in mean luma, the banner above); a fault in the primaries leaves it.
+                    out.push(`☒${pTag} The mastering-display metadata ${decFault}, and the container holds no usable copy to take instead - the GPU tonemap`
+                        + ' maps the SDR picture from its own default peak, which can come out darker\n');
+                } else if (mdcvDiffers && (plain || (gpuTonemap && noMaxCll && peakDiffers))) {
                     out.push(`☒${pTag} The video stream's own mastering-display metadata differs from the container's (${mdcvDiffers}) - ${keeps}, as ffmpeg`
                         + ' does\n');
                 }
@@ -5975,17 +6008,23 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
                     && (writesNone || (encoderName === 'libsvtav1' && carried[0] === 0));
                 const unreadTail = unread ? `, and ${encoderName} writes the ${carried[0]}/${carried[1]} it carries into the Matroska container alone, where`
                     + ' ffmpeg cannot read it' : '';
-                if (cllSwap) {
+                if (tsLosesCll) {
+                    out.push(`☒${pTag} ${encoderName} writes the content light level only into the container, and a .${dstContainer} has no place for it`
+                        + ` - this encode loses ${cll(carried)}, though the picture still plays as HDR\n`);
+                } else if (cllSwap) {
                     const why = cllUnknown(dec.cll) ? 'is unknown (MaxCLL 0)' : 'has no MaxFALL, and the container\'s agrees on MaxCLL and holds one';
-                    out.push(`☐${pTag} Taking the container's content light level - the video stream's own copy ${why}: MaxCLL/MaxFALL`
-                        + ` ${dec.cll[0]}/${dec.cll[1]} -> ${cont.cll[0]}/${cont.cll[1]} cd/m2\n`);
+                    if (!cpuTonemap) {
+                        out.push(`☐${pTag} Taking the container's content light level - the video stream's own copy ${why}: MaxCLL/MaxFALL`
+                            + ` ${dec.cll[0]}/${dec.cll[1]} -> ${cont.cll[0]}/${cont.cll[1]} cd/m2\n`);
+                    }
                 } else if (carried && cllImpossible(carried) && named) {
-                    const other = cllUsable(cont.cll) ? cont.cll : lost;
+                    // The copy it could have used instead: the container's, or for the re-encode one ffmpeg cannot read, which no tonemap could map from.
+                    const other = cllUsable(cont.cll) ? cont.cll : plain ? lost : null;
                     const [verb, from] = plain ? ['the re-encode carries', ''] : ['the SDR picture is mapped from', 'from '];
-                    const insteadOf = other ? `, not ${from}the container's ${other[0]}/${other[1]}${lost ? ', which ffmpeg cannot read' : ''}` : '';
+                    const insteadOf = other ? `, not ${from}the container's ${other[0]}/${other[1]}${other === lost ? ', which ffmpeg cannot read' : ''}` : '';
                     out.push(`☒${pTag} The content light level ${cll(carried)} has its MaxFALL above its MaxCLL, which no real video can have (its frame`
                         + ` average cannot exceed its brightest pixel) - ${verb} it as it is${insteadOf}\n`);
-                } else if (cllConflict(dec.cll, cont.cll) && named) {
+                } else if (cllConflict(dec.cll, cont.cll) && (plain || (gpuTonemap && Math.abs(dec.cll[0] - cont.cll[0]) > HDR_COPY_SLACK))) {
                     out.push(`☒${pTag} The video stream's own content light level differs from the container's (MaxCLL/MaxFALL ${dec.cll[0]}/${dec.cll[1]}`
                         + ` against ${cont.cll[0]}/${cont.cll[1]} cd/m2) - ${keeps}, as ffmpeg does${unreadTail}\n`);
                 } else if (lost && plain) {
@@ -6503,7 +6542,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
             }
             // ffmpeg's scale filter drops a 360-degree video's projection (sphericalMapping) whenever it changes the frame size, into mkv and mp4 alike and
             // under -strict too; format, crop, bwdif, tonemapx and the videotoolbox tonemap keep it (jellyfin-ffmpeg 8.1.2). So the downscale says the loss,
-            // except of one no write keeps (unwritableProjection), which poseLossLine says.
+            // except of one no write keeps (unwritableProjection), which sphericalLossLine says.
             if (willDownscale && sphericalMapping(primary) && !unwritableProjection(primary)) {
                 response.infoLog += `☒${pTag}[downscale=${downscaleOpt}] Downscaling drops this 360-degree video's projection, so players show it as a flat`
                     + ' picture - downscale=disabled keeps it\n';
@@ -6512,7 +6551,8 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
             // in words every encoder family shares: only the CPU encoders take it as a crf. A hardware decode (hwDecodeOf) is named after it.
             const clamped = cpuCrf !== Math.round(qNorm) + (targetCodecName === 'av1' ? AV1_Q_OFFSET : 0)
                 ? ` (clamped to ${cpuCrf} for ${targetCodecName})` : '';
-            const decodedOn = enc.decoder ? `, decoding in hardware (${HW_DECODER_LABEL[enc.decoder]})${enc.decoder === 'vaapi' ? VAAPI_DAMAGE_NOTE : ''}` : '';
+            const decodedOn = enc.decoder ? `, decoding in hardware where the GPU can (${HW_DECODER_LABEL[enc.decoder]})${enc.decoder === 'vaapi'
+                ? VAAPI_DAMAGE_NOTE : ''}` : '';
             response.infoLog += `☐${pTag}${encodeTag} Transcoding video @ ${sel.encoderName} q${Math.round(qNorm)}${clamped}${decodedOn}\n`;
             response.infoLog += expectedResultsLine(predictTranscodedVideoToken(), encoded);
             return response;
@@ -6863,9 +6903,10 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
             const writtenTag = plan ? plan.args && (plan.keep || plan.want) : qtFourcc(origCodec);
             const restoredRead = { ...origCopied, codec_tag_string: writtenTag || origPrimary.codec_tag_string, index: -1 };
             // Its loss line is judged detached as well - at the primary's index, the colour helpers would fill what the original lacks from THIS file's
-            // track - and carries the primary's tag.
+            // track - and carries the primary's tag. A Matroska light level ffmpeg cannot read is the original's to lose only where the original is
+            // Matroska: an mp4 original's is readable there, and the conversion that put this file in Matroska said what it does to it.
             response.infoLog += dvCopyLossLine(dstContainer, [restoredRead]).replace(streamTag(restoredRead.index), streamTag(primary.index))
-                + mkvCllLossLine([restored], () => origMi);
+                + (origFormat === MATROSKA_DEMUXER ? mkvCllLossLine([restored], () => origMi) : '');
             response.infoLog += `☑Expected results: ${summariseStream(dvCopyReadBack(dstContainer, restoredRead))}${mappedFor(restored)
                 .filter((s) => !isPrimary(s)).map((s) => summariseStream(movLangReadBack(dstContainer, dvCopyReadBack(dstContainer, enrichStream(carried(s))))))
                 .join('')}\n`;
