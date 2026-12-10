@@ -39,7 +39,7 @@ const details = () => ({
                      -No probe Tdarr runs can see four things every ffmpeg remux loses, so no log line names them: a Matroska track its author
                          disabled comes back enabled, a nested chapter is dropped and a hidden one shown, an ordered edition loses its ordered flag and
                          plays as a plain chapter list, and tags set at several Matroska levels with no level name collapse into one.\n\n`,
-    Version: '4.999.124',
+    Version: '4.999.125',
     Tags: 'pre-processing,ffmpeg,configurable',
     Inputs: [
         {
@@ -825,9 +825,11 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     // ===== SHARED [audio_clean, clean_and_remux, stream_ordering, sub_worker, video_clean]: mp4-family container =====
     // -=-=-= isMp4Family [all five] =-=-=-
     // The mp4/mov container family: the containers whose -c copy keeps a custom GLOBAL tag (a sibling plugin's awk_* marker) only under `-movflags
-    // use_metadata_tags` (see mp4TagPlan), and the container test behind the mp4 `-strict` gates. One source so no consumer drifts on the set (video_clean's
-    // video-only hvc1 gate is deliberately mp4/m4v/mov WITHOUT m4a and stays separate).
-    const isMp4Family = (container) => ['mp4', 'm4v', 'mov', 'm4a'].includes(String(container || '').toLowerCase());
+    // use_metadata_tags` (see mp4TagPlan), and the container test behind the mp4 `-strict` gates. .m4b, .f4v and .ismv are written through -f mp4
+    // (OUTPUT_MUXER_BY_EXT), and every behaviour this family gates reads back from each as from an .mp4: the hvc1 and Dolby Vision fourccs, default and
+    // role flags, faststart, the marker under use_metadata_tags, mov_text, chapters, covr, tmcd and the -strict unofficial boxes (jellyfin-ffmpeg 8.1.2
+    // and mediainfo.js 0.2.0, 2026-12-10). One source so no consumer drifts on the set (isQtVideoContainer, the video-only hvc1 gate, leaves out m4a).
+    const isMp4Family = (container) => ['mp4', 'm4v', 'mov', 'm4a', 'm4b', 'f4v', 'ismv'].includes(String(container || '').toLowerCase());
     // -=-=-= MP4_NATIVE_TAGS (+ MP4_REGENERATED_TAGS) [all five] =-=-=-
     // The global tags the mov muxer stores WITHOUT use_metadata_tags - as iTunes atoms in mp4/m4v/m4a, as QuickTime udta strings in mov - measured on jellyfin
     // 8.1.2 by writing each and reading it back (awk-ffmpeg-test's fmtprobe tag:native re-measures it per node). A flagless mux drops every other key.
@@ -1815,13 +1817,14 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     const movDvReadBack = (container, s) => (movLosesDvBox(container, s) ? { ...dvLostReadBack(s),
         codec_tag_string: String(s.codec_tag_string || '').toLowerCase().trim() === 'dvh1' ? 'hev1' : s.codec_tag_string } : s);
     // -=-=-= dvCopyFourcc [all five] =-=-=-
-    // The fourcc an mp4/m4v -c copy must give a video to keep its Profile 5 record, or '' where its own serves or none can. The muxer carries the source fourcc
-    // through a copy, and under hev1/hvc1 the record is lost (dvNeedsDvFourcc), so each takes the Dolby Vision fourcc that reads its hvcC the same way: hev1
-    // (parameter sets in-band) dvhe, hvc1 dvh1. Both kept the record and decoded on jellyfin 8.1.2, a real Profile 5 copied each way. AV1 under av01 has none:
-    // dav1 keeps the record, but production ffprobe then reads the stream as codec_name=unknown (awk-ffmpeg-test's dvbox:av1-p10-fourcc row re-measures it; its
-    // dav1 cell reading av1 means AV1 has a Dolby Vision fourcc too). Nothing in .mov (movLosesDvBox).
+    // The fourcc a -c copy through the mp4 muxer (mp4, and m4v, m4b, f4v and ismv under -f mp4) must give a video to keep its Profile 5 record, or '' where
+    // its own serves or none can. The muxer carries the source fourcc through a copy, and under hev1/hvc1 the record is lost (dvNeedsDvFourcc), so each
+    // takes the Dolby Vision fourcc that reads its hvcC the same way: hev1 (parameter sets in-band) dvhe, hvc1 dvh1. Both kept the record and decoded on
+    // jellyfin 8.1.2, a real Profile 5 copied each way, into each of those extensions. AV1 under av01 has none: dav1 keeps the record, but production
+    // ffprobe then reads the stream as codec_name=unknown (awk-ffmpeg-test's dvbox:av1-p10-fourcc row re-measures it; its dav1 cell reading av1 means AV1
+    // has a Dolby Vision fourcc too). Nothing in .mov (movLosesDvBox).
     const dvCopyFourcc = (container, s) => {
-        if (!['mp4', 'm4v'].includes(container) || !dvNeedsDvFourcc(s)) return '';
+        if (!['mp4', 'm4v', 'm4b', 'f4v', 'ismv'].includes(container) || !dvNeedsDvFourcc(s)) return '';
         const tag = String(s.codec_tag_string || '').toLowerCase().trim();
         return tag === 'hev1' ? 'dvhe' : tag === 'hvc1' ? 'dvh1' : '';
     };
@@ -1897,6 +1900,13 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         const layout = t && !/^(2d|unspecified)$/i.test(t) ? t : mediaInfoText(mediaInfoFor(s)?.MultiView_Layout).trim();
         return /anaglyph/i.test(layout) ? '' : layout;
     };
+    // -=-=-= hasStereoEyes [all five] =-=-=-
+    // Whether a video carries Apple's spatial stereo signal: the vexu eyes box naming no layout, ffprobe's Stereo 3D of type 'unspecified', over an MV-HEVC
+    // stream's two views. An mp4 or m4v copy writes it only under -strict unofficial (mp4StrictArg) and a .mov copy at any level, while Matroska keeps none,
+    // nor the setup the second view decodes by: FATE's spatial multiview.mov, with its rectilinear projection and with that box taken out, read back no
+    // Stereo 3D from a plain mp4 or mkv copy and kept it under the flag and in .mov (jellyfin-ffmpeg 8.1.2, 2026-12-10).
+    const hasStereoEyes = (s) => (s.side_data_list || []).some((x) => /^stereo 3d$/i.test(String(x.side_data_type || '').trim())
+        && /^unspecified$/i.test(String(x.type || '').trim()));
     // -=-=-= mp4StrictArg [all five] =-=-=-
     // The ' -strict <level>' an mp4-family write needs, or '' when it needs none. Four independent reasons share one flag, because `experimental` is a strict
     // SUPERSET of `unofficial` and does every job:
@@ -1913,12 +1923,16 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     //                  write and the next drops them (the muxer cannot leave vexu out). No write keeps a parametric immersive one (unwritableProjection).
     //                  Nothing else moves: a non-spherical mp4, m4v or mov copy came out byte-identical under it, and libx264, libx265, libsvtav1, aac, ac3,
     //                  eac3, libopus and aac_at packets identical (all measured on jellyfin-ffmpeg 8.1.2).
+    //                  Or a video COPIED with Apple's spatial stereo signal (hasStereoEyes), which an mp4-family copy writes only under it. A copy alone:
+    //                  a re-encode keeps the first of the two views only (video_clean's MV-HEVC line), and under the flag a libx265 encode wrote the eyes
+    //                  box over that one picture too.
     //                  Or an mp3 below 16 kHz, which the mp4 muxer refuses without it ('not standard', exit 234 at 8, 11.025 and 12 kHz; .mov takes
     //                  one either way; measured on jellyfin 7.1.4).
     // Pass the RAW file.ffProbeData.streams as `streams`: the DV and spherical signals (codec_tag_string / side_data_list) live only there. `copied` is the
     // subset this run emits as -c copy (defaults to all) - a caller that drops or re-encodes tracks passes its own survivor list, so a TrueHD track on its
-    // way out never pulls in a flag the output does not need. Never decide this by regex over the half-built argument string: it carries container-supplied
-    // -metadata title values verbatim, so a track titled " -strict foo" reads as already-emitted and the remux silently drops a DV file's boxes.
+    // way out never pulls in a flag the output does not need, nor a re-encoded video its stereo signal. Never decide this by regex over the half-built
+    // argument string: it carries container-supplied -metadata title values verbatim, so a track titled " -strict foo" reads as already-emitted and the
+    // remux silently drops a DV file's boxes.
     const mp4StrictArg = (container, streams, copied) => {
         if (!isMp4Family(container)) return '';
         const list = Array.isArray(streams) ? streams : [];
@@ -1926,7 +1940,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         if (kept.some((s) => codecTypeOf(s) === 'audio' && codecNameOf(s) === 'truehd')) return ' -strict experimental';
         const lowRateMp3 = kept.some((s) => codecTypeOf(s) === 'audio' && codecNameOf(s) === 'mp3' && (Number(s.sample_rate) || 16000) < 16000);
         return lowRateMp3 || list.some((s) => codecTypeOf(s) === 'video' && !isCoverArt(s) && (dvDeclared(s, mediaInfoFor(s)) || sphericalMapping(s)))
-            ? ' -strict unofficial' : '';
+            || kept.some((s) => codecTypeOf(s) === 'video' && !isCoverArt(s) && hasStereoEyes(s)) ? ' -strict unofficial' : '';
     };
     // -=-=-= viewDirectionOf [all five] =-=-=-
     // A 360-degree video's view direction as its lines name it, 'view direction (yaw Y, pitch P, roll R)', or '' for the pose of 0/0/0 nearly every
@@ -1969,9 +1983,9 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     // ===== SHARED [clean_and_remux, video_clean]: hevc copy fourcc =====
     // -=-=-= isQtVideoContainer  [clean_and_remux, video_clean] =-=-=-
     // QuickTime VIDEO containers - the gate for every QuickTime fourCC emit (hvc1/dvh1/av01/avc1), on both the encode and the copy path; the two
-    // non-QuickTime fourCCs (video_clean's avi RIFF retag, hevcCopyPlan's Matroska dvhe) key on their own container tests. Deliberately mp4/m4v/mov WITHOUT
-    // m4a: isMp4Family includes m4a and is right for the -movflags use_metadata_tags decision, but not for tagging a video stream.
-    const isQtVideoContainer = (container) => ['mp4', 'm4v', 'mov'].includes(container);
+    // non-QuickTime fourCCs (video_clean's avi RIFF retag, hevcCopyPlan's Matroska dvhe) key on their own container tests. Deliberately the mp4 family
+    // WITHOUT m4a: isMp4Family includes m4a and is right for the -movflags use_metadata_tags decision, but not for tagging a video stream.
+    const isQtVideoContainer = (container) => ['mp4', 'm4v', 'mov', 'm4b', 'f4v', 'ismv'].includes(container);
     // -=-=-= HVCC_HEADER_BYTES  [clean_and_remux, video_clean] =-=-=-
     // An hvcC is 23 fixed bytes plus one array per parameter-set type, so only an extradata_size above 23 holds the VPS/SPS/PPS; at 23 they ride in-band,
     // in the samples (Dolby's own P5 and P8.1 mp4s, every mkv made from them, GPAC's xps_inband). ffprobe prints the size whenever there is extradata, and
@@ -2815,14 +2829,10 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     // ===== END SHARED: sidecar placement =====
 
     // ===== SHARED [clean_and_remux, sub_worker]: subtitle cue span =====
-    // -=-=-= SIDECAR_HASH_MAX / CUE_SPAN_SLACK_S  [clean_and_remux, sub_worker] =-=-=-
+    // -=-=-= SIDECAR_HASH_MAX  [clean_and_remux, sub_worker] =-=-=-
     // The ceiling on subtitle text read whole into memory - a sidecar, an embedded track decoded to a temp file, a bundle's subtitle; why 64 MiB and why
-    // each write-time -fs sits one byte above it is explained at sub_worker's embeddedTextHashes. CUE_SPAN_SLACK_S is how much earlier than the subtitle's
-    // own last cue a copy's last cue must start for a copy holding the subtitle's first cues to count as cut short of it (copyVerdict's 'short'); one cut
-    // closer to the end is held as another subtitle's. A complete export's last cue starts where the stream's does, to ASS's centisecond (measured on
-    // 8.1.2: 0 to 0.005 s after it).
+    // each write-time -fs sits one byte above it is explained at sub_worker's embeddedTextHashes.
     const SIDECAR_HASH_MAX = 64 * 1024 * 1024;
-    const CUE_SPAN_SLACK_S = 1;
     // -=-=-= hmsSeconds  [clean_and_remux, sub_worker] =-=-=-
     // A [H:]MM:SS[.,]fff stamp in seconds - a cue's timing (srt's decimal comma folded to a point) or a Matroska DURATION statistics tag (clean_and_remux's
     // test for a track with no event), a missing one reading 0.
@@ -2987,17 +2997,23 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     // hold a sidecar or bundle at a subtitle's name to before it may stand in for the subtitle. { state }: 'whole' when it holds the subtitle's cue texts,
     // tags aside, at any times (untaggedCueKey: its own text, a re-time, or what an mp4 conversion leaves of it), or its cue times with other text
     // (cueTimesFit: a text edit) - but not one whose last cue alone holds less of its text, which is 'short' - or the subtitle has no cue; 'short'
-    // (+ last, streamLast) when its cues are the subtitle's first ones by their times and texts (cueTimesFit) and its last starts more than
-    // CUE_SPAN_SLACK_S before the subtitle's, or (+ inside) its last cue holds strictly less of its text than the subtitle's cue does, as a cut inside
-    // that cue leaves it (srt: inside its text or its end stamp; ass: among its fields) - a run that failed partway still finalises its outputs, and an
-    // edit can cut the tail, so neither may take the only copy, and a cue held past the cut leaves the end where it was (cueSpan); measured on 8.1.2
-    // (a cut at every byte of a real subtitle's tail), a cut inside the last cue read as a text edit, trusted, or as another subtitle's copy;
-    // 'other' when it is none of these: another subtitle's copy a renumbering left at the name, or an edit of both text and timing.
+    // (+ last, streamLast) when its cues are the subtitle's first ones by their times and texts (cueTimesFit), fewer of them - with `lacks`, how many it
+    // lacks, where the subtitle's last cue starts no later than the copy's (cues typeset after the cut, or starting together with its last), so its line
+    // names the missing cues rather than two equal times - or (+ inside) its last cue holds strictly less of its text than the subtitle's cue does, as a
+    // cut inside that cue leaves it (srt: inside its text or its end stamp; ass: among its fields) - a run that failed partway still finalises its
+    // outputs, and an edit can cut the tail, so neither may take the only copy, and a cue held past the cut leaves the end where it was (cueSpan);
+    // measured on 8.1.2 (a cut at every byte of a real subtitle's tail), a cut inside the last cue, or between the last few cues, read as a text edit,
+    // trusted, or as another subtitle's copy; 'other' when it is none of these: another subtitle's copy a renumbering left at the name, or an edit of
+    // both text and timing.
     const copyVerdict = (copy, track) => {
         const times = track.timing?.times;
         if (!track.span.cues || copy.untagged === track.untagged) return { state: 'whole' };
         const cut = (inside) => cueTimesFit(copy.timing?.times, times, false, copy.texts, track.texts, inside);
-        if (copy.span.last < track.span.last - CUE_SPAN_SLACK_S && cut(false)) return { state: 'short', last: copy.span.last, streamLast: track.span.last };
+        const more = (times?.length || 0) - (copy.timing?.times?.length || 0);
+        if (more > 0 && cut(false)) {
+            return { state: 'short', last: copy.span.last, streamLast: track.span.last,
+                lacks: Math.round(track.span.last * 100) > Math.round(copy.span.last * 100) ? 0 : more };
+        }
         if (cut(true)) return { state: 'short', last: copy.span.last, streamLast: track.span.last, inside: true };
         if (cueTimesFit(copy.timing?.times, times, true)) return { state: 'whole' };
         return { state: 'other' };
@@ -4283,11 +4299,6 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         const projection = String(sphericalMapping(s)?.projection || '').trim().toLowerCase();
         return MKV_LOST_PROJECTIONS.includes(projection) ? projection : '';
     };
-    // Whether a video carries Apple's spatial stereo signal, the vexu eyes box naming no layout (ffprobe's Stereo 3D of type 'unspecified'), which a write
-    // into Matroska loses with the setup an MV-HEVC second view decodes by: FATE's spatial multiview.mov copied into mkv reads back no Stereo 3D and decodes
-    // no second view, while this plugin's mp4 write (under the projection's -strict unofficial) and a .mov copy keep both (8.1.2, 2026-12-10).
-    const mkvLostEyes = (s) => (s.side_data_list || []).some((x) => /^stereo 3d$/i.test(String(x.side_data_type || '').trim())
-        && /^unspecified$/i.test(String(x.type || '').trim()));
     // What the mp4 write that would keep such a projection loses of this file beside it - each loss that write says - as { index, what } (index -1 for
     // global tags; `refused` marks a stream): a stream mp4 refuses and Matroska stores (refusedBy), a stereo 3D layout (stereoLayoutOf), a 360-degree
     // video's view direction (sphericalLossLine, less the parametric immersive line it says at every write) - the projection video's own included, which
@@ -5366,7 +5377,8 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
                                     + ` trusted with the only copy - ${remedy}`;
                             }
                             return `has its last cue at ${j.last.toFixed(2)} s ${j.inside ? 'and stops partway through this subtitle\'s cue there'
-                                : `but this subtitle's is at ${j.streamLast.toFixed(2)} s`} - a run that failed partway, or an edit that cut the end,`
+                                : j.lacks ? `and lacks the last ${j.lacks === 1 ? 'cue' : `${j.lacks} cues`} of this subtitle`
+                                    : `but this subtitle's is at ${j.streamLast.toFixed(2)} s`} - a run that failed partway, or an edit that cut the end,`
                                 + ' so it cannot be trusted with the only copy - delete it, or move it out of the'
                                 + ' library if the cut is your own edit, and requeue to export the whole subtitle';
                         };
@@ -5538,7 +5550,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
                 // video plays as one flat picture, a VP9 HDR10+ layer and a Dolby Vision record no mp4 fourcc keeps (dvCopyLossLine says one the guard does not
                 // judge). Each names guard_container_loss=disabled where that let it through; a stereo layout an mp4-family source still reads is lost all the
                 // same, the container being the user's choice there, or the setting's that kept the file in mp4 (movedBy, with its way out: wayBack). Losses no
-                // guard judges are said after them: Apple's spatial stereo signal into Matroska (mkvLostEyes), a 360-degree video's view direction into mp4
+                // guard judges are said after them: Apple's spatial stereo signal into Matroska (hasStereoEyes), a 360-degree video's view direction into mp4
                 // and, at any write, a projection no write keeps (sphericalLossLine), a Matroska light level ffmpeg cannot read, which leaves with any remux
                 // (mkvCllLossLine), and an mp4-family one with a zero field, which a conversion into Matroska puts where ffmpeg cannot read it (mkvUnreadCll).
                 const st = streamTag(ffstream.index);
@@ -5583,7 +5595,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
                     workDone += `☒${st}${tag} The video's ${mkvProjection} projection is lost - ${dstContainer} cannot store it, so players no longer treat it`
                         + ` as immersive video; ${way}\n`;
                 }
-                if (isMatroskaFamily(dstContainer) && !isMatroskaFamily(srcContainer) && mkvLostEyes(ffstream)) {
+                if (isMatroskaFamily(dstContainer) && !isMatroskaFamily(srcContainer) && hasStereoEyes(ffstream)) {
                     const views = String(ffstream.view_ids_available || '').split(',').filter((id) => id.trim() !== '').length;
                     workDone += `☒${st}${movedBy || `[container=${dstContainer}]`} The video's stereo 3D signal (Apple's vexu eyes box) is lost`
                         + ` - ${dstContainer} cannot store it${views > 1 ? ', nor the setup its second view decodes by' : ''}, so players show it in 2D`

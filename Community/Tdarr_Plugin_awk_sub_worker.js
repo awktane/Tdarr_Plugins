@@ -48,7 +48,7 @@ const details = () => ({
                 beside the source, where the output never sees them.\n\nNo probe Tdarr runs can see four things every ffmpeg remux loses, so no log line
                 names them: a Matroska track its author disabled comes back enabled, a nested chapter is dropped and a hidden one shown, an ordered edition
                 loses its ordered flag and plays as a plain chapter list, and tags set at several Matroska levels with no level name collapse into one.`,
-    Version: '3.999.155',
+    Version: '3.999.156',
     Tags: 'pre-processing,post-processing,ffmpeg,subtitle only,configurable',
     Inputs: [
         {
@@ -649,9 +649,11 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     // ===== SHARED [audio_clean, clean_and_remux, stream_ordering, sub_worker, video_clean]: mp4-family container =====
     // -=-=-= isMp4Family [all five] =-=-=-
     // The mp4/mov container family: the containers whose -c copy keeps a custom GLOBAL tag (a sibling plugin's awk_* marker) only under `-movflags
-    // use_metadata_tags` (see mp4TagPlan), and the container test behind the mp4 `-strict` gates. One source so no consumer drifts on the set (video_clean's
-    // video-only hvc1 gate is deliberately mp4/m4v/mov WITHOUT m4a and stays separate).
-    const isMp4Family = (container) => ['mp4', 'm4v', 'mov', 'm4a'].includes(String(container || '').toLowerCase());
+    // use_metadata_tags` (see mp4TagPlan), and the container test behind the mp4 `-strict` gates. .m4b, .f4v and .ismv are written through -f mp4
+    // (OUTPUT_MUXER_BY_EXT), and every behaviour this family gates reads back from each as from an .mp4: the hvc1 and Dolby Vision fourccs, default and
+    // role flags, faststart, the marker under use_metadata_tags, mov_text, chapters, covr, tmcd and the -strict unofficial boxes (jellyfin-ffmpeg 8.1.2
+    // and mediainfo.js 0.2.0, 2026-12-10). One source so no consumer drifts on the set (isQtVideoContainer, the video-only hvc1 gate, leaves out m4a).
+    const isMp4Family = (container) => ['mp4', 'm4v', 'mov', 'm4a', 'm4b', 'f4v', 'ismv'].includes(String(container || '').toLowerCase());
     // -=-=-= MP4_NATIVE_TAGS (+ MP4_REGENERATED_TAGS) [all five] =-=-=-
     // The global tags the mov muxer stores WITHOUT use_metadata_tags - as iTunes atoms in mp4/m4v/m4a, as QuickTime udta strings in mov - measured on jellyfin
     // 8.1.2 by writing each and reading it back (awk-ffmpeg-test's fmtprobe tag:native re-measures it per node). A flagless mux drops every other key.
@@ -1187,16 +1189,16 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     // ffmpeg refuses any map of it, -map 0 included ("Cannot map stream ... unsupported type", exit 234 on jellyfin 8.1.2; -map 0 -map -0:N exits 0), so a
     // remux keeping it fails on every requeue, in any container. clean_and_remux removes it; a run without that meets it here.
     const isUnidentifiedStream = (s) => !['video', 'audio', 'subtitle', 'attachment', 'data'].includes(codecTypeOf(s));
-    // The streams a -c copy cannot carry as they are, which each remux here leaves out of its map: in every container a stream ffmpeg cannot identify,
-    // and two data streams of the mp4 family. One is a stream ffprobe names no codec for (UNNAMED_CODECS, defined further down but set before any call
-    // reaches this) - in practice a camera's tmcd timecode track - in mp4/m4v/m4a: the mp4 muxer refuses it outright ("Could not find tag for codec
-    // none", exit 234 on jellyfin 8.1.2) and takes the whole command down, so a -map 0 copy of such a file fails on every requeue. Its timecode
-    // survives where the muxer rebuilds it (isMp4RebuiltTimecode). mov copies the track as-is and is left alone. The other is the chapter track, in mov
-    // too, which the muxer always rebuilds from the chapters (see isMp4ChapterTrack). clean_and_remux removes every such stream the muxer would not put
-    // back, so in the designed stack only a run without it meets a lost one. The log line names each stream left out and says what carries over.
+    // The streams a -c copy cannot carry as they are, which each remux here leaves out of its map: in every container a stream ffmpeg cannot identify, and two
+    // data streams of the mp4 family. One is a stream ffprobe names no codec for (UNNAMED_CODECS, defined further down but set before any call reaches this) -
+    // in practice a camera's tmcd timecode track - in every output of the mp4 muxer (mp4, and m4v, m4a, m4b, f4v and ismv under -f mp4): it refuses it outright
+    // ("Could not find tag for codec none", exit 234 on jellyfin 8.1.2, into each) and takes the whole command down, so a -map 0 copy of such a file fails on
+    // every requeue. Its timecode survives where the muxer rebuilds it (isMp4RebuiltTimecode). mov copies the track as-is and is left alone. The other is the
+    // chapter track, in mov too, which the muxer always rebuilds from the chapters (see isMp4ChapterTrack). clean_and_remux removes every such stream the muxer
+    // would not put back, so in the designed stack only a run without it meets a lost one. The log line names each stream left out and says what carries over.
     const mp4UncopyableStreams = (container, streams) => {
         const c = String(container || '').toLowerCase();
-        const noCodec = (s) => ['mp4', 'm4v', 'm4a'].includes(c) && codecTypeOf(s) === 'data' && UNNAMED_CODECS.includes(codecNameOf(s));
+        const noCodec = (s) => ['mp4', 'm4v', 'm4a', 'm4b', 'f4v', 'ismv'].includes(c) && codecTypeOf(s) === 'data' && UNNAMED_CODECS.includes(codecNameOf(s));
         return (streams || []).filter((s) => isUnidentifiedStream(s) || noCodec(s) || (isMp4Family(c) && isMp4ChapterTrack(s)));
     };
     // The dropped streams whose data really leaves the output - all of them but a track the muxer rebuilds - so an Expected results line never promises one.
@@ -2097,13 +2099,14 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     const movDvReadBack = (container, s) => (movLosesDvBox(container, s) ? { ...dvLostReadBack(s),
         codec_tag_string: String(s.codec_tag_string || '').toLowerCase().trim() === 'dvh1' ? 'hev1' : s.codec_tag_string } : s);
     // -=-=-= dvCopyFourcc [all five] =-=-=-
-    // The fourcc an mp4/m4v -c copy must give a video to keep its Profile 5 record, or '' where its own serves or none can. The muxer carries the source fourcc
-    // through a copy, and under hev1/hvc1 the record is lost (dvNeedsDvFourcc), so each takes the Dolby Vision fourcc that reads its hvcC the same way: hev1
-    // (parameter sets in-band) dvhe, hvc1 dvh1. Both kept the record and decoded on jellyfin 8.1.2, a real Profile 5 copied each way. AV1 under av01 has none:
-    // dav1 keeps the record, but production ffprobe then reads the stream as codec_name=unknown (awk-ffmpeg-test's dvbox:av1-p10-fourcc row re-measures it; its
-    // dav1 cell reading av1 means AV1 has a Dolby Vision fourcc too). Nothing in .mov (movLosesDvBox).
+    // The fourcc a -c copy through the mp4 muxer (mp4, and m4v, m4b, f4v and ismv under -f mp4) must give a video to keep its Profile 5 record, or '' where
+    // its own serves or none can. The muxer carries the source fourcc through a copy, and under hev1/hvc1 the record is lost (dvNeedsDvFourcc), so each
+    // takes the Dolby Vision fourcc that reads its hvcC the same way: hev1 (parameter sets in-band) dvhe, hvc1 dvh1. Both kept the record and decoded on
+    // jellyfin 8.1.2, a real Profile 5 copied each way, into each of those extensions. AV1 under av01 has none: dav1 keeps the record, but production
+    // ffprobe then reads the stream as codec_name=unknown (awk-ffmpeg-test's dvbox:av1-p10-fourcc row re-measures it; its dav1 cell reading av1 means AV1
+    // has a Dolby Vision fourcc too). Nothing in .mov (movLosesDvBox).
     const dvCopyFourcc = (container, s) => {
-        if (!['mp4', 'm4v'].includes(container) || !dvNeedsDvFourcc(s)) return '';
+        if (!['mp4', 'm4v', 'm4b', 'f4v', 'ismv'].includes(container) || !dvNeedsDvFourcc(s)) return '';
         const tag = String(s.codec_tag_string || '').toLowerCase().trim();
         return tag === 'hev1' ? 'dvhe' : tag === 'hvc1' ? 'dvh1' : '';
     };
@@ -2179,6 +2182,13 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         const layout = t && !/^(2d|unspecified)$/i.test(t) ? t : mediaInfoText(mediaInfoFor(s)?.MultiView_Layout).trim();
         return /anaglyph/i.test(layout) ? '' : layout;
     };
+    // -=-=-= hasStereoEyes [all five] =-=-=-
+    // Whether a video carries Apple's spatial stereo signal: the vexu eyes box naming no layout, ffprobe's Stereo 3D of type 'unspecified', over an MV-HEVC
+    // stream's two views. An mp4 or m4v copy writes it only under -strict unofficial (mp4StrictArg) and a .mov copy at any level, while Matroska keeps none,
+    // nor the setup the second view decodes by: FATE's spatial multiview.mov, with its rectilinear projection and with that box taken out, read back no
+    // Stereo 3D from a plain mp4 or mkv copy and kept it under the flag and in .mov (jellyfin-ffmpeg 8.1.2, 2026-12-10).
+    const hasStereoEyes = (s) => (s.side_data_list || []).some((x) => /^stereo 3d$/i.test(String(x.side_data_type || '').trim())
+        && /^unspecified$/i.test(String(x.type || '').trim()));
     // -=-=-= mp4StrictArg [all five] =-=-=-
     // The ' -strict <level>' an mp4-family write needs, or '' when it needs none. Four independent reasons share one flag, because `experimental` is a strict
     // SUPERSET of `unofficial` and does every job:
@@ -2195,12 +2205,16 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     //                  write and the next drops them (the muxer cannot leave vexu out). No write keeps a parametric immersive one (unwritableProjection).
     //                  Nothing else moves: a non-spherical mp4, m4v or mov copy came out byte-identical under it, and libx264, libx265, libsvtav1, aac, ac3,
     //                  eac3, libopus and aac_at packets identical (all measured on jellyfin-ffmpeg 8.1.2).
+    //                  Or a video COPIED with Apple's spatial stereo signal (hasStereoEyes), which an mp4-family copy writes only under it. A copy alone:
+    //                  a re-encode keeps the first of the two views only (video_clean's MV-HEVC line), and under the flag a libx265 encode wrote the eyes
+    //                  box over that one picture too.
     //                  Or an mp3 below 16 kHz, which the mp4 muxer refuses without it ('not standard', exit 234 at 8, 11.025 and 12 kHz; .mov takes
     //                  one either way; measured on jellyfin 7.1.4).
     // Pass the RAW file.ffProbeData.streams as `streams`: the DV and spherical signals (codec_tag_string / side_data_list) live only there. `copied` is the
     // subset this run emits as -c copy (defaults to all) - a caller that drops or re-encodes tracks passes its own survivor list, so a TrueHD track on its
-    // way out never pulls in a flag the output does not need. Never decide this by regex over the half-built argument string: it carries container-supplied
-    // -metadata title values verbatim, so a track titled " -strict foo" reads as already-emitted and the remux silently drops a DV file's boxes.
+    // way out never pulls in a flag the output does not need, nor a re-encoded video its stereo signal. Never decide this by regex over the half-built
+    // argument string: it carries container-supplied -metadata title values verbatim, so a track titled " -strict foo" reads as already-emitted and the
+    // remux silently drops a DV file's boxes.
     const mp4StrictArg = (container, streams, copied) => {
         if (!isMp4Family(container)) return '';
         const list = Array.isArray(streams) ? streams : [];
@@ -2208,7 +2222,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         if (kept.some((s) => codecTypeOf(s) === 'audio' && codecNameOf(s) === 'truehd')) return ' -strict experimental';
         const lowRateMp3 = kept.some((s) => codecTypeOf(s) === 'audio' && codecNameOf(s) === 'mp3' && (Number(s.sample_rate) || 16000) < 16000);
         return lowRateMp3 || list.some((s) => codecTypeOf(s) === 'video' && !isCoverArt(s) && (dvDeclared(s, mediaInfoFor(s)) || sphericalMapping(s)))
-            ? ' -strict unofficial' : '';
+            || kept.some((s) => codecTypeOf(s) === 'video' && !isCoverArt(s) && hasStereoEyes(s)) ? ' -strict unofficial' : '';
     };
     // -=-=-= viewDirectionOf [all five] =-=-=-
     // A 360-degree video's view direction as its lines name it, 'view direction (yaw Y, pitch P, roll R)', or '' for the pose of 0/0/0 nearly every
@@ -2555,14 +2569,10 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     // ===== END SHARED: sidecar placement =====
 
     // ===== SHARED [clean_and_remux, sub_worker]: subtitle cue span =====
-    // -=-=-= SIDECAR_HASH_MAX / CUE_SPAN_SLACK_S  [clean_and_remux, sub_worker] =-=-=-
+    // -=-=-= SIDECAR_HASH_MAX  [clean_and_remux, sub_worker] =-=-=-
     // The ceiling on subtitle text read whole into memory - a sidecar, an embedded track decoded to a temp file, a bundle's subtitle; why 64 MiB and why
-    // each write-time -fs sits one byte above it is explained at sub_worker's embeddedTextHashes. CUE_SPAN_SLACK_S is how much earlier than the subtitle's
-    // own last cue a copy's last cue must start for a copy holding the subtitle's first cues to count as cut short of it (copyVerdict's 'short'); one cut
-    // closer to the end is held as another subtitle's. A complete export's last cue starts where the stream's does, to ASS's centisecond (measured on
-    // 8.1.2: 0 to 0.005 s after it).
+    // each write-time -fs sits one byte above it is explained at sub_worker's embeddedTextHashes.
     const SIDECAR_HASH_MAX = 64 * 1024 * 1024;
-    const CUE_SPAN_SLACK_S = 1;
     // -=-=-= hmsSeconds  [clean_and_remux, sub_worker] =-=-=-
     // A [H:]MM:SS[.,]fff stamp in seconds - a cue's timing (srt's decimal comma folded to a point) or a Matroska DURATION statistics tag (clean_and_remux's
     // test for a track with no event), a missing one reading 0.
@@ -2727,17 +2737,23 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     // hold a sidecar or bundle at a subtitle's name to before it may stand in for the subtitle. { state }: 'whole' when it holds the subtitle's cue texts,
     // tags aside, at any times (untaggedCueKey: its own text, a re-time, or what an mp4 conversion leaves of it), or its cue times with other text
     // (cueTimesFit: a text edit) - but not one whose last cue alone holds less of its text, which is 'short' - or the subtitle has no cue; 'short'
-    // (+ last, streamLast) when its cues are the subtitle's first ones by their times and texts (cueTimesFit) and its last starts more than
-    // CUE_SPAN_SLACK_S before the subtitle's, or (+ inside) its last cue holds strictly less of its text than the subtitle's cue does, as a cut inside
-    // that cue leaves it (srt: inside its text or its end stamp; ass: among its fields) - a run that failed partway still finalises its outputs, and an
-    // edit can cut the tail, so neither may take the only copy, and a cue held past the cut leaves the end where it was (cueSpan); measured on 8.1.2
-    // (a cut at every byte of a real subtitle's tail), a cut inside the last cue read as a text edit, trusted, or as another subtitle's copy;
-    // 'other' when it is none of these: another subtitle's copy a renumbering left at the name, or an edit of both text and timing.
+    // (+ last, streamLast) when its cues are the subtitle's first ones by their times and texts (cueTimesFit), fewer of them - with `lacks`, how many it
+    // lacks, where the subtitle's last cue starts no later than the copy's (cues typeset after the cut, or starting together with its last), so its line
+    // names the missing cues rather than two equal times - or (+ inside) its last cue holds strictly less of its text than the subtitle's cue does, as a
+    // cut inside that cue leaves it (srt: inside its text or its end stamp; ass: among its fields) - a run that failed partway still finalises its
+    // outputs, and an edit can cut the tail, so neither may take the only copy, and a cue held past the cut leaves the end where it was (cueSpan);
+    // measured on 8.1.2 (a cut at every byte of a real subtitle's tail), a cut inside the last cue, or between the last few cues, read as a text edit,
+    // trusted, or as another subtitle's copy; 'other' when it is none of these: another subtitle's copy a renumbering left at the name, or an edit of
+    // both text and timing.
     const copyVerdict = (copy, track) => {
         const times = track.timing?.times;
         if (!track.span.cues || copy.untagged === track.untagged) return { state: 'whole' };
         const cut = (inside) => cueTimesFit(copy.timing?.times, times, false, copy.texts, track.texts, inside);
-        if (copy.span.last < track.span.last - CUE_SPAN_SLACK_S && cut(false)) return { state: 'short', last: copy.span.last, streamLast: track.span.last };
+        const more = (times?.length || 0) - (copy.timing?.times?.length || 0);
+        if (more > 0 && cut(false)) {
+            return { state: 'short', last: copy.span.last, streamLast: track.span.last,
+                lacks: Math.round(track.span.last * 100) > Math.round(copy.span.last * 100) ? 0 : more };
+        }
         if (cut(true)) return { state: 'short', last: copy.span.last, streamLast: track.span.last, inside: true };
         if (cueTimesFit(copy.timing?.times, times, true)) return { state: 'whole' };
         return { state: 'other' };
@@ -5904,9 +5920,11 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     // Whether this pass holds its caption read back, and promises none: on the mapped route wherever the write skips (copyStop), ahead of the read; on the
     // file API, whose read runs in-plugin, wherever the container refuses the video's copy (copyRefused). Placed there, the caption sidecars would stand in
     // the library with no read on record - the skipped write records none, and an .ogv or .mxf none at all - so after the remux the refusal asks for no pass
-    // reads the captions again and none records their removal from the video; held back, the remuxed file's pass reads them and records their removal. A
-    // .ts whose copy would lose a stream keeps its file-API read, so a file that is never remuxed still gets its caption sidecars.
-    const ccNoRead = !!(copyStop || copyRefused);
+    // reads the captions again and none records their removal from the video; held back, the remuxed file's pass reads them and records their removal. An
+    // extract from a .ts whose copy would lose a stream keeps its file-API read, so a file that is never remuxed still gets its caption sidecars. An import
+    // into a container that cannot store the marker it records (canRecord) holds it back on every route: its sidecars could never go in (failMarkerHostile),
+    // and with no memo stored every pass would decode the video again - so the pass says why (ccHostileLine), and that refusal names the captions.
+    const ccNoRead = !!(copyStop || copyRefused) || (action === 'import' && !canRecord);
     // ====== END GUARDS + INPUT VALIDATION ======
 
     // ====== POST-PROCESSING: remove sidecars now that the import is ACCEPTED ======
@@ -6699,24 +6717,26 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
             // pass that reads the library file - a classic job's first, and in a Flow every step before any step writes, so each Flow job judges the previous
             // job's read there - takes it for an earlier job's interrupted read and reads the captions again; a later pass takes it as this job's own read,
             // which the pass after a read judges and removes, and a leftover first met there (another plugin wrote the file first) is taken for one too. One
-            // that cannot be removed (a read-only mount) is never read over by ffmpeg, which would have to write over a file it cannot replace: on a
-            // marker-hostile container it stands as the verdict; elsewhere, before field 2 has been read, a node placing through the file API reads it over
-            // by upload (ccReplaceAt), as it does one holding text, and any other declines it - nothing recorded, kept out of the import - and the captions
-            // stay in the video.
+            // that cannot be removed (a read-only mount) is never read over by ffmpeg, which would have to write over a file it cannot replace, and a later
+            // pass is no read behind it: no mapped read writes into a read-only library, and another plugin's write puts a later pass ahead of this job's first
+            // read. On a marker-hostile container it is the verdict only beside the other field's text (standsIn); otherwise, before field 2 has been read, a
+            // node placing through the file API reads it over by upload (ccReplaceAt), as it does one holding text - in-plugin, so a channel that is really
+            // empty costs a decode on each pass that meets it, never a loop - and any other declines it - nothing recorded, kept out of the import - and the
+            // captions stay in the video.
             const besideText = () => {
                 const twin = ccSpellingsOf(field === 1 ? 2 : 1)[ccSpellingsOf(field).indexOf(name)];
                 try { return !hasNoCues(readTextCapped(libPathOf(twin), SIDECAR_HASH_MAX), 'srt'); } catch (e) { return false; }
             };
             let unlinked = true;
             try { fs.unlinkSync(full); } catch (e) { unlinked = false; }
-            if (!unlinked && canRecord && !(finished && ccHas(CC_TOKENS.decoded2))) {
+            // Where no read can be on record, what stands in for one: the other field's text beside it, or a later pass of the job for one this pass removed.
+            const standsIn = () => (unlinked && !isOriginalPath(String(file._id || file.file))) || besideText();
+            if (!unlinked && !(finished && ccHas(CC_TOKENS.decoded2)) && (canRecord || !standsIn())) {
                 if (placeViaApi() && !staleWhy && !ccWithdrawn && !ccNoRead) return ccReplaceAt(name, field, Buffer.alloc(0));
                 return { plan: { job: null, untrusted: true, note: `☒[embedded_cc=enabled] ${name} is empty, but no read of both caption fields stands behind`
                     + ' it, and it could not be removed - leaving it, and the captions in the video\n' } };
             }
-            if (finished || (!canRecord && (!unlinked || !isOriginalPath(String(file._id || file.file)) || besideText()))) {
-                return { state: 'empty', field, name, unlinked };
-            }
+            if (finished || (!canRecord && standsIn())) return { state: 'empty', field, name, unlinked };
             return { leftoverNote: `☒[embedded_cc=enabled] Removed an empty ${name} that no finished read stands behind (an interrupted pass?)`
                 + `${ccNoRead ? '' : ' - reading the captions again'}\n` };
         };
@@ -7502,7 +7522,8 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
                     held += 1; shortRels.add(shown);
                     response.infoLog += `☒${streamTag(s.index)}[remove_source=true] ${shown} already on disk has its last cue at`
                         + ` ${verdict.last.toFixed(2)} s ${verdict.inside ? 'and stops partway through this subtitle\'s cue there'
-                            : `but this subtitle's is at ${verdict.streamLast.toFixed(2)} s`} - a run that failed partway, or an edit that cut the end,`
+                            : verdict.lacks ? `and lacks the last ${plural(verdict.lacks, 'cue', `${verdict.lacks} cues`)} of this subtitle`
+                                : `but this subtitle's is at ${verdict.streamLast.toFixed(2)} s`} - a run that failed partway, or an edit that cut the end,`
                         + ' so it cannot be trusted with the only copy; keeping the embedded subtitle - delete it, or move it out of'
                         + ' the library if the cut is your own edit, and requeue to extract the whole subtitle\n';
                 };
@@ -7775,7 +7796,8 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
             return commitWithExpected(`${ccPresetInputs(fields, ccVideo.index)}${ccPresetOutputs(fields)} -map 0 -c copy${readMemo}`, streams);
         };
         // A pass that holds its caption read back (ccNoRead) gets none: the sidecar scan below decides - sidecars waiting to be imported skip a refused video
-        // and fail a lost stream, as every import a marker-hostile container refuses does, and with none the file is skipped.
+        // and fail a lost stream, as every import a marker-hostile container refuses does, and with none the file is skipped, its own duplicates removed
+        // where only the container holds the read back.
         if (ccPlan.job && !placeViaApi() && !ccNoRead) return ccReadPass(ccPlan.job.fields);
         // With no writable library view to aim an extra ffmpeg output at, the same read runs in-plugin, one field per call, and uploads through the file API -
         // and then falls THROUGH into the import below rather than returning, because the sidecars are in the library now and this pass can still mux them.
@@ -7886,9 +7908,14 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
             return true;
         };
         // The marker-hostile refusal message, shared by the pre-fetch check (text_file route) and the post-scan check (mapped route) so they read identically.
-        const markerHostileMsg = (n) => `[action=import][container=${dstContainer}] ${n} sidecar${n === 1 ? '' : 's'} to import, but ${dstContainer}`
-            + ` cannot store the ${SUB_MARKER_TAG} marker that records them, so every later pass would import them again - remux to mkv or mp4 first`
-            + ' (clean_and_remux does that), then run import';
+        // A caption read held back (ccNoRead) is named beside the sidecars it counts.
+        const markerHostileMsg = (n) => `[action=import][container=${dstContainer}] ${n} sidecar${n === 1 ? '' : 's'}${ccPlan.job && ccNoRead
+            ? ' and the closed captions in the video' : ''} to import, but ${dstContainer} cannot store the ${SUB_MARKER_TAG} marker that records them, so`
+            + ' every later pass would import them again - remux to mkv or mp4 first (clean_and_remux does that), then run import';
+        // Why an import into such a container reads no captions (ccNoRead), on a pass with no sidecar to refuse.
+        const ccHostileLine = () => `☒${streamTag(ccVideo.index)}[embedded_cc=enabled] Not reading the closed captions out of the video - a .${dstContainer}`
+            + ` file cannot store the ${SUB_MARKER_TAG} marker or the awk_cc memo, so their sidecars could not be imported and every pass would decode the`
+            + ' video again; remux it to mkv or mp4 first (clean_and_remux does that), then run import\n';
         // A copy the write-back would also lose (copyLostSkipLine) is named ahead of the refusal: either one stops the import, and both reach the error queue.
         const failMarkerHostile = (n) => {
             response.infoLog += copyLostSkipLine(dstContainer, streams);
@@ -8102,8 +8129,13 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         // sidecar, and this is the one route to it that has none - a library with no sidecars at all, or a round trip that has already finished and cleaned
         // up after itself, would otherwise never have its duplicates collapsed.
         if (!found.length) {
-            // The caption read held back above (ccNoRead) is this pass's work, so the file is left untouched with the line that holds it back.
-            if (ccPlan.job && ccNoRead) return skip(copyStop || copyRefused);
+            // The caption read held back above (ccNoRead) is this pass's work, so the file is left untouched with the line that holds it back; where the
+            // container holds it back (ccHostileLine) the file's own duplicates are still removed. A caption sidecar declined unread there (ccPlan.untrusted)
+            // meets the same wall, so it is told the same remux.
+            if (ccPlan.job && ccNoRead) {
+                if (copyStop || copyRefused) return skip(copyStop || copyRefused);
+                response.infoLog += ccHostileLine();
+            } else if (ccPlan.untrusted && !canRecord && !(copyStop || copyRefused)) response.infoLog += ccHostileLine();
             // On a held pass (ccHold) the caption sidecars are there, only waiting, so the line speaks of the others.
             if (!removedIndices.size) {
                 response.infoLog += dupes.log;
@@ -8744,7 +8776,8 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
             const from = `the subtitle ${plural(n, 'it was', 'they were')} extracted from, still in the file,`;
             response.infoLog += `☒${streamTag(cut.index)} Not importing ${f.members.map((m) => logSafe(m.rel)).join(', ')} - ${its} last cue is at`
                 + ` ${cut.last.toFixed(2)} s ${cut.inside ? `and stops partway through the cue ${from} has there`
-                    : `but ${from} has its last at ${cut.streamLast.toFixed(2)} s`}: an extract cut short,`
+                    : cut.lacks ? `and lacks the last ${plural(cut.lacks, 'cue', `${cut.lacks} cues`)} ${from} has`
+                        : `but ${from} has its last at ${cut.streamLast.toFixed(2)} s`}: an extract cut short,`
                 + ` or an edit that cut the end; delete ${it}, or give ${it} a title of ${its} own if the`
                 + ' cut is your own edit\n';
         });

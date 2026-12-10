@@ -18,7 +18,7 @@ const details = () => ({
                   No probe Tdarr runs can see four things every ffmpeg remux loses, so no log line names them: a Matroska track its author disabled comes
                   back enabled, a nested chapter is dropped and a hidden one shown, an ordered edition loses its ordered flag and plays as a plain chapter
                   list, and tags set at several Matroska levels with no level name collapse into one.`,
-    Version: '4.999.131',
+    Version: '4.999.132',
     Tags: 'pre-processing,ffmpeg,audio_only,configurable',
     Inputs: [
         {
@@ -318,13 +318,15 @@ const details = () => ({
                 \\nActions
                 \\n=====
                 \\ndisabled (default) - no loudness measurement or correction. Every other audio_clean option is unaffected.
-                \\ntv - -16 LUFS integrated, LRA 11, true peak -1.5 dBTP. General home viewing, matching typical streaming-platform loudness.
-                \\ncinema - -23 LUFS integrated, LRA 15, true peak -1.0 dBTP. The EBU R128 broadcast standard, preserving the most theatrical dynamic range.
-                \\nquiet_room - -16 LUFS integrated, LRA 6, true peak -1.5 dBTP. The most compressed of the three: best for late-night or shared-space
+                \\ntv - -16 LUFS integrated, LRA 11, true peak -3.5 dBTP. General home viewing, matching typical streaming-platform loudness.
+                \\ncinema - -23 LUFS integrated, LRA 15, true peak -3.5 dBTP. The EBU R128 broadcast standard, preserving the most theatrical dynamic range.
+                \\nquiet_room - -16 LUFS integrated, LRA 6, true peak -3.5 dBTP. The most compressed of the three: best for late-night or shared-space
                 listening, small speakers (laptop, phone, soundbar) and noisy rooms. It costs the track's original theatrical dynamics, so prefer tv or
                 cinema on a capable system.
                 \\nLRA is the loudness range, the spread between the quiet and loud parts: a higher LRA preserves more dynamics, a lower one compresses
                 them. The correction is baked into the re-encode, not a per-playback toggle.
+                \\nThe true peak is the same -3.5 dBTP under every preset: each lossy encoder writes a loud transient's peak over the one it is given, by an
+                amount that varies with the content, so the correction aims low enough that every encoder here keeps it under -1 dBTP.
                 \\nA track already within about 1 LU of the target is left completely untouched, with no re-encode, and keeps its loudness range: quiet_room
                 evens out the range only on a track it corrects for loudness. A track whose codec this plugin cannot encode - a kept DTS core or MP3, say -
                 converges to codec_surround or codec_stereo, respecting each codec's channel ceiling, but only as a side effect of a correction genuinely
@@ -344,9 +346,9 @@ const details = () => ({
                 setting stays the same; changing the setting forces a fresh measurement.
                 The stamp records the track's codec and channel count (and, for a track left as it was, a fingerprint of its opening audio), so a track
                 another tool has since converted, downmixed or changed is measured again; another tool's same-codec, same-channel re-encode of a track
-                this plugin re-encoded is not noticed. The mp4-family muxers (mp4, m4v, m4a, mov) drop custom tags, so there loudnorm re-measures on every
-                stack cycle - each later plugin that changes the file sends it round the stack again - while an already-correct track stays a no-op rather
-                than remuxing.`,
+                this plugin re-encoded is not noticed. The mp4-family muxers (mp4, m4v, m4a, m4b, f4v, ismv, mov) drop custom tags, so there loudnorm
+                re-measures on every stack cycle - each later plugin that changes the file sends it round the stack again - while an already-correct track
+                stays a no-op rather than remuxing.`,
         },
         {
             name: 'method_stereo_downmix',
@@ -872,9 +874,11 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     // ===== SHARED [audio_clean, clean_and_remux, stream_ordering, sub_worker, video_clean]: mp4-family container =====
     // -=-=-= isMp4Family [all five] =-=-=-
     // The mp4/mov container family: the containers whose -c copy keeps a custom GLOBAL tag (a sibling plugin's awk_* marker) only under `-movflags
-    // use_metadata_tags` (see mp4TagPlan), and the container test behind the mp4 `-strict` gates. One source so no consumer drifts on the set (video_clean's
-    // video-only hvc1 gate is deliberately mp4/m4v/mov WITHOUT m4a and stays separate).
-    const isMp4Family = (container) => ['mp4', 'm4v', 'mov', 'm4a'].includes(String(container || '').toLowerCase());
+    // use_metadata_tags` (see mp4TagPlan), and the container test behind the mp4 `-strict` gates. .m4b, .f4v and .ismv are written through -f mp4
+    // (OUTPUT_MUXER_BY_EXT), and every behaviour this family gates reads back from each as from an .mp4: the hvc1 and Dolby Vision fourccs, default and
+    // role flags, faststart, the marker under use_metadata_tags, mov_text, chapters, covr, tmcd and the -strict unofficial boxes (jellyfin-ffmpeg 8.1.2
+    // and mediainfo.js 0.2.0, 2026-12-10). One source so no consumer drifts on the set (isQtVideoContainer, the video-only hvc1 gate, leaves out m4a).
+    const isMp4Family = (container) => ['mp4', 'm4v', 'mov', 'm4a', 'm4b', 'f4v', 'ismv'].includes(String(container || '').toLowerCase());
     // -=-=-= MP4_NATIVE_TAGS (+ MP4_REGENERATED_TAGS) [all five] =-=-=-
     // The global tags the mov muxer stores WITHOUT use_metadata_tags - as iTunes atoms in mp4/m4v/m4a, as QuickTime udta strings in mov - measured on jellyfin
     // 8.1.2 by writing each and reading it back (awk-ffmpeg-test's fmtprobe tag:native re-measures it per node). A flagless mux drops every other key.
@@ -1421,16 +1425,16 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     // ffmpeg refuses any map of it, -map 0 included ("Cannot map stream ... unsupported type", exit 234 on jellyfin 8.1.2; -map 0 -map -0:N exits 0), so a
     // remux keeping it fails on every requeue, in any container. clean_and_remux removes it; a run without that meets it here.
     const isUnidentifiedStream = (s) => !['video', 'audio', 'subtitle', 'attachment', 'data'].includes(codecTypeOf(s));
-    // The streams a -c copy cannot carry as they are, which each remux here leaves out of its map: in every container a stream ffmpeg cannot identify,
-    // and two data streams of the mp4 family. One is a stream ffprobe names no codec for (UNNAMED_CODECS, defined further down but set before any call
-    // reaches this) - in practice a camera's tmcd timecode track - in mp4/m4v/m4a: the mp4 muxer refuses it outright ("Could not find tag for codec
-    // none", exit 234 on jellyfin 8.1.2) and takes the whole command down, so a -map 0 copy of such a file fails on every requeue. Its timecode
-    // survives where the muxer rebuilds it (isMp4RebuiltTimecode). mov copies the track as-is and is left alone. The other is the chapter track, in mov
-    // too, which the muxer always rebuilds from the chapters (see isMp4ChapterTrack). clean_and_remux removes every such stream the muxer would not put
-    // back, so in the designed stack only a run without it meets a lost one. The log line names each stream left out and says what carries over.
+    // The streams a -c copy cannot carry as they are, which each remux here leaves out of its map: in every container a stream ffmpeg cannot identify, and two
+    // data streams of the mp4 family. One is a stream ffprobe names no codec for (UNNAMED_CODECS, defined further down but set before any call reaches this) -
+    // in practice a camera's tmcd timecode track - in every output of the mp4 muxer (mp4, and m4v, m4a, m4b, f4v and ismv under -f mp4): it refuses it outright
+    // ("Could not find tag for codec none", exit 234 on jellyfin 8.1.2, into each) and takes the whole command down, so a -map 0 copy of such a file fails on
+    // every requeue. Its timecode survives where the muxer rebuilds it (isMp4RebuiltTimecode). mov copies the track as-is and is left alone. The other is the
+    // chapter track, in mov too, which the muxer always rebuilds from the chapters (see isMp4ChapterTrack). clean_and_remux removes every such stream the muxer
+    // would not put back, so in the designed stack only a run without it meets a lost one. The log line names each stream left out and says what carries over.
     const mp4UncopyableStreams = (container, streams) => {
         const c = String(container || '').toLowerCase();
-        const noCodec = (s) => ['mp4', 'm4v', 'm4a'].includes(c) && codecTypeOf(s) === 'data' && UNNAMED_CODECS.includes(codecNameOf(s));
+        const noCodec = (s) => ['mp4', 'm4v', 'm4a', 'm4b', 'f4v', 'ismv'].includes(c) && codecTypeOf(s) === 'data' && UNNAMED_CODECS.includes(codecNameOf(s));
         return (streams || []).filter((s) => isUnidentifiedStream(s) || noCodec(s) || (isMp4Family(c) && isMp4ChapterTrack(s)));
     };
     // The dropped streams whose data really leaves the output - all of them but a track the muxer rebuilds - so an Expected results line never promises one.
@@ -2596,13 +2600,14 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     const movDvReadBack = (container, s) => (movLosesDvBox(container, s) ? { ...dvLostReadBack(s),
         codec_tag_string: String(s.codec_tag_string || '').toLowerCase().trim() === 'dvh1' ? 'hev1' : s.codec_tag_string } : s);
     // -=-=-= dvCopyFourcc [all five] =-=-=-
-    // The fourcc an mp4/m4v -c copy must give a video to keep its Profile 5 record, or '' where its own serves or none can. The muxer carries the source fourcc
-    // through a copy, and under hev1/hvc1 the record is lost (dvNeedsDvFourcc), so each takes the Dolby Vision fourcc that reads its hvcC the same way: hev1
-    // (parameter sets in-band) dvhe, hvc1 dvh1. Both kept the record and decoded on jellyfin 8.1.2, a real Profile 5 copied each way. AV1 under av01 has none:
-    // dav1 keeps the record, but production ffprobe then reads the stream as codec_name=unknown (awk-ffmpeg-test's dvbox:av1-p10-fourcc row re-measures it; its
-    // dav1 cell reading av1 means AV1 has a Dolby Vision fourcc too). Nothing in .mov (movLosesDvBox).
+    // The fourcc a -c copy through the mp4 muxer (mp4, and m4v, m4b, f4v and ismv under -f mp4) must give a video to keep its Profile 5 record, or '' where
+    // its own serves or none can. The muxer carries the source fourcc through a copy, and under hev1/hvc1 the record is lost (dvNeedsDvFourcc), so each
+    // takes the Dolby Vision fourcc that reads its hvcC the same way: hev1 (parameter sets in-band) dvhe, hvc1 dvh1. Both kept the record and decoded on
+    // jellyfin 8.1.2, a real Profile 5 copied each way, into each of those extensions. AV1 under av01 has none: dav1 keeps the record, but production
+    // ffprobe then reads the stream as codec_name=unknown (awk-ffmpeg-test's dvbox:av1-p10-fourcc row re-measures it; its dav1 cell reading av1 means AV1
+    // has a Dolby Vision fourcc too). Nothing in .mov (movLosesDvBox).
     const dvCopyFourcc = (container, s) => {
-        if (!['mp4', 'm4v'].includes(container) || !dvNeedsDvFourcc(s)) return '';
+        if (!['mp4', 'm4v', 'm4b', 'f4v', 'ismv'].includes(container) || !dvNeedsDvFourcc(s)) return '';
         const tag = String(s.codec_tag_string || '').toLowerCase().trim();
         return tag === 'hev1' ? 'dvhe' : tag === 'hvc1' ? 'dvh1' : '';
     };
@@ -2678,6 +2683,13 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         const layout = t && !/^(2d|unspecified)$/i.test(t) ? t : mediaInfoText(mediaInfoFor(s)?.MultiView_Layout).trim();
         return /anaglyph/i.test(layout) ? '' : layout;
     };
+    // -=-=-= hasStereoEyes [all five] =-=-=-
+    // Whether a video carries Apple's spatial stereo signal: the vexu eyes box naming no layout, ffprobe's Stereo 3D of type 'unspecified', over an MV-HEVC
+    // stream's two views. An mp4 or m4v copy writes it only under -strict unofficial (mp4StrictArg) and a .mov copy at any level, while Matroska keeps none,
+    // nor the setup the second view decodes by: FATE's spatial multiview.mov, with its rectilinear projection and with that box taken out, read back no
+    // Stereo 3D from a plain mp4 or mkv copy and kept it under the flag and in .mov (jellyfin-ffmpeg 8.1.2, 2026-12-10).
+    const hasStereoEyes = (s) => (s.side_data_list || []).some((x) => /^stereo 3d$/i.test(String(x.side_data_type || '').trim())
+        && /^unspecified$/i.test(String(x.type || '').trim()));
     // -=-=-= mp4StrictArg [all five] =-=-=-
     // The ' -strict <level>' an mp4-family write needs, or '' when it needs none. Four independent reasons share one flag, because `experimental` is a strict
     // SUPERSET of `unofficial` and does every job:
@@ -2694,12 +2706,16 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     //                  write and the next drops them (the muxer cannot leave vexu out). No write keeps a parametric immersive one (unwritableProjection).
     //                  Nothing else moves: a non-spherical mp4, m4v or mov copy came out byte-identical under it, and libx264, libx265, libsvtav1, aac, ac3,
     //                  eac3, libopus and aac_at packets identical (all measured on jellyfin-ffmpeg 8.1.2).
+    //                  Or a video COPIED with Apple's spatial stereo signal (hasStereoEyes), which an mp4-family copy writes only under it. A copy alone:
+    //                  a re-encode keeps the first of the two views only (video_clean's MV-HEVC line), and under the flag a libx265 encode wrote the eyes
+    //                  box over that one picture too.
     //                  Or an mp3 below 16 kHz, which the mp4 muxer refuses without it ('not standard', exit 234 at 8, 11.025 and 12 kHz; .mov takes
     //                  one either way; measured on jellyfin 7.1.4).
     // Pass the RAW file.ffProbeData.streams as `streams`: the DV and spherical signals (codec_tag_string / side_data_list) live only there. `copied` is the
     // subset this run emits as -c copy (defaults to all) - a caller that drops or re-encodes tracks passes its own survivor list, so a TrueHD track on its
-    // way out never pulls in a flag the output does not need. Never decide this by regex over the half-built argument string: it carries container-supplied
-    // -metadata title values verbatim, so a track titled " -strict foo" reads as already-emitted and the remux silently drops a DV file's boxes.
+    // way out never pulls in a flag the output does not need, nor a re-encoded video its stereo signal. Never decide this by regex over the half-built
+    // argument string: it carries container-supplied -metadata title values verbatim, so a track titled " -strict foo" reads as already-emitted and the
+    // remux silently drops a DV file's boxes.
     const mp4StrictArg = (container, streams, copied) => {
         if (!isMp4Family(container)) return '';
         const list = Array.isArray(streams) ? streams : [];
@@ -2707,7 +2723,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         if (kept.some((s) => codecTypeOf(s) === 'audio' && codecNameOf(s) === 'truehd')) return ' -strict experimental';
         const lowRateMp3 = kept.some((s) => codecTypeOf(s) === 'audio' && codecNameOf(s) === 'mp3' && (Number(s.sample_rate) || 16000) < 16000);
         return lowRateMp3 || list.some((s) => codecTypeOf(s) === 'video' && !isCoverArt(s) && (dvDeclared(s, mediaInfoFor(s)) || sphericalMapping(s)))
-            ? ' -strict unofficial' : '';
+            || kept.some((s) => codecTypeOf(s) === 'video' && !isCoverArt(s) && hasStereoEyes(s)) ? ' -strict unofficial' : '';
     };
     // -=-=-= viewDirectionOf [all five] =-=-=-
     // A 360-degree video's view direction as its lines name it, 'view direction (yaw Y, pitch P, roll R)', or '' for the pose of 0/0/0 nearly every
@@ -3786,13 +3802,20 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     // Per-codec audio argument string for an ALREADY-RESOLVED rate, scoped to a specific output stream index (e.g. -b:a:2 instead of -b:a). ffmpeg accepts the
     // stream-qualified forms; we use them so each track gets its own settings when a single command touches several.
     const OPUS_COMPRESSION_LEVEL = 10;
-    const encoderArgsBps = (codec, idx, bps) => {
+    // Native aac's perceptual noise substitution writes an occasional 10 ms burst: on jellyfin-ffmpeg 8.1.2 at 256k, Tears of Steel's mix decoded +7.1 dBFS
+    // where the source reads -0.2, and +2.2 where a loudness correction had limited it to -5.1 - a click, at fixed moments, at any level, loudnorm or not
+    // (2026-12-10). -aac_pns 0 removed every burst measured, and mainline ffmpeg 9.1 writes none: upstream turns PNS off above 64 kb/s per channel itself
+    // (FFmpeg 9bded21, Nov 2025), so native aac at or above that rate gets the same, per output stream (-aac_pns:a:N - measured byte-exact per stream).
+    const AAC_PNS_OFF_BPS_PER_CHANNEL = 64000;
+    // `channels` is the count the encoder writes.
+    const encoderArgsBps = (codec, idx, bps, channels) => {
         if (bps <= 0) return '';
         // libopus is VBR-capable and its complexity knob tops out at 10 - best quality per bit, and pinned rather than left to the build default,
         // which is not the same on every jellyfin-ffmpeg platform. Both are encode-time cost only; neither changes the container or the bitrate.
         if (codec === 'opus')
             return ` -vbr:a:${idx} on -compression_level:a:${idx} ${OPUS_COMPRESSION_LEVEL} -b:a:${idx} ${bps / 1000}k`;
-        return ` -b:a:${idx} ${bps / 1000}k`;
+        const pnsOff = codec === 'aac' && bps / Math.max(1, Number(channels) || 1) >= AAC_PNS_OFF_BPS_PER_CHANNEL ? ` -aac_pns:a:${idx} 0` : '';
+        return ` -b:a:${idx} ${bps / 1000}k${pnsOff}`;
     };
     // ffmpeg's -c:a encoder TOKEN for a resolved audio codec name. Only opus differs from its own name: the encoder is libopus — ffmpeg's native `opus`
     // encoder is flagged experimental and aborts the whole job with "encoder 'opus' is experimental" unless `-strict -2` is added, so a bare `-c:a opus`
@@ -3860,7 +3883,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         }
         const bps = resolveBitrate('aac', channels);
         warnFallbackOnce(`no libfdk_aac or aac_at on this node - using native aac ${bps / 1000}k instead`);
-        return { encoder: 'aac', args: encoderArgsBps('aac', idx, bps), approxRate: `${bps / 1000}k`, label: 'native aac' };
+        return { encoder: 'aac', args: encoderArgsBps('aac', idx, bps, channels), approxRate: `${bps / 1000}k`, label: 'native aac' };
     };
 
 
@@ -4939,10 +4962,16 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         // pass, then builds the real measured correction filter from its output. This needs no special capability from Tdarr: otherArguments.ffmpegPath is
         // handed to every classic plugin, classic plugins load as ordinary unsandboxed Node modules, and several official Community/*.js plugins already call
         // child_process.exec/execSync themselves (two of them straight to ffmpeg).
+        // The one true-peak ceiling every preset corrects to, whatever encoder writes the track: each lossy encoder writes a loud transient's peak over the one
+        // loudnorm hands it, by an amount none keeps steady. Through the classic loop on jellyfin-ffmpeg 8.1.2 (2026-12-10; Tears of Steel's mix, the Sintel
+        // trailer and Volatile Reaction under all three presets, ceilings -1.5 to -4.5), -3.5 is the highest at which native aac (PNS off, encoderArgsBps),
+        // aac_at, ac3, eac3 and libopus all wrote every track at or under -1 dBTP: worst -1.9, libopus on Tears of Steel, which wrote +0.4 at -2 and -0.9 at
+        // -3. The cost is harder limiting of loud peaks: Tears of Steel's LRA 14.7 -> 14.0 LU under tv, the integrated level unchanged.
+        const LOUDNORM_TP_DBTP = -3.5;
         const LOUDNORM_PRESETS = {
-            tv:         { I: -16, LRA: 11, TP: -1.5 },
-            cinema:     { I: -23, LRA: 15, TP: -1.0 },
-            quiet_room: { I: -16, LRA: 6,  TP: -1.5 },
+            tv:         { I: -16, LRA: 11, TP: LOUDNORM_TP_DBTP },
+            cinema:     { I: -23, LRA: 15, TP: LOUDNORM_TP_DBTP },
+            quiet_room: { I: -16, LRA: 6,  TP: LOUDNORM_TP_DBTP },
         };
         const LOUDNORM_TOLERANCE_LU = 1;
         // How much wider a corrected track's loudness range may measure before its trial counts it as widened: the range's own jitter, under the smallest
@@ -5188,10 +5217,10 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
             // time on mp4/mov or stamped 1.03 LU off on mkv); and a trial further off than that is not lost, just short (a 128k re-encode of that clip's
             // trial landed at -17.33). Without a limiter the gain is linear: it moves the level exactly and leaves the range alone, so its result is known
             // without measuring it. An upward gain that would lift the peak past LOUDNORM_TRIM_PEAK_MARGIN_DB under TP is followed by a limiter there, since
-            // dynamic mode leaves the peak at TP (the -16.95 trial read -1.46 dBTP) and a gain capped at the peak's headroom could not move it. The limiter
-            // has a loudness cost of its own, and on dense transients it takes more than the gain adds - measured on jellyfin-ffmpeg 8.1.2 on pink noise
-            // bursts, a trial at -16.87 LUFS trimmed +0.87 dB read -16.97, and was written -17.04 by native aac and -17.05 by ac3 where untrimmed it was
-            // written -16.95 - so a limited trim is measured once more as it will be applied, the same pass as the trial with a gain and a limiter added.
+            // dynamic mode leaves the peak at TP (a -16.95 trial under TP -1.5 read -1.46 dBTP) and a gain capped at the peak's headroom could not move it. The
+            // limiter has a loudness cost of its own, and on dense transients it takes more than the gain adds - measured on jellyfin-ffmpeg 8.1.2 on pink
+            // noise bursts, a trial at -16.87 LUFS trimmed +0.87 dB read -16.97, and was written -17.04 by native aac and -17.05 by ac3 where untrimmed it
+            // was written -16.95 - so a limited trim is measured once more as it will be applied, the same pass as the trial with a gain and a limiter added.
             // Every limited trim is checked, however small. On jellyfin-ffmpeg 8.1.2 13 of 14 dynamic trials of real tracks landed 0.00-0.09 LU short with
             // the peak past the limiter, so every trim after them was limited, and its check took 28-41% of the loudness CPU; but where the peak is a steady
             // tone (a 5.1 with a 40 Hz LFE sine) the limiter took 0.38-0.55 LU off a 0.14-0.22 dB trim, which applied unmeasured lands 0.24-0.38 LU further
@@ -5451,7 +5480,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
             }
             const bps = resolveBitrate(codecStereo, 2);
             return {
-                frag: `${audioEncoder(codecStereo)}${encoderArgsBps(codecStereo, idx, bps)}`, logCodec: codecStereo, rate: kbpsToken(bps), label: '',
+                frag: `${audioEncoder(codecStereo)}${encoderArgsBps(codecStereo, idx, bps, 2)}`, logCodec: codecStereo, rate: kbpsToken(bps), label: '',
                 record: { codec: codecStereo, channels: 2, bps },
             };
         };
@@ -5459,7 +5488,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         // The 5.1 twin of stereoEnc, for codecSurround (always a fixed rate): the -c:a fragment, the log rate and the output-summary record.
         const sixEnc = (idx) => {
             const bps = resolveBitrate(codecSurround, 6);
-            return { frag: `${audioEncoder(codecSurround)}${encoderArgsBps(codecSurround, idx, bps)}`, rate: kbpsToken(bps),
+            return { frag: `${audioEncoder(codecSurround)}${encoderArgsBps(codecSurround, idx, bps, 6)}`, rate: kbpsToken(bps),
                 record: { codec: codecSurround, channels: 6, bps } };
         };
 
@@ -6075,7 +6104,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
                             // re-matrix are the pre-filter here, so the measurement is of the signal that is actually encoded.
                             const forceLoud = loudnormFilterArg(outputAudioIdx, srcAudioIdx, ffstream.index, relabelFilter);
                             const dstBps = resolveBitrate(targetCodec, forceChannels, srcBitrate, ffstream.awkLossless, ffstream.awkQuality);
-                            const dstBitArg = encoderArgsBps(targetCodec, outputAudioIdx, dstBps);
+                            const dstBitArg = encoderArgsBps(targetCodec, outputAudioIdx, dstBps, encodedChannels(targetCodec, ffstream, forceChannels));
                             // The record holds the channels the encoder writes (encodedChannels), which the log, Expected results and the stamp all read;
                             // the rate stays the source count's, which for an ac3/eac3 fold is above the written count's ladder, never below it.
                             const record = { codec: targetCodec, channels: encodedChannels(targetCodec, ffstream, forceChannels), bps: dstBps };
@@ -6346,7 +6375,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
                     const matchedBps = sameFormat ? sameFormatBitrate(targetCodecFamily, channels, srcBitrate) : 0;
                     const dstBps = matchedBps || resolveBitrate(targetCodec, channels, srcBitrate, ffstream.awkLossless, ffstream.awkQuality);
                     // An opus above two channels with no layout keeps mapping family 255, so libopus writes its channels back by index (opusInPlace).
-                    const dstBitArg = `${encoderArgsBps(targetCodec, outputAudioIdx, dstBps)}`
+                    const dstBitArg = `${encoderArgsBps(targetCodec, outputAudioIdx, dstBps, encodedChannels(targetCodec, ffstream, channels))}`
                         + `${opusInPlace(ffstream, targetCodec) ? ` -mapping_family:a:${outputAudioIdx} 255` : ''}`;
                     const srcRateStr = srcRateToken(ffstream);
                     // The channels the encoder writes (encodedChannels), as at FORCE CODEC: the log, Expected results and the stamp read the record.
