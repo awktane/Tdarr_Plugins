@@ -48,7 +48,7 @@ const details = () => ({
                 beside the source, where the output never sees them.\n\nNo probe Tdarr runs can see four things every ffmpeg remux loses, so no log line
                 names them: a Matroska track its author disabled comes back enabled, a nested chapter is dropped and a hidden one shown, an ordered edition
                 loses its ordered flag and plays as a plain chapter list, and tags set at several Matroska levels with no level name collapse into one.`,
-    Version: '3.999.154',
+    Version: '3.999.155',
     Tags: 'pre-processing,post-processing,ffmpeg,subtitle only,configurable',
     Inputs: [
         {
@@ -1220,22 +1220,23 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     // ===== END SHARED: mp4 uncopyable streams =====
     // ===== SHARED [audio_clean, stream_ordering, sub_worker, video_clean]: output muxer =====
     // -=-=-= OUTPUT_MUXER_BY_EXT (+ outputMuxerArg, noMuxerSkipLine)  [audio_clean, stream_ordering, sub_worker, video_clean] =-=-=-
-    // These four plugins write back into the source's own extension, and ffmpeg picks the muxer from the extension alone - which is wrong, or impossible,
-    // for some extensions they accept (measured on jellyfin 7.1.4). .m4v and .m4a select the ipod muxer, which refuses HEVC, AV1, E-AC-3 and Opus, even on a
+    // These four plugins write back into the source's own extension, and ffmpeg picks the muxer from the extension alone - which is wrong, or impossible, for
+    // some extensions they accept (measured on jellyfin 7.1.4). .m4v and .m4a select the ipod muxer, which refuses HEVC, AV1, E-AC-3 and Opus, even on a
     // stream copy (exit 234); the mp4 muxer takes all of them into the same filename with identical iTunes tags and cover art, only major_brand moving to
-    // isom. .tp/.trp/.tod and .divx have no muxer by extension at all but are plain MPEG-TS and AVI, and .mk3d is Matroska: -f matroska writes it byte for byte
-    // as the same file named .mkv (measured on jellyfin 8.1.2 under -fflags +bitexact; without it every write draws its own segment UID, .mkv or .mk3d), and
-    // its stereo mode, covers, chapters, tags and flags read back as from the .mkv. A null entry has no -f that serves it: .m2p/.vro/.mod/.evo (-f vob) and
-    // .dat (-f mpeg) take native DVD content but refuse a copied AAC track, so such a file is left for clean_and_remux to remux instead. .m2v is the raw
-    // mpeg2video muxer, which takes only MPEG-2 video (an H.264, HEVC or AV1 write-back fails), and no muxer takes .mpv at all. .rm's muxer exits 0 but writes
-    // every video as an RV20 stream (RV10 for rv10) that no longer decodes - a copy of rv10, rv20 or H.264 and an HEVC encode all decoded 0 frames - so a
-    // write-back would replace the file with one whose picture is gone (an audio-only .ra writes back whole, so it has no row); .rmvb, .ogm, .qt, .3gpp, .wm,
-    // .mpe, .dvr-ms, .ogx and .mpg2 have no muxer by extension (exit 234).
-    // awk-ffmpeg-test's muxmatrix mirrors this table (guarded by selftest_mirrors) and re-measures its rows.
+    // isom. So does .m4b, and .f4v and .ismv, whose own f4v and ismv muxers refuse AV1, AC-3, E-AC-3, Opus and FLAC on a copy and an encode alike, the f4v
+    // muxer HEVC, ALAC and mov_text too: through -f mp4 every one of those reads back from all three (jellyfin 8.1.2, 2026-12-09). .tp/.trp/.tod and .divx
+    // have no muxer by extension at all but are plain MPEG-TS and AVI, and .mk3d is Matroska: -f matroska writes it byte for byte as the same file named .mkv
+    // (measured on jellyfin 8.1.2 under -fflags +bitexact; without it every write draws its own segment UID, .mkv or .mk3d), and its stereo mode, covers,
+    // chapters, tags and flags read back as from the .mkv. A null entry has no -f that serves it: .m2p/.vro/.mod/.evo (-f vob) and .dat (-f mpeg) take native
+    // DVD content but refuse a copied AAC track, so such a file is left for clean_and_remux to remux instead. .m2v is the raw mpeg2video muxer, which takes
+    // only MPEG-2 video (an H.264, HEVC or AV1 write-back fails), and no muxer takes .mpv at all. .rm's muxer exits 0 but writes every video as an RV20
+    // stream (RV10 for rv10) that no longer decodes - a copy of rv10, rv20 or H.264 and an HEVC encode all decoded 0 frames - so a write-back would replace
+    // the file with one whose picture is gone (an audio-only .ra writes back whole, so it has no row); .rmvb, .ogm, .qt, .3gpp, .wm, .mpe, .dvr-ms, .ogx and
+    // .mpg2 have no muxer by extension (exit 234). awk-ffmpeg-test's muxmatrix mirrors this table (guarded by selftest_mirrors) and re-measures its rows.
     const OUTPUT_MUXER_BY_EXT = {
-        m4v: 'mp4', m4a: 'mp4', tp: 'mpegts', trp: 'mpegts', tod: 'mpegts', divx: 'avi', mk3d: 'matroska', m2p: null, vro: null, mod: null,
-        evo: null, dat: null, m2v: null, mpv: null, rm: null, rmvb: null, ogm: null, qt: null, '3gpp': null, wm: null, mpe: null, 'dvr-ms': null,
-        ogx: null, mpg2: null,
+        m4v: 'mp4', m4a: 'mp4', m4b: 'mp4', f4v: 'mp4', ismv: 'mp4', tp: 'mpegts', trp: 'mpegts', tod: 'mpegts', divx: 'avi', mk3d: 'matroska', m2p: null,
+        vro: null, mod: null, evo: null, dat: null, m2v: null, mpv: null, rm: null, rmvb: null, ogm: null, qt: null, '3gpp': null, wm: null, mpe: null,
+        'dvr-ms': null, ogx: null, mpg2: null,
     };
     // The output-side -f a container needs: '' where ffmpeg's own pick by extension is right, null where no muxer can write the extension back at all.
     const outputMuxerArg = (container) => {
@@ -1245,18 +1246,22 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     };
     const noMuxerSkipLine = (container) => `☒A .${container} file has no ffmpeg muxer that can write it back - left untouched; remux it to mkv or mp4 first`
         + ' (clean_and_remux does that, or names any codec neither container stores)\n';
-    // -=-=-= CONTAINER_REFUSES_COPY (+ OGG_HOLDS, containerRefusesCopy, copyRefusedSkipLine)  [audio_clean, stream_ordering, sub_worker, video_clean] =-=-=-
+    // -=-=-= CONTAINER_REFUSES_COPY (+ OGG_HOLDS, MPEG_PS_HOLDS)  [audio_clean, stream_ordering, sub_worker, video_clean] =-=-=-
     // The cells where even a STREAM COPY back into the same container is refused: the muxer has no way to store the codec at all, so it refuses at header
     // write whatever tag the stream carries (measured on jellyfin-ffmpeg 8.1.2, 2026-12-02). Only another tool writes such a
     // file - an AV1 .mov the mp4 muxer wrote, say - and a copy of its video back fails it on every requeue with nothing but ffmpeg's message (exit 234;
     // 255 from .wtv and .mxf). H.264 is no .wtv cell: a .wtv's own H.264 copies back whole, and only an avcC stream from another container is refused.
     // video_clean's CONTAINER_REFUSES_VIDEO holds these cells and more that fail only an ENCODE: avi/asf/wmv write whatever fourcc the stream carries, so an
     // encode with none is refused or reads back as rawvideo while a copy that keeps the source's working tag muxes and reads back fine; and the MPEG-PS/TS AV1
-    // cells cannot be reached by a copy, since a source those muxers cannot carry never probes as av1. awk-ffmpeg-test's muxmatrix mirrors this table too
-    // (WRITEBACK_COPY_REFUSES).
+    // cells cannot be reached by a copy, since a source those muxers cannot carry never probes as av1. The audio cells are AC-4 and MPEG-H 3D audio
+    // (8.1.2, 2026-12-09, copies out of a real AC-4 .mp4, the ATSC 3.0 KDAF.ts and the corpus MPEG-H .mp4): the mp4 muxer (.m4v, .m4a, .m4b, .f4v and .ismv
+    // through -f mp4), Matroska (.mk3d through -f matroska, .mka), 3gp and 3g2 refuse AC-4, which only .mov keeps, and 3gp and 3g2 refuse MPEG-H, which
+    // mp4 and .mov keep. Matroska refuses MPEG-H too, but no Matroska source holds it: its demuxer names no codec id MPEG-H (or AC-4, whose cells
+    // stand as the copy's measured verdict). awk-ffmpeg-test's muxmatrix mirrors this table too (WRITEBACK_COPY_REFUSES).
     const CONTAINER_REFUSES_COPY = {
-        webm: ['hevc', 'h264'], mov: ['av1'], '3gp': ['hevc', 'av1'], '3g2': ['hevc', 'av1'],
-        ogv: ['hevc', 'h264', 'av1'], ogg: ['hevc', 'h264', 'av1'], wtv: ['hevc'], mxf: ['hevc', 'av1'],
+        webm: ['hevc', 'h264'], mov: ['av1'], '3gp': ['hevc', 'av1', 'ac4', 'mpegh_3d_audio'], '3g2': ['hevc', 'av1', 'ac4', 'mpegh_3d_audio'],
+        ogv: ['hevc', 'h264', 'av1'], ogg: ['hevc', 'h264', 'av1'], wtv: ['hevc'], mxf: ['hevc', 'av1'], mp4: ['ac4'], m4v: ['ac4'], m4a: ['ac4'],
+        m4b: ['ac4'], f4v: ['ac4'], ismv: ['ac4'], mkv: ['ac4'], mk3d: ['ac4'], mka: ['ac4'],
     };
     // The .webm and Ogg muxers take only some codecs and refuse every other at header write, a copy included (exit 234): a .webm holds WEBM_HOLDS (unnamed
     // subtitle codec section), and Ogg OGG_HOLDS - Theora and VP8 video, Vorbis, Opus, FLAC and Speex audio, and no subtitle, attachment or data stream.
@@ -1270,21 +1275,28 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     // copied it back failed. awk-ffmpeg-test's webmux and oggmux rows re-measure every cell (webmux:data off an ffmpeg-made tmcd track, oggmux:data off
     // a shipped Skeleton cut), held to both tables by selftest_mirrors (fmtprobe:webm-holds-measured, ogg-holds-measured).
     const OGG_HOLDS = { video: ['theora', 'vp8'], audio: ['vorbis', 'opus', 'flac', 'speex'], subtitle: [], attachment: [], data: [] };
+    // The MPEG-PS muxers .mpg, .mpeg and .vob write through take audio only as MP1, MP2, MP3, DVD or big-endian PCM (a 24-bit DVD PCM copies back whole),
+    // AC-3 and DTS, and no data stream ('Unsupported audio codec', 'Invalid media type data', exit 234): measured on 8.1.2 (2026-12-09) by a copy of AC-4,
+    // AAC, E-AC-3, Opus, FLAC and MPEG-H (refused) and AC-3 and MP3 (kept) into each, and of the data stream of KDAF.mpg, an ATSC 3.0 recording named .mpg,
+    // whose HEVC copies back whole.
+    // Video and subtitles are not judged here. awk-ffmpeg-test's muxmatrix mirrors it (WRITEBACK_MPEG_PS_HOLDS) and holds it to its audio cells.
+    const MPEG_PS_HOLDS = { audio: ['mp1', 'mp2', 'mp3', 'pcm_dvd', 'pcm_s16be', 'ac3', 'dts'], data: [] };
+    // -=-=-= containerRefusesCopy (+ copyRefusedSkipLine)  [audio_clean, stream_ordering, sub_worker, video_clean] =-=-=-
     const containerRefusesCopy = (container, codec) => (Object.prototype.hasOwnProperty.call(CONTAINER_REFUSES_COPY, container)
         ? CONTAINER_REFUSES_COPY[container] : []).includes(codec);
-    // The skip for a copy of `streams` back into `container` when it refuses one of them ('' when it refuses none) - a video codec CONTAINER_REFUSES_COPY
-    // lists, or a codec the container's holds leave out (any stream of a kind it holds none of, named or not: a font ffmpeg maps to no codec, an Ogg
-    // Skeleton track) - tagged with that stream and `tag`, the input that asked for the copy. A .webm's cover is no copy: every write-back plugin leaves
-    // it out there (matroskaCovers; video_clean drops every cover). A file holding a subtitle ffmpeg cannot name is the unnamed-subtitle rule's
-    // (unnamedSubsRefused), whose stop names what else a .webm cannot hold and the routes that keep it, which a remux does not: clean_and_remux refuses
-    // such a subtitle too. A data stream's line says the remux must leave it out: a plain copy into mkv or mp4 refuses a codec-less one too (exit 234),
-    // and clean_and_remux removes it.
+    // The skip for a copy of `streams` back into `container` when it refuses one of them ('' when it refuses none) - a codec CONTAINER_REFUSES_COPY
+    // lists, or a codec the container's holds leave out (any stream of a kind it holds none of, named or not: a font ffmpeg maps to no codec, an
+    // Ogg Skeleton track) - tagged with that stream and `tag`, the input that asked for the copy. A codec COPY_LOSS_TAIL names ends its line as the
+    // copy-loss skip does. A .webm's cover is no copy: every write-back plugin leaves it out there (matroskaCovers; video_clean drops every cover).
+    // A file holding a subtitle ffmpeg cannot name is the unnamed-subtitle rule's (unnamedSubsRefused), whose stop names what else a .webm cannot
+    // hold and the routes that keep it, which a remux does not: clean_and_remux refuses such a subtitle too. A data stream's line says the remux
+    // must leave it out: a plain copy into mkv or mp4 refuses a codec-less one too (exit 234), and clean_and_remux removes it.
     const copyRefusedSkipLine = (container, streams, tag = '') => {
-        const holds = unnamedSubsRefused(container, streams || []).length ? {}
-            : container === 'webm' ? WEBM_HOLDS : ['ogg', 'ogv'].includes(container) ? OGG_HOLDS : {};
+        const holds = unnamedSubsRefused(container, streams || []).length ? {} : container === 'webm' ? WEBM_HOLDS
+            : ['ogg', 'ogv'].includes(container) ? OGG_HOLDS : ['mpg', 'mpeg', 'vob'].includes(container) ? MPEG_PS_HOLDS : {};
         const refused = (s) => {
             const h = holds[codecTypeOf(s)];
-            if (codecTypeOf(s) === 'video' && containerRefusesCopy(container, codecNameOf(s))) return true;
+            if (containerRefusesCopy(container, codecNameOf(s))) return true;
             if (!Array.isArray(h) || (container === 'webm' && isCoverArt(s))) return false;
             return !h.length || (!!codecNameOf(s) && !h.includes(codecNameOf(s)));
         };
@@ -1293,8 +1305,9 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         const kind = { audio: 'audio', subtitle: 'subtitles', attachment: 'attachments', data: 'data streams' }[codecTypeOf(v)] || 'video';
         const what = codecNameOf(v) ? `${codecNameOf(v)} ${kind}` : kind;
         const leave = codecTypeOf(v) === 'data' ? ', leaving the data stream out' : '';
-        return `☒${streamTag(v.index)}${tag} A .${container} file cannot hold ${what}, so even a lossless copy is refused - left untouched;`
-            + ` remux it to mkv or mp4 first${leave} (clean_and_remux does that)\n`;
+        const tail = Object.prototype.hasOwnProperty.call(COPY_LOSS_TAIL, codecNameOf(v)) ? COPY_LOSS_TAIL[codecNameOf(v)]
+            : `remux it to mkv or mp4 first${leave} (clean_and_remux does that)`;
+        return `☒${streamTag(v.index)}${tag} A .${container} file cannot hold ${what}, so even a lossless copy is refused - left untouched; ${tail}\n`;
     };
     // -=-=-= CONTAINER_LOSES_COPY (+ COPY_LOSS_TAIL)  [audio_clean, stream_ordering, sub_worker, video_clean] =-=-=-
     // The cells where a stream copy back into the same container SUCCEEDS and loses the stream: the MPEG-TS muxer has no stream type for the codec in the
@@ -1327,10 +1340,12 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         trp: ['ac4', 'pcm_bluray', 'hdmv_pgs_subtitle', 'hdmv_text_subtitle', 'jpeg2000', 'jpegxs', 'lcevc'],
         tod: ['ac4', 'pcm_bluray', 'hdmv_pgs_subtitle', 'hdmv_text_subtitle', 'jpeg2000', 'jpegxs', 'lcevc'],
     };
-    // How each lost codec's skip line ends: what does keep it and what the user can do, measured the same way (a copy into mkv refuses Blu-ray LPCM, which
-    // clean_and_remux's remux to mkv converts to plain PCM instead - PCM_LOSSLESS_REMAP).
+    // How each lost or refused codec's skip line ends (copyRefusedSkipLine reads it too): what does keep it and what the user can do, measured the same way
+    // (a copy into mkv refuses Blu-ray LPCM, which clean_and_remux's remux to mkv converts to plain PCM instead - PCM_LOSSLESS_REMAP; MPEG-H, see
+    // CONTAINER_REFUSES_COPY).
     const COPY_LOSS_TAIL = {
-        ac4: 'mkv and mp4 refuse it too', pcm_bluray: 'remux it to mkv first - clean_and_remux does that, keeping it as plain PCM',
+        ac4: 'only .mov keeps it', mpegh_3d_audio: 'mp4 keeps it - remux it to mp4 first (clean_and_remux container=mp4 does that)',
+        pcm_bluray: 'remux it to mkv first - clean_and_remux does that, keeping it as plain PCM',
         hdmv_pgs_subtitle: 'mkv and .m2ts keep it - remux it to mkv first (clean_and_remux does that)',
         hdmv_text_subtitle: 'mkv and .m2ts keep it - remux it to mkv first (clean_and_remux does that)',
         cavs: 'a .ts and mkv keep it - remux it to mkv first (clean_and_remux does that)',
@@ -1458,7 +1473,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     const markerPersists = (container) => isMatroskaFamily(container) || isMp4Family(container);
     // ===== END SHARED: marker persistence =====
     // ===== SHARED [audio_clean, clean_and_remux, stream_ordering, sub_worker, video_clean]: stream / language / preset helpers =====
-    // -=-=-= mediaInfoFor [all five] =-=-=-
+    // -=-=-= mediaInfoFor (+ MEDIAINFO_KIND, idAgrees)  [all five] =-=-=-
     // The single join point between the two probes: the mediaInfo track whose StreamOrder equals the ffprobe index; undefined when absent. Deliberately
     // NOT memoised (unlike roleFieldsLower's WeakMap): the scan measures ~20 microseconds per file against a transcode measured in minutes. Bound to THIS
     // file: it joins against the closure's file.mediaInfo, so it - and every helper that reaches it (roleFieldsLower, resolveLang, resolveChannels, ...)
@@ -1470,7 +1485,31 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     // tagged and silences language_fill, and tag_language=strict then writes that string into the container where nothing can repair it (toCanonicalTag
     // passes it through unchanged). Measured on 6 of the corpus's MPEG-TS files; stream_ordering's DURATION_SIGNALS already guards the same way. Do NOT
     // "fix" this by joining on the last component of the two-part form - measured wrong on both a teletext capture and a multi-program mux.
-    const mediaInfoFor = (s) => (file?.mediaInfo?.track || []).find(t => t['@type'] !== 'Menu' && Number(t.StreamOrder) === s.index);
+    // A track MediaInfo gives no StreamOrder at all is joined by its place among the tracks of its kind instead: a multichannel AC-3 or AAC track an
+    // ffmpeg-written AVI stores as WAVEFORMATEXTENSIBLE has none (mediainfo.js 0.2.0 on jellyfin-ffmpeg 8.1.2 files), and its language, held only in
+    // the AVI's IAS tags, read as none. Only where nothing else can be meant: no track carries s's index, the file holds as many tracks of that kind as
+    // ffprobe streams of s's type, every track of the kind that does carry a StreamOrder carries its own stream's index, and every one that does not
+    // carries the id ffprobe gives its stream wherever both number it (idAgrees): mediainfo.js lists a DVD-format .mpg's tracks by stream id where ffprobe
+    // orders them by first packet, so their places alone crossed two audio tracks (8.1.2).
+    const MEDIAINFO_KIND = new Map([['video', 'Video'], ['audio', 'Audio'], ['subtitle', 'Text']]);
+    // Whether MediaInfo's ID for track t names ffprobe's stream x, where both give one: a part of the ID ('189-128', '1502-888') equal to ffprobe's id or
+    // to its low byte, the form an MPEG-PS id takes under its 0x100 start-code prefix (ffprobe 0x1e0, MediaInfo 224).
+    const idAgrees = (t, x) => {
+        const id = Number(x.id);
+        const parts = String(t.ID ?? '').split('-').filter((p) => p !== '').map(Number);
+        return x.id === undefined || !Number.isFinite(id) || !parts.length || parts.some((n) => n === id || n === (id & 0xff));
+    };
+    const mediaInfoFor = (s) => {
+        const tracks = file?.mediaInfo?.track || [];
+        const exact = tracks.find((t) => t['@type'] !== 'Menu' && Number(t.StreamOrder) === s.index);
+        const kind = MEDIAINFO_KIND.get(codecTypeOf(s));
+        if (exact || !kind) return exact;
+        const kin = tracks.filter((t) => t['@type'] === kind);
+        const peers = (file?.ffProbeData?.streams || []).filter((x) => codecTypeOf(x) === codecTypeOf(s));
+        const at = peers.findIndex((x) => x.index === s.index);
+        return at >= 0 && kin.length === peers.length
+            && kin.every((t, i) => (t.StreamOrder === undefined ? idAgrees(t, peers[i]) : Number(t.StreamOrder) === peers[i].index)) ? kin[at] : undefined;
+    };
     // -=-=-= resolveLang [all five] =-=-=-
     // ffprobe tags.language, else mediaInfo Language (files often tag one probe but not the other); '' when neither reports it - callers wanting a
     // placeholder use `resolveLang(s) || 'und'`. mediaInfo's is read through mediaInfoText: a tag of whitespace and control characters (a tab) reads as
@@ -1824,8 +1863,9 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     // alone. clean_and_remux writes only matroska and mp4, so its mux gate counts every unnamed subtitle refused.
     const unnamedSubsRefused = (container, streams) => streams.filter((s) => unnamedSub(s) && !(container === 'nut' && Number(s.codec_tag) > 0));
     // -=-=-= codecIdNote  [all five] =-=-=-
-    // mediaInfo still reads the CodecID ffmpeg cannot map, which tells the user which format such a subtitle is: ' (S_TEXT/USF)', or '' unread.
-    const codecIdNote = (s) => { const id = mediaInfoFor(s)?.CodecID; return id ? ` (${logSafe(id)})` : ''; };
+    // mediaInfo still reads the CodecID ffmpeg cannot map, which tells the user which format such a subtitle is: ' (S_TEXT/USF)', or '' unread. A fourcc's
+    // pad is trimmed ('DST ' reads ' (DST)').
+    const codecIdNote = (s) => { const id = String(mediaInfoFor(s)?.CodecID ?? '').trim(); return id ? ` (${logSafe(id)})` : ''; };
     // -=-=-= WEBM_HOLDS  [all five] =-=-=-
     // The codecs a .webm holds - its muxer refuses any other, and any data stream (exit 234), and drops an attachment - so ffmpeg's routes out of a
     // Matroska file named .webm that holds anything else write a .mkv: written as a .webm, both routes failed (measured on jellyfin-ffmpeg 8.1.2).
@@ -2654,11 +2694,14 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     // the track's cue texts there too (cueTexts, each side's paired by position with its own times, so the text a cut inside a timing line leaves pairs with
     // none), its last cue only the start of the track's - a cut mid-cue keeps that, with U+FFFD where it fell inside a character, and none where it fell among
     // an ass Dialogue line's fields, which timingApart reads as a cue and cueTexts does not - as cue times alone prove no cut (measured on 8.1.2: an untitled
-    // eng track whose 10 cues start where the other's first 10 do read as that one's cut copy, its only copy held back with advice to delete it).
-    const cueTimesFit = (copy, track, all, copyTexts = [], trackTexts = []) => {
+    // eng track whose 10 cues start where the other's first 10 do read as that one's cut copy, its only copy held back with advice to delete it). `inside`
+    // asks for the copy's last cue to hold strictly less of its text than the track's, none included: a cut inside the cue.
+    const cueTimesFit = (copy, track, all, copyTexts = [], trackTexts = [], inside = false) => {
         if (!copy?.length || !track?.length || copy.length > track.length || (all && copy.length !== track.length)) return false;
-        const holds = (c, t, last) => (last && c === undefined)
-            || (typeof c === 'string' && typeof t === 'string' && (last ? t.startsWith(c.replace(/\uFFFD$/, '')) : c === t));
+        const lastHolds = (c, t) => (c === undefined ? !inside || (typeof t === 'string' && t.trim() !== '')
+            : typeof c === 'string' && typeof t === 'string' && t.startsWith(c.replace(/\uFFFD$/, ''))
+                && (!inside || c.replace(/\uFFFD$/, '').trimEnd() !== t.trimEnd()));
+        const holds = (c, t, last) => (last ? lastHolds(c, t) : typeof c === 'string' && typeof t === 'string' && c === t);
         const fits = (order) => {
             const [a, b] = [[copy, copyTexts], [track, trackTexts]].map(([x, t]) => order(x.map(([s, e], i) => [s, e, t[i]])));
             if (!all && !a.every(([, , c], i) => holds(c, b[i][2], i === a.length - 1))) return false;
@@ -2683,16 +2726,20 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     // What a copy holding cues is worth against the subtitle it may have been taken from, both as subtitleRecord reads them - the one rule both plugins
     // hold a sidecar or bundle at a subtitle's name to before it may stand in for the subtitle. { state }: 'whole' when it holds the subtitle's cue texts,
     // tags aside, at any times (untaggedCueKey: its own text, a re-time, or what an mp4 conversion leaves of it), or its cue times with other text
-    // (cueTimesFit: a text edit), or the subtitle has no cue; 'short' (+ last, streamLast) when its cues are the subtitle's first ones by their times
-    // and texts (cueTimesFit) and its last starts more than CUE_SPAN_SLACK_S before the subtitle's - a run that failed partway still finalises its
-    // outputs, and an edit can cut the tail, so neither may take the only copy, and a cue held past the cut leaves the end where it was (cueSpan);
+    // (cueTimesFit: a text edit) - but not one whose last cue alone holds less of its text, which is 'short' - or the subtitle has no cue; 'short'
+    // (+ last, streamLast) when its cues are the subtitle's first ones by their times and texts (cueTimesFit) and its last starts more than
+    // CUE_SPAN_SLACK_S before the subtitle's, or (+ inside) its last cue holds strictly less of its text than the subtitle's cue does, as a cut inside
+    // that cue leaves it (srt: inside its text or its end stamp; ass: among its fields) - a run that failed partway still finalises its outputs, and an
+    // edit can cut the tail, so neither may take the only copy, and a cue held past the cut leaves the end where it was (cueSpan); measured on 8.1.2
+    // (a cut at every byte of a real subtitle's tail), a cut inside the last cue read as a text edit, trusted, or as another subtitle's copy;
     // 'other' when it is none of these: another subtitle's copy a renumbering left at the name, or an edit of both text and timing.
     const copyVerdict = (copy, track) => {
         const times = track.timing?.times;
-        if (!track.span.cues || copy.untagged === track.untagged || cueTimesFit(copy.timing?.times, times, true)) return { state: 'whole' };
-        if (copy.span.last < track.span.last - CUE_SPAN_SLACK_S && cueTimesFit(copy.timing?.times, times, false, copy.texts, track.texts)) {
-            return { state: 'short', last: copy.span.last, streamLast: track.span.last };
-        }
+        if (!track.span.cues || copy.untagged === track.untagged) return { state: 'whole' };
+        const cut = (inside) => cueTimesFit(copy.timing?.times, times, false, copy.texts, track.texts, inside);
+        if (copy.span.last < track.span.last - CUE_SPAN_SLACK_S && cut(false)) return { state: 'short', last: copy.span.last, streamLast: track.span.last };
+        if (cut(true)) return { state: 'short', last: copy.span.last, streamLast: track.span.last, inside: true };
+        if (cueTimesFit(copy.timing?.times, times, true)) return { state: 'whole' };
         return { state: 'other' };
     };
     // -=-=-= readBundleSubtitle  [clean_and_remux, sub_worker] =-=-=-
@@ -2701,9 +2748,10 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     // reads as ending that much short of its stream), and the codec of each font attachment ffmpeg's input listing names ("Stream #0:1:
     // Attachment: ttf", measured on 8.1.2; 8.x appends ", start S" on a stream that starts after 0). { state: 'ok', buf, fonts }, or { state: 'unreadable',
     // opened } when ffmpeg RAN and could not decode it - opened when it got as far as listing the input ("Input #0"), as a bundle does whose subtitle is not
-    // UTF-8 (decode exit 69), and not for a bundle an interrupted export cut short before its cluster data, which never opens: 0 bytes exits 183, a cut inside
-    // the header elements 251 ("File ended prematurely"), a cut at 40 bytes or exactly at the first Cluster 187 ("End of file"; so does the header with no
-    // cluster a run whose OTHER output failed at write_header leaves, on 7.1.4), while a bundle cut inside its cluster data opens with the cues before the cut,
+    // UTF-8 (decode exit 69; past about 19,000 cues its message per cue overflows the output cap, ENOBUFS, read the same once the input is listed), and
+    // not for a bundle an interrupted export cut short before its cluster data, which never opens: 0 bytes exits 183, a cut inside the header elements 251
+    // ("File ended prematurely"), a cut at 40 bytes or exactly at the first Cluster 187 ("End of file"; so does the header with no cluster a run whose OTHER
+    // output failed at write_header leaves, on 7.1.4), while a bundle cut inside its cluster data opens with the cues before the cut,
     // exit 0 (all measured on 8.1.2 bar the write_header case) - or { state: 'unknown' } when it could not be judged (gone, or not a regular file - ffmpeg
     // blocks on a FIFO's -i until the timeout -, no temp dir, a spawn error or timeout, a read-out over the cap), where every caller keeps the answer it had
     // before it could look. Whenever ffmpeg ran, each also carries `start`: the start in seconds ffmpeg read off the bundle, from the input's own "  Duration:
@@ -2719,13 +2767,14 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
             const r = fs.statSync(p).isFile() ? spawnSync(ffmpegPathOf(otherArguments), ['-hide_banner', '-y', '-loglevel', 'info', '-copyts', '-i', p,
                 '-map', '0:s:0', '-c:s', 'ass', '-fs', String(SIDECAR_HASH_MAX + 1), out],
             { encoding: 'utf8', timeout: SIDECAR_SPAWN_TIMEOUT_MS, maxBuffer: SIDECAR_SPAWN_MAX_OUTPUT_BYTES, killSignal: 'SIGKILL' }) : null;
-            const listing = r && !r.error ? String(r.stderr || '').split('\n') : null;
+            const overflow = r?.error?.code === 'ENOBUFS' && /^Input #0/m.test(String(r.stderr || ''));
+            const listing = r && (!r.error || overflow) ? String(r.stderr || '').split('\n') : null;
             // The input's own line, at its two-space indent: a metadata line, at four or more, can hold any text.
             const duration = (listing || []).find((l) => l.startsWith('  Duration: ')) || '';
             const start = listing ? Number((/^ {2}Duration: [^,]*, start: (-?\d+(?:\.\d+)?)/.exec(duration) || [])[1] || 0) : undefined;
             const fonts = (listing || []).filter((l) => l.trimStart().startsWith('Stream #') && l.includes(': Attachment:'))
                 .map((l) => l.split(': Attachment:')[1].trim().split(/[\s,]/)[0]);
-            if (listing && r.status !== 0) res = { state: 'unreadable', opened: /^Input #0/m.test(String(r.stderr || '')), start };
+            if (listing && (overflow || r.status !== 0)) res = { state: 'unreadable', opened: /^Input #0/m.test(String(r.stderr || '')), start };
             else if (listing) {
                 res = fs.statSync(out).size <= SIDECAR_HASH_MAX ? { state: 'ok', buf: fs.readFileSync(out), fonts, start } : { state: 'unknown', start };
             }
@@ -5961,8 +6010,18 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
             if (b && b.sha1) return hashes && bundleInFile(f, hashes.values()) && bundleFontsInFile(f) ? 'its subtitle is in the file' : '';
             return metadataMatchesEmbedded(f, embedded, anyFont, mp4Target) ? 'the file carries a matching subtitle' : '';
         };
+        // A listed sidecar outside only_languages: the import skipped it before weighing what its name gives, so its name may be the only record of a title or
+        // language the track lacks - it stays, said so. The caption sidecar (und, at the captioned video's index) is the import's own, in scope whatever the
+        // list says.
+        const captionAt = primaryVideo(streamList)?.index;
+        const outOfScope = (f) => !!langFilter && !langFilter.has(langMatchKey(f.lang)) && !(f.index === captionAt && langKey(f.lang || 'und') === 'und');
         let deleted = 0; let log = '';
         for (const f of scan.rels.map(parseSidecarRel).filter(Boolean).filter((x) => marked.has(x.rel))) {
+            if (outOfScope(f)) {
+                log += `☒[only_languages=${logSafe(inputs.only_languages)}] Keeping ${logSafe(f.rel)}: ${logSafe(f.lang)} is not in the list, so no`
+                    + ' import weighed what its name gives - add it to the list, or delete the sidecar\n';
+                continue;
+            }
             const why = confirmedWhy(f);
             // A bundle an earlier version imported early (earlyImportOf) is the correctly timed copy of that track's subtitle, and stays, said so.
             const early = !why && f.bundle && hashes ? earlyImportOf(f, [...hashes.keys()]) : null;
@@ -6543,13 +6602,17 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         // places through the file API - read through a read-only mount, whose judge cannot move it aside, or held by the server: this pass reads the captions
         // again and places them over it, the upload replacing the file, so the read is recorded and the removal handed on. Its earlier text is kept beside it
         // first as the judge's move aside keeps it, at prevNameOf's name, unless the read holds the same text (ccKeepEarlier), which is what a sidecar an
-        // earlier pass read on a container that records no read holds after its remux. ccReplacing holds each such field's { name, bytes, text, prev, note }
+        // earlier pass read on a container that records no read holds after its remux. An empty one the mount cannot remove is read over too (`empty`, no
+        // earlier text to keep), and a read finding that field empty is its verdict. ccReplacing holds each such field's { name, bytes, text, prev, empty,
+        // note }
         // for the read. The extract's ask for the import's hidden record is answered as absent instead: the read writes the visible name, and the record stays.
         const ccReplacing = new Map();
         const ccReplaceAt = (name, field, bytes) => {
             if (action === 'extract' && name !== ccNameOf(field)) return null;
-            ccReplacing.set(field, { name, bytes, text: ffmpegText(bytes, 'srt').text, prev: '',
-                note: `☒[embedded_cc=enabled] ${name} holds captions, but ${ccUnbacked} - reading the captions again to replace it\n` });
+            const empty = !bytes.length;
+            const held = empty ? 'is empty, but no read of both caption fields stands behind it' : `holds captions, but ${ccUnbacked}`;
+            ccReplacing.set(field, { name, bytes, text: ffmpegText(bytes, 'srt').text, prev: '', empty,
+                note: `☒[embedded_cc=enabled] ${name} ${held} - reading the captions again to replace it\n` });
             return { replaced: true };
         };
         // The same for a sidecar the server holds, whose text is fetched for it first: one that cannot be fetched is left alone, and the captions with it.
@@ -6636,9 +6699,10 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
             // pass that reads the library file - a classic job's first, and in a Flow every step before any step writes, so each Flow job judges the previous
             // job's read there - takes it for an earlier job's interrupted read and reads the captions again; a later pass takes it as this job's own read,
             // which the pass after a read judges and removes, and a leftover first met there (another plugin wrote the file first) is taken for one too. One
-            // that cannot be removed (a read-only mount) is never read over, as ffmpeg would have to write over a file it cannot replace: on a marker-hostile
-            // container it stands as the verdict, and elsewhere, before field 2 has been read, it is declined - nothing recorded, kept out of the import - and
-            // the captions stay in the video.
+            // that cannot be removed (a read-only mount) is never read over by ffmpeg, which would have to write over a file it cannot replace: on a
+            // marker-hostile container it stands as the verdict; elsewhere, before field 2 has been read, a node placing through the file API reads it over
+            // by upload (ccReplaceAt), as it does one holding text, and any other declines it - nothing recorded, kept out of the import - and the captions
+            // stay in the video.
             const besideText = () => {
                 const twin = ccSpellingsOf(field === 1 ? 2 : 1)[ccSpellingsOf(field).indexOf(name)];
                 try { return !hasNoCues(readTextCapped(libPathOf(twin), SIDECAR_HASH_MAX), 'srt'); } catch (e) { return false; }
@@ -6646,6 +6710,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
             let unlinked = true;
             try { fs.unlinkSync(full); } catch (e) { unlinked = false; }
             if (!unlinked && canRecord && !(finished && ccHas(CC_TOKENS.decoded2))) {
+                if (placeViaApi() && !staleWhy && !ccWithdrawn && !ccNoRead) return ccReplaceAt(name, field, Buffer.alloc(0));
                 return { plan: { job: null, untrusted: true, note: `☒[embedded_cc=enabled] ${name} is empty, but no read of both caption fields stands behind`
                     + ' it, and it could not be removed - leaving it, and the captions in the video\n' } };
             }
@@ -6892,11 +6957,11 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         })();
         response.infoLog += ccPlan.note;
         // ccReadViaApi's beforeUpload for a field it reads over a sidecar (rep, from ccReplacing): its earlier text goes up as rep.prev first, from the read's
-        // own staging directory, unless the read holds the same text or none - '' then, or why it could not be kept.
+        // own staging directory, unless the read holds the same text or none, or the sidecar held none - '' then, or why it could not be kept.
         const ccKeepEarlier = (rep) => (tmp) => {
             let now = null;
             try { now = readTextCapped(tmp, SIDECAR_HASH_MAX); } catch (e) { now = null; }
-            if (now === '' || now === rep.text) return '';
+            if (now === '' || now === rep.text || rep.empty) return '';
             const prev = prevNameOf(rep.name, sha8(rep.text));
             const local = path.join(path.dirname(tmp), 'earlier');
             try { fs.writeFileSync(local, rep.bytes); }
@@ -6911,7 +6976,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         // extraction (each call has its own spawn and budget; the decodes are additive, so this costs what one run reading both would). Returns { placed,
         // empty, failed: { name, why } | null, read }, read holding decoded for a finished field 1 and decoded2 for a finished field 2. A field read over a
         // sidecar (ccReplacing) is placed at that sidecar's name, its earlier text kept first (ccKeepEarlier); one that reads empty there fails, as the
-        // upload writes nothing and the text left at the name is not this video's read.
+        // upload writes nothing and the text left at the name is not this video's read - over an empty sidecar it is that field's empty read.
         const ccReadViaApi = (fields) => {
             const res = { placed: [], empty: [], failed: null, read: [] };
             for (const f of fields) {
@@ -6920,7 +6985,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
                 const got = placeSidecars([{ name, dest: rep ? serverDestFor(name) : ccDestOf(f), args: ccLavfiArgs(f - 1, ccVideo.index),
                     beforeUpload: rep && ccKeepEarlier(rep) }]);
                 if (got.placed.has(name)) res.placed.push(name);
-                else if (got.empty.has(name) && !rep) res.empty.push(name);
+                else if (got.empty.has(name) && (!rep || rep.empty)) res.empty.push(name);
                 else {
                     res.failed = { name, why: rep && got.empty.has(name) ? 'this video\'s read of that caption field holds no text, so the text it holds is'
                         + ' not this video\'s captions - delete it and requeue' : got.failed.get(name) || 'it was not placed' };
@@ -6943,9 +7008,10 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
             const repOf = (n) => [...ccReplacing.values()].find((r) => r.name === n);
             return [
                 ...res.placed.map((n) => `${repOf(n)?.note || ''}${ccReadLine(ccVideo.index, n)}${!repOf(n) ? '' : `☑[embedded_cc=enabled] Replaced ${n}${
-                    repOf(n).prev ? ` - its earlier text is kept beside it as ${repOf(n).prev}` : ', which held the same text'}\n`}`),
-                ...(ccApiBothEmpty(res) ? [] : res.empty.map((n) => `☑${streamTag(ccVideo.index)}[embedded_cc=enabled] Caption field ${n === ccName2 ? 2 : 1}`
-                    + ` carries no caption text - nothing written to ${n}\n`)),
+                    repOf(n).prev ? ` - its earlier text is kept beside it as ${repOf(n).prev}` : repOf(n).empty ? ', which held no text'
+                        : ', which held the same text'}\n`}`),
+                ...res.empty.map((n) => `${repOf(n)?.note || ''}${ccApiBothEmpty(res) ? '' : `☑${streamTag(ccVideo.index)}[embedded_cc=enabled] Caption field ${
+                    n === ccName2 ? 2 : 1} carries no caption text - nothing written to ${n}\n`}`),
                 ...(res.failed ? [`${repOf(res.failed.name)?.note || ''}☒${streamTag(ccVideo.index)}[embedded_cc=enabled] Could not place`
                     + ` ${res.failed.name} in the library - ${res.failed.why}${failTail}\n`] : []),
             ].join('');
@@ -7435,8 +7501,9 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
                 const holdShort = (shown, verdict) => {
                     held += 1; shortRels.add(shown);
                     response.infoLog += `☒${streamTag(s.index)}[remove_source=true] ${shown} already on disk has its last cue at`
-                        + ` ${verdict.last.toFixed(2)} s but this subtitle's is at ${verdict.streamLast.toFixed(2)} s - a run that failed partway, or an`
-                        + ' edit that cut the end, so it cannot be trusted with the only copy; keeping the embedded subtitle - delete it, or move it out of'
+                        + ` ${verdict.last.toFixed(2)} s ${verdict.inside ? 'and stops partway through this subtitle\'s cue there'
+                            : `but this subtitle's is at ${verdict.streamLast.toFixed(2)} s`} - a run that failed partway, or an edit that cut the end,`
+                        + ' so it cannot be trusted with the only copy; keeping the embedded subtitle - delete it, or move it out of'
                         + ' the library if the cut is your own edit, and requeue to extract the whole subtitle\n';
                 };
                 // A stream ahead of this one that an earlier cycle stripped moves it up, leaving that cycle's copy of it under its old index: a file whose name
@@ -8299,12 +8366,18 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         // plain 'English' twin, which took the SDH flag; after a reorder, a sidecar whose title neither twin carries took its stale index, now the twin. A
         // sidecar renamed to read as its twin - its whole name, or its language and flags under a title that gives none of them ('Alt' renamed from
         // '.forced' to plain beside a plain 'Main') - is read as the twin's: the first changes nothing, the second retitles the twin.
+        // A name giving the sdh role, by its token or by its title alone ('English SDH', as extract names a track only its title marks), agrees in the role
+        // tier only with a track showing that role, by a flag or a title, as remove_sub_sdh reads it (isSdh): read by its flags alone, the title-only name
+        // agreed with the plain twin moved into its index, never moved, retitled that twin 'English SDH', and remove_sub_sdh=all took it too; picked by its
+        // stale index after both twins were retitled and reordered, it retitled the plain twin so (measured).
+        const sdhName = (m) => nameRoles(m).includes('sdh');
+        const roleAgrees = (s, m) => retuneFor(s, [m], m.title).role && (!sdhName(m) || isSdh(s));
         const embeddedAt = (f, by = f.members) => {
             const holding = holdingOf(f);
             if (!holding) return null;
             const pick = (list) => list.find((s) => by.some((m) => m.index === s.index)) || list[0];
-            const agreeing = (part) => pick(holding.filter((s) => by.some((m) => retuneFor(s, [m], m.title)[part])));
-            return (agreeing('same') || agreeing('role')
+            const agreeing = (test) => pick(holding.filter((s) => by.some((m) => test(s, m))));
+            return (agreeing((s, m) => retuneFor(s, [m], m.title).same) || agreeing(roleAgrees)
                 || pick(holding.filter((s) => by.some((m) => nameTextOf(m.title) && metaMatchesStream(s, m, false)))) || pick(holding))?.index ?? null;
         };
         // Where a group's text is already in the file, each member speaks for the track it names, as an apart group goes in as one track per member
@@ -8336,13 +8409,8 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
                 if (current) at.set(m, at.get(current));
             }
             const holding = holdingOf(f) || [];
-            const sdhName = (m) => nameRoles(m).includes('sdh');
-            // A name giving the sdh role, by its token or by its title alone ('English SDH', as extract names a track only its title marks), agrees only
-            // with a track showing that role, by a flag or a title, as remove_sub_sdh reads it (isSdh): read by its flags alone, the title-only name agreed
-            // with the plain twin moved into its index, never moved, retitled that twin 'English SDH', and remove_sub_sdh=all took it too (measured).
-            const agrees = (s, m) => retuneFor(s, [m], m.title).role && (!sdhName(m) || isSdh(s));
             // Agrees and has no role flag the name does not give, so a role the track's title gives does not hide a different twin.
-            const strictly = (s, m) => !!s && agrees(s, m) && DISPOSITIONS.every((d) => !d.flags.some((fl) => s.disposition?.[fl] === 1)
+            const strictly = (s, m) => !!s && roleAgrees(s, m) && DISPOSITIONS.every((d) => !d.flags.some((fl) => s.disposition?.[fl] === 1)
                 || nameRoles(m).includes(d.token));
             const own = (m) => holding.find((s) => s.index === m.index);
             const gone = (m) => !own(m);
@@ -8352,7 +8420,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
                 for (let grew = true; grew;) {
                     grew = false;
                     for (const m of members) {
-                        if (set.has(m) || !own(m) || strictly(own(m), m) || ![...set].some((x) => agrees(own(m), x))) continue;
+                        if (set.has(m) || !own(m) || strictly(own(m), m) || ![...set].some((x) => roleAgrees(own(m), x))) continue;
                         set.add(m); grew = true;
                     }
                 }
@@ -8365,7 +8433,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
             // plain twin flagged SDH, then removed by remove_sub_sdh=all). `moved` is every move, which the re-map, the fold and the shows read.
             const moved = movedFrom(f.members.filter(gone));
             const movedIdx = movedFrom(f.members.filter((m) => gone(m) && m.index !== null));
-            const left = (m) => (sdhName(m) ? moved : movedIdx).has(m) && !holding.some((s) => agrees(s, m));
+            const left = (m) => (sdhName(m) ? moved : movedIdx).has(m) && !holding.some((s) => roleAgrees(s, m));
             // Of the holders that strictly agree, the one embeddedAt picked by its title: the first alone gave a plain 'English' name a same-text twin
             // titled 'English Alt' whose own sidecar was gone, and retitled it.
             for (const m of moved) {
@@ -8392,7 +8460,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
             const freedBy = (drop) => {
                 const ms = f.members.filter((m) => !drop.includes(m));
                 const mv = movedFrom(ms.filter(gone), ms); const mvi = movedFrom(ms.filter((m) => gone(m) && m.index !== null), ms);
-                const leftW = (m) => (sdhName(m) ? mv : mvi).has(m) && !holding.some((s) => agrees(s, m));
+                const leftW = (m) => (sdhName(m) ? mv : mvi).has(m) && !holding.some((s) => roleAgrees(s, m));
                 const voicedW = ms.some((m) => !leftW(m));
                 return new Set(ms.filter((m) => unheard.has(m) && (!leftW(m) || !voicedW)));
             };
@@ -8504,11 +8572,11 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
                 rest: holders.filter((s) => !tos.includes(s)).map((s) => s.index) }
                 : freed ? { next: [], each: [], later: [] } : null;
             // What the deletion and the marker below weigh each member by (unapplied): `kept`, the members whose own names give what the track lacks;
-            // `quiet`, those of them the track does not take its name from (unspokenLine), in either mode.
+            // `quiet`, those of them the track does not take its name from (unspokenLine), in either mode; `named`, those whose title or language it lacks.
             Object.assign(f, { said, wantTitle, land });
             const kept = f.members.map((m) => [m, unapplied(f, m, holders)]).filter(([, u]) => isUnapplied(u));
             const quiet = kept.filter(([m]) => !said.includes(m));
-            Object.assign(f, { kept: kept.map(([m]) => m), quiet: quiet.map(([m]) => m) });
+            Object.assign(f, { kept: kept.map(([m]) => m), quiet: quiet.map(([m]) => m), named: kept.filter(([, u]) => u.title || u.lang).map(([m]) => m) });
             if (metadataMode === 'sidecar') for (const [m, u] of quiet) response.infoLog += unspokenLine(at, m.rel, u, said.map((x) => x.rel), land);
             if (same) continue;
             const named = [logSafe(nameLang), wantTitle === null ? '' : logSafe(wantTitle), ...nameDisp].filter(Boolean).join(' ');
@@ -8673,9 +8741,11 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         }, (f, cut) => {
             refusedText += 1;
             const n = f.members.length; const it = plural(n, 'it', 'them'); const its = plural(n, 'its', 'their');
+            const from = `the subtitle ${plural(n, 'it was', 'they were')} extracted from, still in the file,`;
             response.infoLog += `☒${streamTag(cut.index)} Not importing ${f.members.map((m) => logSafe(m.rel)).join(', ')} - ${its} last cue is at`
-                + ` ${cut.last.toFixed(2)} s but the subtitle ${plural(n, 'it was', 'they were')} extracted from, still in the file, has its last at`
-                + ` ${cut.streamLast.toFixed(2)} s: an extract cut short, or an edit that cut the end; delete ${it}, or give ${it} a title of ${its} own if the`
+                + ` ${cut.last.toFixed(2)} s ${cut.inside ? `and stops partway through the cue ${from} has there`
+                    : `but ${from} has its last at ${cut.streamLast.toFixed(2)} s`}: an extract cut short,`
+                + ` or an edit that cut the end; delete ${it}, or give ${it} a title of ${its} own if the`
                 + ' cut is your own edit\n';
         });
         // A sidecar ffmpeg cannot read whole (sidecarContent's unreadable) is never muxed. Not UTF-8: the track would hold only the cues ffmpeg could
@@ -8770,10 +8840,11 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         // Such a sidecar a marker already lists - written by an earlier pass, before the quiet name was there or by an earlier version - is deleted by the
         // next accepted job's post-processing however this pass keeps it (measured: the keep line said, then the sidecar deleted, and the quiet name retagged
         // the track the job after). So under remove_source=true the marker is rewritten without it, one lossless remux if nothing else is written. So is a
-        // member kept for its own name (offMarker: a quiet one, and under 'embedded' the one the track takes its name from, a lone sidecar included), the
-        // only record of what its name gives: post-processing weighs a role alone, and deleted an earlier name whose title was its only difference, and a
-        // lone sidecar an earlier version listed whose title or language the track lacks, right after the pass said it stays (measured).
-        const offMarker = new Set(alreadyInFile.flatMap((f) => f.kept).map((m) => m.rel));
+        // member kept for its own title or language (offMarker: a quiet one, and under 'embedded' the one the track takes its name from, a lone sidecar
+        // included), the only record of them: post-processing deleted an earlier name whose title was its only difference, and a lone sidecar an earlier
+        // version listed whose title or language the track lacks, right after the pass said it stays (measured). One kept for a role alone stays listed:
+        // post-processing weighs a role itself (deletionLoss) and keeps it, so taking it off would cost the remux for nothing.
+        const offMarker = new Set(alreadyInFile.flatMap((f) => [...f.quiet, ...f.named]).map((m) => m.rel));
         const unlist = removeSource ? [...new Set([...heldBack, ...offMarker])].filter((rel) => importedSet.has(rel)) : [];
         // Is there anything to write to the FILE at all: a sidecar to mux, a metadata retune, a dedup drop, or a marker to rewrite. One closure, because the
         // two cleanup shortcuts below must be its EXACT negation, the mux branch its plain form, and the caption hold asks it again once it has taken its

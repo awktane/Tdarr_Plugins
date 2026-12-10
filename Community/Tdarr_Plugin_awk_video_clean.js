@@ -17,7 +17,7 @@ const details = () => ({
                      -No probe Tdarr runs can see four things every ffmpeg remux loses, so no log line names them: a Matroska track its author disabled
                      comes back enabled, a nested chapter is dropped and a hidden one shown, an ordered edition loses its ordered flag and plays as a plain
                      chapter list, and tags set at several Matroska levels with no level name collapse into one.\n\n`,
-    Version: '3.999.130',
+    Version: '3.999.131',
     Tags: 'pre-processing,ffmpeg,video only,hevc,h265,h264,av1,configurable',
     Inputs: [
         {
@@ -1108,22 +1108,23 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     // ===== END SHARED: mp4 uncopyable streams =====
     // ===== SHARED [audio_clean, stream_ordering, sub_worker, video_clean]: output muxer =====
     // -=-=-= OUTPUT_MUXER_BY_EXT (+ outputMuxerArg, noMuxerSkipLine)  [audio_clean, stream_ordering, sub_worker, video_clean] =-=-=-
-    // These four plugins write back into the source's own extension, and ffmpeg picks the muxer from the extension alone - which is wrong, or impossible,
-    // for some extensions they accept (measured on jellyfin 7.1.4). .m4v and .m4a select the ipod muxer, which refuses HEVC, AV1, E-AC-3 and Opus, even on a
+    // These four plugins write back into the source's own extension, and ffmpeg picks the muxer from the extension alone - which is wrong, or impossible, for
+    // some extensions they accept (measured on jellyfin 7.1.4). .m4v and .m4a select the ipod muxer, which refuses HEVC, AV1, E-AC-3 and Opus, even on a
     // stream copy (exit 234); the mp4 muxer takes all of them into the same filename with identical iTunes tags and cover art, only major_brand moving to
-    // isom. .tp/.trp/.tod and .divx have no muxer by extension at all but are plain MPEG-TS and AVI, and .mk3d is Matroska: -f matroska writes it byte for byte
-    // as the same file named .mkv (measured on jellyfin 8.1.2 under -fflags +bitexact; without it every write draws its own segment UID, .mkv or .mk3d), and
-    // its stereo mode, covers, chapters, tags and flags read back as from the .mkv. A null entry has no -f that serves it: .m2p/.vro/.mod/.evo (-f vob) and
-    // .dat (-f mpeg) take native DVD content but refuse a copied AAC track, so such a file is left for clean_and_remux to remux instead. .m2v is the raw
-    // mpeg2video muxer, which takes only MPEG-2 video (an H.264, HEVC or AV1 write-back fails), and no muxer takes .mpv at all. .rm's muxer exits 0 but writes
-    // every video as an RV20 stream (RV10 for rv10) that no longer decodes - a copy of rv10, rv20 or H.264 and an HEVC encode all decoded 0 frames - so a
-    // write-back would replace the file with one whose picture is gone (an audio-only .ra writes back whole, so it has no row); .rmvb, .ogm, .qt, .3gpp, .wm,
-    // .mpe, .dvr-ms, .ogx and .mpg2 have no muxer by extension (exit 234).
-    // awk-ffmpeg-test's muxmatrix mirrors this table (guarded by selftest_mirrors) and re-measures its rows.
+    // isom. So does .m4b, and .f4v and .ismv, whose own f4v and ismv muxers refuse AV1, AC-3, E-AC-3, Opus and FLAC on a copy and an encode alike, the f4v
+    // muxer HEVC, ALAC and mov_text too: through -f mp4 every one of those reads back from all three (jellyfin 8.1.2, 2026-12-09). .tp/.trp/.tod and .divx
+    // have no muxer by extension at all but are plain MPEG-TS and AVI, and .mk3d is Matroska: -f matroska writes it byte for byte as the same file named .mkv
+    // (measured on jellyfin 8.1.2 under -fflags +bitexact; without it every write draws its own segment UID, .mkv or .mk3d), and its stereo mode, covers,
+    // chapters, tags and flags read back as from the .mkv. A null entry has no -f that serves it: .m2p/.vro/.mod/.evo (-f vob) and .dat (-f mpeg) take native
+    // DVD content but refuse a copied AAC track, so such a file is left for clean_and_remux to remux instead. .m2v is the raw mpeg2video muxer, which takes
+    // only MPEG-2 video (an H.264, HEVC or AV1 write-back fails), and no muxer takes .mpv at all. .rm's muxer exits 0 but writes every video as an RV20
+    // stream (RV10 for rv10) that no longer decodes - a copy of rv10, rv20 or H.264 and an HEVC encode all decoded 0 frames - so a write-back would replace
+    // the file with one whose picture is gone (an audio-only .ra writes back whole, so it has no row); .rmvb, .ogm, .qt, .3gpp, .wm, .mpe, .dvr-ms, .ogx and
+    // .mpg2 have no muxer by extension (exit 234). awk-ffmpeg-test's muxmatrix mirrors this table (guarded by selftest_mirrors) and re-measures its rows.
     const OUTPUT_MUXER_BY_EXT = {
-        m4v: 'mp4', m4a: 'mp4', tp: 'mpegts', trp: 'mpegts', tod: 'mpegts', divx: 'avi', mk3d: 'matroska', m2p: null, vro: null, mod: null,
-        evo: null, dat: null, m2v: null, mpv: null, rm: null, rmvb: null, ogm: null, qt: null, '3gpp': null, wm: null, mpe: null, 'dvr-ms': null,
-        ogx: null, mpg2: null,
+        m4v: 'mp4', m4a: 'mp4', m4b: 'mp4', f4v: 'mp4', ismv: 'mp4', tp: 'mpegts', trp: 'mpegts', tod: 'mpegts', divx: 'avi', mk3d: 'matroska', m2p: null,
+        vro: null, mod: null, evo: null, dat: null, m2v: null, mpv: null, rm: null, rmvb: null, ogm: null, qt: null, '3gpp': null, wm: null, mpe: null,
+        'dvr-ms': null, ogx: null, mpg2: null,
     };
     // The output-side -f a container needs: '' where ffmpeg's own pick by extension is right, null where no muxer can write the extension back at all.
     const outputMuxerArg = (container) => {
@@ -1133,18 +1134,22 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     };
     const noMuxerSkipLine = (container) => `☒A .${container} file has no ffmpeg muxer that can write it back - left untouched; remux it to mkv or mp4 first`
         + ' (clean_and_remux does that, or names any codec neither container stores)\n';
-    // -=-=-= CONTAINER_REFUSES_COPY (+ OGG_HOLDS, containerRefusesCopy, copyRefusedSkipLine)  [audio_clean, stream_ordering, sub_worker, video_clean] =-=-=-
+    // -=-=-= CONTAINER_REFUSES_COPY (+ OGG_HOLDS, MPEG_PS_HOLDS)  [audio_clean, stream_ordering, sub_worker, video_clean] =-=-=-
     // The cells where even a STREAM COPY back into the same container is refused: the muxer has no way to store the codec at all, so it refuses at header
     // write whatever tag the stream carries (measured on jellyfin-ffmpeg 8.1.2, 2026-12-02). Only another tool writes such a
     // file - an AV1 .mov the mp4 muxer wrote, say - and a copy of its video back fails it on every requeue with nothing but ffmpeg's message (exit 234;
     // 255 from .wtv and .mxf). H.264 is no .wtv cell: a .wtv's own H.264 copies back whole, and only an avcC stream from another container is refused.
     // video_clean's CONTAINER_REFUSES_VIDEO holds these cells and more that fail only an ENCODE: avi/asf/wmv write whatever fourcc the stream carries, so an
     // encode with none is refused or reads back as rawvideo while a copy that keeps the source's working tag muxes and reads back fine; and the MPEG-PS/TS AV1
-    // cells cannot be reached by a copy, since a source those muxers cannot carry never probes as av1. awk-ffmpeg-test's muxmatrix mirrors this table too
-    // (WRITEBACK_COPY_REFUSES).
+    // cells cannot be reached by a copy, since a source those muxers cannot carry never probes as av1. The audio cells are AC-4 and MPEG-H 3D audio
+    // (8.1.2, 2026-12-09, copies out of a real AC-4 .mp4, the ATSC 3.0 KDAF.ts and the corpus MPEG-H .mp4): the mp4 muxer (.m4v, .m4a, .m4b, .f4v and .ismv
+    // through -f mp4), Matroska (.mk3d through -f matroska, .mka), 3gp and 3g2 refuse AC-4, which only .mov keeps, and 3gp and 3g2 refuse MPEG-H, which
+    // mp4 and .mov keep. Matroska refuses MPEG-H too, but no Matroska source holds it: its demuxer names no codec id MPEG-H (or AC-4, whose cells
+    // stand as the copy's measured verdict). awk-ffmpeg-test's muxmatrix mirrors this table too (WRITEBACK_COPY_REFUSES).
     const CONTAINER_REFUSES_COPY = {
-        webm: ['hevc', 'h264'], mov: ['av1'], '3gp': ['hevc', 'av1'], '3g2': ['hevc', 'av1'],
-        ogv: ['hevc', 'h264', 'av1'], ogg: ['hevc', 'h264', 'av1'], wtv: ['hevc'], mxf: ['hevc', 'av1'],
+        webm: ['hevc', 'h264'], mov: ['av1'], '3gp': ['hevc', 'av1', 'ac4', 'mpegh_3d_audio'], '3g2': ['hevc', 'av1', 'ac4', 'mpegh_3d_audio'],
+        ogv: ['hevc', 'h264', 'av1'], ogg: ['hevc', 'h264', 'av1'], wtv: ['hevc'], mxf: ['hevc', 'av1'], mp4: ['ac4'], m4v: ['ac4'], m4a: ['ac4'],
+        m4b: ['ac4'], f4v: ['ac4'], ismv: ['ac4'], mkv: ['ac4'], mk3d: ['ac4'], mka: ['ac4'],
     };
     // The .webm and Ogg muxers take only some codecs and refuse every other at header write, a copy included (exit 234): a .webm holds WEBM_HOLDS (unnamed
     // subtitle codec section), and Ogg OGG_HOLDS - Theora and VP8 video, Vorbis, Opus, FLAC and Speex audio, and no subtitle, attachment or data stream.
@@ -1158,21 +1163,28 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     // copied it back failed. awk-ffmpeg-test's webmux and oggmux rows re-measure every cell (webmux:data off an ffmpeg-made tmcd track, oggmux:data off
     // a shipped Skeleton cut), held to both tables by selftest_mirrors (fmtprobe:webm-holds-measured, ogg-holds-measured).
     const OGG_HOLDS = { video: ['theora', 'vp8'], audio: ['vorbis', 'opus', 'flac', 'speex'], subtitle: [], attachment: [], data: [] };
+    // The MPEG-PS muxers .mpg, .mpeg and .vob write through take audio only as MP1, MP2, MP3, DVD or big-endian PCM (a 24-bit DVD PCM copies back whole),
+    // AC-3 and DTS, and no data stream ('Unsupported audio codec', 'Invalid media type data', exit 234): measured on 8.1.2 (2026-12-09) by a copy of AC-4,
+    // AAC, E-AC-3, Opus, FLAC and MPEG-H (refused) and AC-3 and MP3 (kept) into each, and of the data stream of KDAF.mpg, an ATSC 3.0 recording named .mpg,
+    // whose HEVC copies back whole.
+    // Video and subtitles are not judged here. awk-ffmpeg-test's muxmatrix mirrors it (WRITEBACK_MPEG_PS_HOLDS) and holds it to its audio cells.
+    const MPEG_PS_HOLDS = { audio: ['mp1', 'mp2', 'mp3', 'pcm_dvd', 'pcm_s16be', 'ac3', 'dts'], data: [] };
+    // -=-=-= containerRefusesCopy (+ copyRefusedSkipLine)  [audio_clean, stream_ordering, sub_worker, video_clean] =-=-=-
     const containerRefusesCopy = (container, codec) => (Object.prototype.hasOwnProperty.call(CONTAINER_REFUSES_COPY, container)
         ? CONTAINER_REFUSES_COPY[container] : []).includes(codec);
-    // The skip for a copy of `streams` back into `container` when it refuses one of them ('' when it refuses none) - a video codec CONTAINER_REFUSES_COPY
-    // lists, or a codec the container's holds leave out (any stream of a kind it holds none of, named or not: a font ffmpeg maps to no codec, an Ogg
-    // Skeleton track) - tagged with that stream and `tag`, the input that asked for the copy. A .webm's cover is no copy: every write-back plugin leaves
-    // it out there (matroskaCovers; video_clean drops every cover). A file holding a subtitle ffmpeg cannot name is the unnamed-subtitle rule's
-    // (unnamedSubsRefused), whose stop names what else a .webm cannot hold and the routes that keep it, which a remux does not: clean_and_remux refuses
-    // such a subtitle too. A data stream's line says the remux must leave it out: a plain copy into mkv or mp4 refuses a codec-less one too (exit 234),
-    // and clean_and_remux removes it.
+    // The skip for a copy of `streams` back into `container` when it refuses one of them ('' when it refuses none) - a codec CONTAINER_REFUSES_COPY
+    // lists, or a codec the container's holds leave out (any stream of a kind it holds none of, named or not: a font ffmpeg maps to no codec, an
+    // Ogg Skeleton track) - tagged with that stream and `tag`, the input that asked for the copy. A codec COPY_LOSS_TAIL names ends its line as the
+    // copy-loss skip does. A .webm's cover is no copy: every write-back plugin leaves it out there (matroskaCovers; video_clean drops every cover).
+    // A file holding a subtitle ffmpeg cannot name is the unnamed-subtitle rule's (unnamedSubsRefused), whose stop names what else a .webm cannot
+    // hold and the routes that keep it, which a remux does not: clean_and_remux refuses such a subtitle too. A data stream's line says the remux
+    // must leave it out: a plain copy into mkv or mp4 refuses a codec-less one too (exit 234), and clean_and_remux removes it.
     const copyRefusedSkipLine = (container, streams, tag = '') => {
-        const holds = unnamedSubsRefused(container, streams || []).length ? {}
-            : container === 'webm' ? WEBM_HOLDS : ['ogg', 'ogv'].includes(container) ? OGG_HOLDS : {};
+        const holds = unnamedSubsRefused(container, streams || []).length ? {} : container === 'webm' ? WEBM_HOLDS
+            : ['ogg', 'ogv'].includes(container) ? OGG_HOLDS : ['mpg', 'mpeg', 'vob'].includes(container) ? MPEG_PS_HOLDS : {};
         const refused = (s) => {
             const h = holds[codecTypeOf(s)];
-            if (codecTypeOf(s) === 'video' && containerRefusesCopy(container, codecNameOf(s))) return true;
+            if (containerRefusesCopy(container, codecNameOf(s))) return true;
             if (!Array.isArray(h) || (container === 'webm' && isCoverArt(s))) return false;
             return !h.length || (!!codecNameOf(s) && !h.includes(codecNameOf(s)));
         };
@@ -1181,8 +1193,9 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         const kind = { audio: 'audio', subtitle: 'subtitles', attachment: 'attachments', data: 'data streams' }[codecTypeOf(v)] || 'video';
         const what = codecNameOf(v) ? `${codecNameOf(v)} ${kind}` : kind;
         const leave = codecTypeOf(v) === 'data' ? ', leaving the data stream out' : '';
-        return `☒${streamTag(v.index)}${tag} A .${container} file cannot hold ${what}, so even a lossless copy is refused - left untouched;`
-            + ` remux it to mkv or mp4 first${leave} (clean_and_remux does that)\n`;
+        const tail = Object.prototype.hasOwnProperty.call(COPY_LOSS_TAIL, codecNameOf(v)) ? COPY_LOSS_TAIL[codecNameOf(v)]
+            : `remux it to mkv or mp4 first${leave} (clean_and_remux does that)`;
+        return `☒${streamTag(v.index)}${tag} A .${container} file cannot hold ${what}, so even a lossless copy is refused - left untouched; ${tail}\n`;
     };
     // -=-=-= CONTAINER_LOSES_COPY (+ COPY_LOSS_TAIL)  [audio_clean, stream_ordering, sub_worker, video_clean] =-=-=-
     // The cells where a stream copy back into the same container SUCCEEDS and loses the stream: the MPEG-TS muxer has no stream type for the codec in the
@@ -1215,10 +1228,12 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         trp: ['ac4', 'pcm_bluray', 'hdmv_pgs_subtitle', 'hdmv_text_subtitle', 'jpeg2000', 'jpegxs', 'lcevc'],
         tod: ['ac4', 'pcm_bluray', 'hdmv_pgs_subtitle', 'hdmv_text_subtitle', 'jpeg2000', 'jpegxs', 'lcevc'],
     };
-    // How each lost codec's skip line ends: what does keep it and what the user can do, measured the same way (a copy into mkv refuses Blu-ray LPCM, which
-    // clean_and_remux's remux to mkv converts to plain PCM instead - PCM_LOSSLESS_REMAP).
+    // How each lost or refused codec's skip line ends (copyRefusedSkipLine reads it too): what does keep it and what the user can do, measured the same way
+    // (a copy into mkv refuses Blu-ray LPCM, which clean_and_remux's remux to mkv converts to plain PCM instead - PCM_LOSSLESS_REMAP; MPEG-H, see
+    // CONTAINER_REFUSES_COPY).
     const COPY_LOSS_TAIL = {
-        ac4: 'mkv and mp4 refuse it too', pcm_bluray: 'remux it to mkv first - clean_and_remux does that, keeping it as plain PCM',
+        ac4: 'only .mov keeps it', mpegh_3d_audio: 'mp4 keeps it - remux it to mp4 first (clean_and_remux container=mp4 does that)',
+        pcm_bluray: 'remux it to mkv first - clean_and_remux does that, keeping it as plain PCM',
         hdmv_pgs_subtitle: 'mkv and .m2ts keep it - remux it to mkv first (clean_and_remux does that)',
         hdmv_text_subtitle: 'mkv and .m2ts keep it - remux it to mkv first (clean_and_remux does that)',
         cavs: 'a .ts and mkv keep it - remux it to mkv first (clean_and_remux does that)',
@@ -1346,7 +1361,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     const markerPersists = (container) => isMatroskaFamily(container) || isMp4Family(container);
     // ===== END SHARED: marker persistence =====
     // ===== SHARED [audio_clean, clean_and_remux, stream_ordering, sub_worker, video_clean]: stream / language / preset helpers =====
-    // -=-=-= mediaInfoFor [all five] =-=-=-
+    // -=-=-= mediaInfoFor (+ MEDIAINFO_KIND, idAgrees)  [all five] =-=-=-
     // The single join point between the two probes: the mediaInfo track whose StreamOrder equals the ffprobe index; undefined when absent. Deliberately
     // NOT memoised (unlike roleFieldsLower's WeakMap): the scan measures ~20 microseconds per file against a transcode measured in minutes. Bound to THIS
     // file: it joins against the closure's file.mediaInfo, so it - and every helper that reaches it (roleFieldsLower, resolveLang, resolveChannels, ...)
@@ -1358,7 +1373,31 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     // tagged and silences language_fill, and tag_language=strict then writes that string into the container where nothing can repair it (toCanonicalTag
     // passes it through unchanged). Measured on 6 of the corpus's MPEG-TS files; stream_ordering's DURATION_SIGNALS already guards the same way. Do NOT
     // "fix" this by joining on the last component of the two-part form - measured wrong on both a teletext capture and a multi-program mux.
-    const mediaInfoFor = (s) => (file?.mediaInfo?.track || []).find(t => t['@type'] !== 'Menu' && Number(t.StreamOrder) === s.index);
+    // A track MediaInfo gives no StreamOrder at all is joined by its place among the tracks of its kind instead: a multichannel AC-3 or AAC track an
+    // ffmpeg-written AVI stores as WAVEFORMATEXTENSIBLE has none (mediainfo.js 0.2.0 on jellyfin-ffmpeg 8.1.2 files), and its language, held only in
+    // the AVI's IAS tags, read as none. Only where nothing else can be meant: no track carries s's index, the file holds as many tracks of that kind as
+    // ffprobe streams of s's type, every track of the kind that does carry a StreamOrder carries its own stream's index, and every one that does not
+    // carries the id ffprobe gives its stream wherever both number it (idAgrees): mediainfo.js lists a DVD-format .mpg's tracks by stream id where ffprobe
+    // orders them by first packet, so their places alone crossed two audio tracks (8.1.2).
+    const MEDIAINFO_KIND = new Map([['video', 'Video'], ['audio', 'Audio'], ['subtitle', 'Text']]);
+    // Whether MediaInfo's ID for track t names ffprobe's stream x, where both give one: a part of the ID ('189-128', '1502-888') equal to ffprobe's id or
+    // to its low byte, the form an MPEG-PS id takes under its 0x100 start-code prefix (ffprobe 0x1e0, MediaInfo 224).
+    const idAgrees = (t, x) => {
+        const id = Number(x.id);
+        const parts = String(t.ID ?? '').split('-').filter((p) => p !== '').map(Number);
+        return x.id === undefined || !Number.isFinite(id) || !parts.length || parts.some((n) => n === id || n === (id & 0xff));
+    };
+    const mediaInfoFor = (s) => {
+        const tracks = file?.mediaInfo?.track || [];
+        const exact = tracks.find((t) => t['@type'] !== 'Menu' && Number(t.StreamOrder) === s.index);
+        const kind = MEDIAINFO_KIND.get(codecTypeOf(s));
+        if (exact || !kind) return exact;
+        const kin = tracks.filter((t) => t['@type'] === kind);
+        const peers = (file?.ffProbeData?.streams || []).filter((x) => codecTypeOf(x) === codecTypeOf(s));
+        const at = peers.findIndex((x) => x.index === s.index);
+        return at >= 0 && kin.length === peers.length
+            && kin.every((t, i) => (t.StreamOrder === undefined ? idAgrees(t, peers[i]) : Number(t.StreamOrder) === peers[i].index)) ? kin[at] : undefined;
+    };
     // -=-=-= resolveLang [all five] =-=-=-
     // ffprobe tags.language, else mediaInfo Language (files often tag one probe but not the other); '' when neither reports it - callers wanting a
     // placeholder use `resolveLang(s) || 'und'`. mediaInfo's is read through mediaInfoText: a tag of whitespace and control characters (a tab) reads as
@@ -1712,8 +1751,9 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     // alone. clean_and_remux writes only matroska and mp4, so its mux gate counts every unnamed subtitle refused.
     const unnamedSubsRefused = (container, streams) => streams.filter((s) => unnamedSub(s) && !(container === 'nut' && Number(s.codec_tag) > 0));
     // -=-=-= codecIdNote  [all five] =-=-=-
-    // mediaInfo still reads the CodecID ffmpeg cannot map, which tells the user which format such a subtitle is: ' (S_TEXT/USF)', or '' unread.
-    const codecIdNote = (s) => { const id = mediaInfoFor(s)?.CodecID; return id ? ` (${logSafe(id)})` : ''; };
+    // mediaInfo still reads the CodecID ffmpeg cannot map, which tells the user which format such a subtitle is: ' (S_TEXT/USF)', or '' unread. A fourcc's
+    // pad is trimmed ('DST ' reads ' (DST)').
+    const codecIdNote = (s) => { const id = String(mediaInfoFor(s)?.CodecID ?? '').trim(); return id ? ` (${logSafe(id)})` : ''; };
     // -=-=-= WEBM_HOLDS  [all five] =-=-=-
     // The codecs a .webm holds - its muxer refuses any other, and any data stream (exit 234), and drops an attachment - so ffmpeg's routes out of a
     // Matroska file named .webm that holds anything else write a .mkv: written as a .webm, both routes failed (measured on jellyfin-ffmpeg 8.1.2).
@@ -3833,15 +3873,15 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     const QT_VIDEO_TAG = { hevc: 'hvc1', av1: 'av01', h264: 'avc1' };
 
     // A source container that cannot hold the codec this run would write is a refusal, not an encode. Two failure shapes, both measured on jellyfin-ffmpeg
-    // 8.1.2 by encoding into every container in Tdarr's default filter plus the 3gp/ogg/asf family and reading the result back (explicit hvc1/hev1/av01
-    // tags change nothing; .divx and .tp/.trp/.tod were written through the -f their muxer needs): the muxer REFUSES at header write (exit 234, so the
-    // file reaches the error queue with nothing but ffmpeg's own message), or it exits 0 and writes a file that no longer reads back as that codec - AV1
-    // into MPEG-PS reads back 'unknown', into MPEG-TS as nothing, and HEVC into avi as rawvideo, which would make every later pass re-encode it. mkv, mp4
-    // and flv take all three. In the designed stack clean_and_remux has already remuxed to mkv or mp4, so only a standalone run, or one ordered before it,
-    // meets these. .wtv and .mxf were measured the same way, beside the audio each natively holds (ac3, PCM): the wtv muxer refuses hevc ('unsupported
-    // codec_id', exit 255), the mxf muxer hevc and av1 (no essence container for either, exit 255). awk-ffmpeg-test's muxmatrix re-measures every cell
-    // (its WRITEBACK rows mirror this table, guarded by selftest_mirrors). .m4v is absent because it is written through the mp4 muxer, which takes all
-    // three, and an extension no muxer writes back at all (.evo and the rest) never gets this far - both are the output muxer section's business.
+    // 8.1.2 by encoding into every container in Tdarr's default filter plus the 3gp/ogg/asf family and reading the result back (explicit hvc1/hev1/av01 tags
+    // change nothing; .divx and .tp/.trp/.tod were written through the -f their muxer needs): the muxer REFUSES at header write (exit 234, so the file reaches
+    // the error queue with nothing but ffmpeg's own message), or it exits 0 and writes a file that no longer reads back as that codec - AV1 into MPEG-PS reads
+    // back 'unknown', into MPEG-TS as nothing, and HEVC into avi as rawvideo, which would make every later pass re-encode it. mkv, mp4 and flv take all three.
+    // In the designed stack clean_and_remux has already remuxed to mkv or mp4, so only a standalone run, or one ordered before it, meets these. .wtv and .mxf
+    // were measured the same way, beside the audio each natively holds (ac3, PCM): the wtv muxer refuses hevc ('unsupported codec_id', exit 255), the mxf muxer
+    // hevc and av1 (no essence container for either, exit 255). awk-ffmpeg-test's muxmatrix re-measures every cell (its WRITEBACK rows mirror this table,
+    // guarded by selftest_mirrors). .m4v, .m4b, .f4v and .ismv are absent because they are written through the mp4 muxer, which takes all three, and an
+    // extension no muxer writes back at all (.evo and the rest) never gets this far - both are the output muxer section's business.
     const CONTAINER_REFUSES_VIDEO = {
         webm: ['hevc', 'h264'], mov: ['av1'], '3gp': ['hevc', 'av1'], '3g2': ['hevc', 'av1'],
         wmv: ['hevc'], asf: ['hevc'], ogv: ['hevc', 'h264', 'av1'], ogg: ['hevc', 'h264', 'av1'],
@@ -4204,18 +4244,19 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     // A GPU tonemap island replaces nvenc's NVDEC decode; a VA-API decode never runs beside any tonemap (the owner keeps the tonemap on a software decode,
     // picture first). A 10-bit source into an 8-bit encode decodes in software too: swscale converts the hardware's p010le to nv12 differently from the
     // software decoder's yuv420p10le (chroma PSNR 55 dB, luma identical; a resize or a deinterlace converts both alike), measured on the Mac's 8.1.2. So
-    // does an H.264 or HEVC stream unless its first frame reads free of film grain (grainFree): the software decoder synthesizes the grain an SEI signals
-    // into every frame and any hwaccel decode skips that (FFmpeg 8.1 needs_fg), so the encode would lose it - all 48 frames of an H.264 High and an HEVC
-    // Main stream did (Y PSNR 37 dB) under -hwaccel videotoolbox, which the same generic test covers (8.1.2). VP9 has no film-grain syntax, so it is
-    // never read.
-    const hwDecodeOf = ({ family, decodeNode }, { file, srcCodec, srcProfile, srcPixFmt, want10Bit, tonemap, gpuTonemap, grainFree }) => {
+    // does an H.264 or HEVC stream on VA-API unless its first frame reads free of film grain (`grain`, the first-frame read's verdict: true, false, or
+    // undefined where it failed), and on NVDEC where that frame reads film grain: the software decoder synthesizes the grain an SEI signals into every
+    // frame and any hwaccel decode skips that (FFmpeg 8.1 needs_fg), so the encode would lose it - all 48 frames of an H.264 High and an HEVC Main stream
+    // did (Y PSNR 37 dB) under -hwaccel videotoolbox, which the same generic test covers (8.1.2). A failed read keeps NVDEC, so an H.264 .ts cut mid-GOP
+    // still decodes there (the owner's call, 2026-12-09). VP9 has no film-grain syntax, so it is never read.
+    const hwDecodeOf = ({ family, decodeNode }, { file, srcCodec, srcProfile, srcPixFmt, want10Bit, tonemap, gpuTonemap, grain }) => {
         if (family === 'nvenc') {
-            const args = gpuTonemap ? '' : nvencDecodeArgs(file, srcCodec);
+            const args = gpuTonemap || (['h264', 'hevc'].includes(srcCodec) && grain() === true) ? '' : nvencDecodeArgs(file, srcCodec);
             return { args, decoder: args ? 'nvdec' : '' };
         }
         const shape = tableGet(tableGet(VAAPI_DECODE_SHAPES, srcCodec, {}), srcProfile, '');
         const vaapi = !!decodeNode && !tonemap && shape !== '' && shape === srcPixFmt && (want10Bit || shape !== 'yuv420p10le')
-            && (srcCodec === 'vp9' || grainFree());
+            && (srcCodec === 'vp9' || grain() === false);
         return vaapi ? { args: `-hwaccel vaapi -hwaccel_device ${decodeNode}`, decoder: 'vaapi' } : { args: '', decoder: '' };
     };
 
@@ -4234,7 +4275,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     // frames uploaded, so it carries an explicit device (the candidate's render node) + format,hwupload filter.
     const buildVideoArgs = ({ family, encoderName, device, decodeNode, targetCodec, qNorm, speed, want10Bit, willDownscale, outHeight, dstContainer, file,
         srcCodec, srcProfile, srcPixFmt, tonemap, tonemapBackend, colourStamp, chromaSiting, tonemapNoRpu, preserveDv, preserveDvNoBase, iptC2Relabel,
-        deintFilter, dropCaptions, sliceDecode, oddSize, preferPacket, grainFree }) => {
+        deintFilter, dropCaptions, sliceDecode, oddSize, preferPacket, grain }) => {
         const vaDevice = device || VAAPI_DEVICE;
         const { getNvenc10BitFormatArg } = require('../methods/nvdecPreset');
         const qualityArg = nativeQuality(targetCodec, family, qNorm);
@@ -4252,7 +4293,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         const gpuTmOpts = `${tonemapNoRpu ? 'apply_dovi=0:' : ''}${GPU_TONEMAP_OPTS}`;   // tonemapNoRpu: see where the caller sets it
         const gpuIsland = `format=p010le,hwupload,tonemap_${tonemapBackend}=${gpuTmOpts}${outFmt},hwdownload,format=${outFmt}`;
         const tmDevice = `-init_hw_device ${tonemapBackend}=tm -filter_hw_device tm`;   // single-device families: the island replaces any hwaccel decode
-        const hwDecode = hwDecodeOf({ family, decodeNode }, { file, srcCodec, srcProfile, srcPixFmt, want10Bit, tonemap, gpuTonemap: useGpuTm, grainFree });
+        const hwDecode = hwDecodeOf({ family, decodeNode }, { file, srcCodec, srcProfile, srcPixFmt, want10Bit, tonemap, gpuTonemap: useGpuTm, grain });
         const pushTonemap = (fmt) => {   // the tonemap island (GPU) or tonemapx (CPU), then an optional trailing format filter; the downscale is NOT here
             if (tonemap) vf.push(useGpuTm ? gpuIsland : cpuTonemap);
             if (fmt) vf.push(fmt);
@@ -4712,19 +4753,23 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     // ====== END SHRINK SAVINGS MEASUREMENT ======
 
     // Does a video fill its file's timeline? It looks for the stream's packets in four 10 s windows: centred at start + 25, 50 and 75% of the duration, and
-    // the one ending 5 s before the stated end, which a truncated file or an overstated duration leaves empty -> { gaps } (true when a window holds none), or
-    // { why } it could not be checked. One ffprobe read of the stream by its ABSOLUTE index (never v:0, which a poster can lead), its windows in one
-    // -read_intervals list (the same verdict as one read per window on 71 files), the default writer as packetSum's. It reads the bytes in the windows
-    // (0.03-0.7 s locally on files up to 60 Mb/s, 3.3 s at 460 Mb/s; 0.4-2.0 s cold over SMB at 10-59 Mb/s), except on a Matroska with no Cues index, where
-    // ffprobe scans from the start to the last window (about 1.4 s per GB locally, cold); the timeout bounds both (production ffprobe 7.1.4, 2026-11-07). A
-    // window is judged by pts alone: each interval seeks back to the keyframe before its start, so a window inside a gap still returns packets, all of them
-    // outside it. The harness answers from __awkCap.timelineRead and never spawns: { stdout }, a read's own output put through the same parse, { why }, or a
-    // function given the argv and spawn options that returns one of those; a missing key reads as a failed read.
+    // the one ending 5 s before the stated end, which a truncated file or an overstated duration leaves empty -> { gaps } (true when a window holds none),
+    // or { why } it could not be checked. That end window starts no earlier than the video's own first packet (videoStart), and a clip whose video starts
+    // within 5 s of the end has none - there the window would lie wholly before the first packet and read as a gap, waiving the bitrate floor for every clip
+    // under about 5 s (8.1.2) - so such a clip is judged on the three windows it has. One ffprobe read of the stream by its ABSOLUTE index (never v:0, which
+    // a poster can lead), its windows in one -read_intervals list (the same verdict as one read per window on 71 files), the default writer as packetSum's.
+    // It reads the bytes in the windows (0.03-0.7 s locally on files up to 60 Mb/s, 3.3 s at 460 Mb/s; 0.4-2.0 s cold over SMB at 10-59 Mb/s), except on a
+    // Matroska with no Cues index, where ffprobe scans from the start to the last window (about 1.4 s per GB locally, cold); the timeout bounds both
+    // (production ffprobe 7.1.4, 2026-11-07). A window is judged by pts alone: each interval seeks back to the keyframe before its start, so a window inside
+    // a gap still returns packets, all of them outside it. The harness answers from __awkCap.timelineRead and never spawns: { stdout }, a read's own output
+    // put through the same parse, { why }, or a function given the argv and spawn options that returns one of those; a missing key reads as a failed read.
     const TIMELINE_READ_TIMEOUT_MS = 20000;
     const TIMELINE_READ_MAX_BYTES = 1024 * 1024;
-    const timelineGaps = (filePath, absIndex, start, duration) => {
+    const timelineGaps = (filePath, absIndex, start, duration, videoStart) => {
         if (!(duration > 0)) return { why: 'it states no duration' };
-        const wins = [0.25, 0.5, 0.75].map((f) => start + f * duration).map((t) => [t - 5, t + 5]).concat([[start + duration - 15, start + duration - 5]]);
+        const from = Math.max(start, Number.isFinite(videoStart) ? videoStart : start);
+        const end = start + duration - 5;
+        const wins = [0.25, 0.5, 0.75].map((f) => start + f * duration).map((t) => [t - 5, t + 5]).concat(end > from ? [[Math.max(from, end - 10), end]] : []);
         const args = ['-v', 'error', '-select_streams', String(absIndex), '-read_intervals', wins.map(([a, b]) => `${a.toFixed(3)}%${b.toFixed(3)}`).join(','),
             '-show_entries', 'packet=pts_time', '-of', 'default=nw=1:nk=1', filePath];
         const opts = { encoding: 'utf8', maxBuffer: TIMELINE_READ_MAX_BYTES, timeout: TIMELINE_READ_TIMEOUT_MS, killSignal: 'SIGKILL' };
@@ -4762,8 +4807,9 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     const MDCV_FIELDS = [['red_x', 50000, 5, 37000], ['red_y', 50000, 5, 42000], ['green_x', 50000, 5, 37000], ['green_y', 50000, 5, 42000],
         ['blue_x', 50000, 5, 37000], ['blue_y', 50000, 5, 42000], ['white_point_x', 50000, 5, 37000], ['white_point_y', 50000, 5, 42000],
         ['min_luminance', 10000, 0, 50000], ['max_luminance', 10000, 50000, 100000000]];
-    // How far two copies may differ and still agree, in those units: jellyfin's hevc_nvenc truncates every value it writes, so its copy of a Matroska
-    // float32 or an exact source reads a unit low in some fields (BT.2020 red y 14600 -> 14599, the D65 white x 15635 -> 15634).
+    // How far two MDCV copies may differ and still agree, in those units: jellyfin's hevc_nvenc truncates every value it writes, so its copy of a Matroska
+    // float32 or an exact source reads a unit low in some fields (BT.2020 red y 14600 -> 14599, the D65 white x 15635 -> 15634). A light level is a pair of
+    // integers nvenc copies whole, so two copies of one are compared exactly.
     const HDR_COPY_SLACK = 1;
     const HDR_COPY_PROBE_TIMEOUT_MS = 20000;
     const HDR_COPY_PROBE_MAX_BYTES = 1024 * 1024;
@@ -4799,12 +4845,12 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     const cllImpossible = (c) => c[1] > c[0] && c[0] > 0;
     const cllUsable = (c) => !!c && !cllUnknown(c) && !cllImpossible(c);
     // The decoder's light level s gives way to the container's c where c is possible and the fuller of the two: s unknown and c usable, s 0/0 and c holding
-    // a MaxFALL, or s lacking only the MaxFALL c holds beside a MaxCLL they agree on (within HDR_COPY_SLACK). An impossible s is carried as it is, with a
+    // a MaxFALL, or s lacking only the MaxFALL c holds beside the same MaxCLL. An impossible s is carried as it is, with a
     // warning naming it, and an impossible c is never taken. Two usable copies that differ on a field both give conflict, and the stream's stays, as with
     // two MDCVs.
     const cllTakesContainer = (s, c) => !!s && !!c && !cllImpossible(c) && (cllUnknown(s) ? cllUsable(c) || (s[1] === 0 && c[1] > 0)
-        : cllUsable(s) && s[1] === 0 && c[1] > 0 && Math.abs(s[0] - c[0]) <= HDR_COPY_SLACK);
-    const cllConflict = (a, b) => cllUsable(a) && cllUsable(b) && [0, 1].some((i) => a[i] > 0 && b[i] > 0 && Math.abs(a[i] - b[i]) > HDR_COPY_SLACK);
+        : cllUsable(s) && s[1] === 0 && c[1] > 0 && s[0] === c[0]);
+    const cllConflict = (a, b) => cllUsable(a) && cllUsable(b) && [0, 1].some((i) => a[i] > 0 && b[i] > 0 && a[i] !== b[i]);
     // The MDCV parts on which a and b differ by more than HDR_COPY_SLACK, each as '<part> <a><sep><b>' ('' where they agree), for the lines that name them.
     const MDCV_PARTS = [['red', 'red_x', 'red_y'], ['green', 'green_x', 'green_y'], ['blue', 'blue_x', 'blue_y'],
         ['white point', 'white_point_x', 'white_point_y'], ['luminance', 'min_luminance', 'max_luminance']];
@@ -5580,7 +5626,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
             if (floorMemo !== null) return floorMemo;
             const { ownKbps, fileDecides, zeroStart } = floorRate;
             const tag = `${pTag}[guard_shrink_bitrate=${guardShrinkKbps}]`;
-            const read = zeroStart ? timelineGaps(file.file, primary.index, floorRate.start, floorRate.duration) : {};
+            const read = zeroStart ? timelineGaps(file.file, primary.index, floorRate.start, floorRate.duration, Number(primary.start_time)) : {};
             const reading = fileDecides ? `The whole file runs at ${floorRate.kbps}k` : `Source video bitrate ${floorRate.kbps}k is`;
             if (read.gaps) {
                 response.infoLog += `☒${tag} ${reading}${fileDecides ? ',' : ''} below the ${guardShrinkKbps}k floor, but its video leaves gaps in the`
@@ -5792,15 +5838,15 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         // set of cgroup and mountinfo reads on Linux. A read that throws leaves the memo unset, so the next candidate's check reads it again.
         let memBudget;
         const nodeBudget = () => (memBudget === undefined ? (memBudget = memNodeBudget(otherArguments)) : memBudget);
-        // The primary video's shape and whether its first frame reads free of film grain (a failed read is not), as hwDecodeOf reads them for
+        // The primary video's shape and whether its first frame reads film grain (undefined where the read failed), as hwDecodeOf reads them for
         // buildVideoArgs and the memory model alike.
         const srcProfile = String(primary.profile || '').trim();
         const srcPixFmt = String(primary.pix_fmt || '').trim();
-        const srcGrainFree = () => frameHdrCopies(file.file, primary.index)?.grain === false;
+        const srcGrain = () => frameHdrCopies(file.file, primary.index)?.grain;
         // The hardware decoder an encode on candidate c runs at bit depth want10, by the call buildVideoArgs makes. A tonemap run is costed as the software
         // decode its GPU island runs (the backend is resolved after this check); for hevc10, the HDR codec with an NVDEC figure, that is the larger.
         const hwDecoderFor = (c, want10) => hwDecodeOf(c, { file, srcCodec: srcCodecName, srcProfile, srcPixFmt, want10Bit: want10, tonemap,
-            gpuTonemap: tonemap, grainFree: srcGrainFree }).decoder;
+            gpuTonemap: tonemap, grain: srcGrain }).decoder;
         // Say what an encode will cost the node BEFORE ffmpeg is ever spawned: a refusal where it provably cannot fit, a warning where it will fit only by
         // swapping. See the ENCODE MEMORY MODEL block for the coefficients, and for why the refusal reads a single-frame-thread FLOOR rather than the expected
         // figure. It decides nothing itself: resolveEncodeEncoder drops a refused candidate and tries the next, and emits the warnings of the one it uses, so
@@ -6024,7 +6070,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
                     const insteadOf = other ? `, not ${from}the container's ${other[0]}/${other[1]}${other === lost ? ', which ffmpeg cannot read' : ''}` : '';
                     out.push(`☒${pTag} The content light level ${cll(carried)} has its MaxFALL above its MaxCLL, which no real video can have (its frame`
                         + ` average cannot exceed its brightest pixel) - ${verb} it as it is${insteadOf}\n`);
-                } else if (cllConflict(dec.cll, cont.cll) && (plain || (gpuTonemap && Math.abs(dec.cll[0] - cont.cll[0]) > HDR_COPY_SLACK))) {
+                } else if (cllConflict(dec.cll, cont.cll) && (plain || (gpuTonemap && dec.cll[0] !== cont.cll[0]))) {
                     out.push(`☒${pTag} The video stream's own content light level differs from the container's (MaxCLL/MaxFALL ${dec.cll[0]}/${dec.cll[1]}`
                         + ` against ${cont.cll[0]}/${cont.cll[1]} cd/m2) - ${keeps}, as ffmpeg does${unreadTail}\n`);
                 } else if (lost && plain) {
@@ -6209,7 +6255,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
                     targetCodec: targetCodecName, qNorm, speed, want10Bit, willDownscale, outHeight, dstContainer, file, srcCodec: srcCodecName, srcProfile,
                     srcPixFmt, tonemap, tonemapBackend, colourStamp, chromaSiting, tonemapNoRpu, preserveDv, preserveDvNoBase,
                     iptC2Relabel: preserveDv && srcIsIptC2, deintFilter: resolveDeintFilter(), dropCaptions: ccExported, sliceDecode,
-                    oddSize: srcWidth % 2 === 1 || srcHeight % 2 === 1, preferPacket: hdrCopyPlan().prefer.join(','), grainFree: srcGrainFree });
+                    oddSize: srcWidth % 2 === 1 || srcHeight % 2 === 1, preferPacket: hdrCopyPlan().prefer.join(','), grain: srcGrain });
                 let enc = build(tm0);
                 if (!canTest) return { ok: true, enc, tm: tm0, tmWhy: '', mem };
                 const runOne = (e) => runTestEncode({ ...testFacts, inputArgv: e.inputArgv, videoArgv: e.videoArgv, isCpu, logOnly,
@@ -6462,13 +6508,11 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
             if (lostWithDv) response.infoLog += `☒${pTag}[guard_dv=enabled] The ${lostWithDv} layer is dropped - no encoder here carries it`
                 + ' through a re-encode\n';
             // A stereo 3D (MV-HEVC) stream lists two view ids, and every re-encode keeps only the base view: the output decodes no second view ('No views
-            // were selected for decoding'), from a real Profile 20 into mkv and mp4 (jellyfin-ffmpeg 8.1.2). Without the multilayer disposition the
-            // container no longer carries the second layer's setup, so that view was already undecodable ('PPS id out of range' on every frame of an ffmpeg
-            // or mkvmerge copy into Matroska).
+            // were selected for decoding'), from a real Profile 20 into mkv and mp4 (jellyfin-ffmpeg 8.1.2). Neither the multilayer disposition nor the
+            // container tells whether the second view still decodes: a copy of an mp4 into any other container reads multilayer 0, and the view decodes
+            // after a .ts hop but not after an mp4 -> mkv one (8.1.2), so the line says only what the re-encode keeps.
             if (String(primary.view_ids_available || '').split(',').filter((id) => id.trim() !== '').length > 1) {
-                const deadView = primary.disposition?.multilayer === 1 ? ''
-                    : '; its second view was already undecodable, an earlier remux having dropped its setup';
-                response.infoLog += `☒${pTag} Stereo 3D (MV-HEVC) video - the re-encode keeps only the first view, so the output plays in 2D${deadView}\n`;
+                response.infoLog += `☒${pTag} Stereo 3D (MV-HEVC) video - the re-encode keeps only the first view, so the output plays in 2D\n`;
             }
             const pick = resolveEncodeEncoder();
             const { sel, enc, tonemapBackend } = pick;
@@ -6888,8 +6932,14 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
             response.infoLog += line('☐', `${verdict} (${rates}) - restoring the original video stream and keeping every other stream; this file is not`
                 + ' re-encoded again at these settings');
             const restored = { ...origPrimary, index: primary.index };   // in the primary's place, as keptFor expects
+            // Matroska keeps a handler_name only as a tag a copy carries, which clean_and_remux wipes, so the restored video takes the working file's (none
+            // where it was wiped): an mp4 original's VideoHandler, copied back, costs the next pass a remux of its own to wipe it (measured on 8.1.2).
+            const handlerHere = getTagCI(primary.tags, 'handler_name') || '';
+            const restoreHandler = isMatroskaFamily(dstContainer) && (getTagCI(origPrimary.tags, 'handler_name') || '') !== handlerHere
+                ? ` -metadata:s:v:0 "handler_name=${escMeta(handlerHere)}"` : '';
             sealPreset('', `-i "${origPath}" -map 1:${origPrimary.index} -map 0 -map -0:${primary.index}${outputDrops} -map_chapters 0 -c copy`
-                + `${restoreTag}${restoreStrict}${colourRestateArgs([origPrimary], () => origMi)} -metadata "${VQ_TAG}=${value}"`, { [VQ_TAG]: value },
+                + `${restoreTag}${restoreHandler}${restoreStrict}`
+                + `${colourRestateArgs([origPrimary], () => origMi)} -metadata "${VQ_TAG}=${value}"`, { [VQ_TAG]: value },
                 restored);
             response.infoLog += colourRestateLog([restored], () => origMi);
             // sealPreset's .mov loss line reads the restored stream through THIS file's mediaInfo (see restoreStrict above), so a Dolby Vision signal only

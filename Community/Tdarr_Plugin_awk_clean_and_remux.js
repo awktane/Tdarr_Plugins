@@ -39,7 +39,7 @@ const details = () => ({
                      -No probe Tdarr runs can see four things every ffmpeg remux loses, so no log line names them: a Matroska track its author
                          disabled comes back enabled, a nested chapter is dropped and a hidden one shown, an ordered edition loses its ordered flag and
                          plays as a plain chapter list, and tags set at several Matroska levels with no level name collapse into one.\n\n`,
-    Version: '4.999.123',
+    Version: '4.999.124',
     Tags: 'pre-processing,ffmpeg,configurable',
     Inputs: [
         {
@@ -373,7 +373,8 @@ const details = () => ({
                 a conversion only: a file already in the container you chose stays there.
                 \\nOther settings decide the rest: image subtitles follow remove_imagesubs (its container value removes what the container cannot
                 carry), and an audio or video codec a container refuses follows method_unmuxable. The job log names, without keeping the file back, other
-                custom tags mp4 drops, mp4 making its first subtitle default, and the positioning and colour a srt or WebVTT subtitle loses as mov_text.`,
+                custom tags mp4 drops, mp4 making its first subtitle default, the positioning and colour a srt or WebVTT subtitle loses as mov_text, and
+                the stereo 3D signal (Apple's vexu eyes box) a spatial video loses in mkv.`,
         },
         {
             name: 'recover_bad_data',
@@ -1197,7 +1198,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     };
     // ===== END SHARED: read-back dispositions =====
     // ===== SHARED [audio_clean, clean_and_remux, stream_ordering, sub_worker, video_clean]: stream / language / preset helpers =====
-    // -=-=-= mediaInfoFor [all five] =-=-=-
+    // -=-=-= mediaInfoFor (+ MEDIAINFO_KIND, idAgrees)  [all five] =-=-=-
     // The single join point between the two probes: the mediaInfo track whose StreamOrder equals the ffprobe index; undefined when absent. Deliberately
     // NOT memoised (unlike roleFieldsLower's WeakMap): the scan measures ~20 microseconds per file against a transcode measured in minutes. Bound to THIS
     // file: it joins against the closure's file.mediaInfo, so it - and every helper that reaches it (roleFieldsLower, resolveLang, resolveChannels, ...)
@@ -1209,7 +1210,31 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     // tagged and silences language_fill, and tag_language=strict then writes that string into the container where nothing can repair it (toCanonicalTag
     // passes it through unchanged). Measured on 6 of the corpus's MPEG-TS files; stream_ordering's DURATION_SIGNALS already guards the same way. Do NOT
     // "fix" this by joining on the last component of the two-part form - measured wrong on both a teletext capture and a multi-program mux.
-    const mediaInfoFor = (s) => (file?.mediaInfo?.track || []).find(t => t['@type'] !== 'Menu' && Number(t.StreamOrder) === s.index);
+    // A track MediaInfo gives no StreamOrder at all is joined by its place among the tracks of its kind instead: a multichannel AC-3 or AAC track an
+    // ffmpeg-written AVI stores as WAVEFORMATEXTENSIBLE has none (mediainfo.js 0.2.0 on jellyfin-ffmpeg 8.1.2 files), and its language, held only in
+    // the AVI's IAS tags, read as none. Only where nothing else can be meant: no track carries s's index, the file holds as many tracks of that kind as
+    // ffprobe streams of s's type, every track of the kind that does carry a StreamOrder carries its own stream's index, and every one that does not
+    // carries the id ffprobe gives its stream wherever both number it (idAgrees): mediainfo.js lists a DVD-format .mpg's tracks by stream id where ffprobe
+    // orders them by first packet, so their places alone crossed two audio tracks (8.1.2).
+    const MEDIAINFO_KIND = new Map([['video', 'Video'], ['audio', 'Audio'], ['subtitle', 'Text']]);
+    // Whether MediaInfo's ID for track t names ffprobe's stream x, where both give one: a part of the ID ('189-128', '1502-888') equal to ffprobe's id or
+    // to its low byte, the form an MPEG-PS id takes under its 0x100 start-code prefix (ffprobe 0x1e0, MediaInfo 224).
+    const idAgrees = (t, x) => {
+        const id = Number(x.id);
+        const parts = String(t.ID ?? '').split('-').filter((p) => p !== '').map(Number);
+        return x.id === undefined || !Number.isFinite(id) || !parts.length || parts.some((n) => n === id || n === (id & 0xff));
+    };
+    const mediaInfoFor = (s) => {
+        const tracks = file?.mediaInfo?.track || [];
+        const exact = tracks.find((t) => t['@type'] !== 'Menu' && Number(t.StreamOrder) === s.index);
+        const kind = MEDIAINFO_KIND.get(codecTypeOf(s));
+        if (exact || !kind) return exact;
+        const kin = tracks.filter((t) => t['@type'] === kind);
+        const peers = (file?.ffProbeData?.streams || []).filter((x) => codecTypeOf(x) === codecTypeOf(s));
+        const at = peers.findIndex((x) => x.index === s.index);
+        return at >= 0 && kin.length === peers.length
+            && kin.every((t, i) => (t.StreamOrder === undefined ? idAgrees(t, peers[i]) : Number(t.StreamOrder) === peers[i].index)) ? kin[at] : undefined;
+    };
     // -=-=-= resolveLang [all five] =-=-=-
     // ffprobe tags.language, else mediaInfo Language (files often tag one probe but not the other); '' when neither reports it - callers wanting a
     // placeholder use `resolveLang(s) || 'und'`. mediaInfo's is read through mediaInfoText: a tag of whitespace and control characters (a tab) reads as
@@ -1563,8 +1588,9 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     // alone. clean_and_remux writes only matroska and mp4, so its mux gate counts every unnamed subtitle refused.
     const unnamedSubsRefused = (container, streams) => streams.filter((s) => unnamedSub(s) && !(container === 'nut' && Number(s.codec_tag) > 0));
     // -=-=-= codecIdNote  [all five] =-=-=-
-    // mediaInfo still reads the CodecID ffmpeg cannot map, which tells the user which format such a subtitle is: ' (S_TEXT/USF)', or '' unread.
-    const codecIdNote = (s) => { const id = mediaInfoFor(s)?.CodecID; return id ? ` (${logSafe(id)})` : ''; };
+    // mediaInfo still reads the CodecID ffmpeg cannot map, which tells the user which format such a subtitle is: ' (S_TEXT/USF)', or '' unread. A fourcc's
+    // pad is trimmed ('DST ' reads ' (DST)').
+    const codecIdNote = (s) => { const id = String(mediaInfoFor(s)?.CodecID ?? '').trim(); return id ? ` (${logSafe(id)})` : ''; };
     // -=-=-= WEBM_HOLDS  [all five] =-=-=-
     // The codecs a .webm holds - its muxer refuses any other, and any data stream (exit 234), and drops an attachment - so ffmpeg's routes out of a
     // Matroska file named .webm that holds anything else write a .mkv: written as a .webm, both routes failed (measured on jellyfin-ffmpeg 8.1.2).
@@ -2420,9 +2446,13 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     // MVC second view of a 3D stream is refused by every container (isMvcDependentView): a real 3D camcorder .MTS into mkv or mp4 exits 234, "dimensions not
     // set" (jellyfin-ffmpeg 8.1.2, 2026-12-06). mp4 refuses a video ffprobe names no codec for as well - the LCEVC track mkv_fallback keeps comes back so
     // (CodecID V_QUICKTIME), and its copy into mp4 exits 234, "Could not find tag for codec none" (8.1.2, 2026-12-06), so the next pass meets the gate too.
+    // So do both an audio track ffprobe names no codec for, such as a .dff's DST carried in .mov or .nut under its fourcc: "No wav codec tag found for
+    // codec none" and "Could not find tag for codec none" (exit 234, 8.1.2, 2026-12-09).
     const refusedBy = (container, s) => {
         const codec = codecNameOf(s);
-        if (UNMUXABLE_ANYWHERE.includes(codec) || unnamedSub(s) || isMvcDependentView(s)) return true;
+        if (UNMUXABLE_ANYWHERE.includes(codec) || unnamedSub(s) || (codecTypeOf(s) === 'audio' && UNNAMED_CODECS.includes(codec)) || isMvcDependentView(s)) {
+            return true;
+        }
         // already-mp4 TrueHD is preserved with -strict, see MP4_STRICT_GATED
         if (container === 'mp4') {
             return MP4_UNMUXABLE.includes(codec) || (!codec && codecTypeOf(s) === 'video') || (MP4_STRICT_GATED.includes(codec) && !isMp4Family(srcContainer));
@@ -2430,9 +2460,10 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         const pixFmt = String(s.pix_fmt || '').trim().toLowerCase();
         return MKV_UNMUXABLE.includes(codec) || (codec === 'rawvideo' && !!pixFmt && !MKV_RAWVIDEO_PIX_FMTS.includes(pixFmt));
     };
-    // How the gate's lines name a refused stream: its codec, or the MVC view, whose codec (h264) every container takes for an ordinary video, or a video
-    // ffprobe names no codec for.
-    const unmuxableName = (s) => (isMvcDependentView(s) ? 'the MVC 3D second view' : codecNameOf(s) || `a video of unknown codec${codecIdNote(s)}`);
+    // How the gate's lines name a refused stream: its codec, or the MVC view, whose codec (h264) every container takes for an ordinary video, or a video or
+    // audio track ffprobe names no codec for.
+    const unmuxableName = (s) => (isMvcDependentView(s) ? 'the MVC 3D second view' : !UNNAMED_CODECS.includes(codecNameOf(s)) ? codecNameOf(s)
+        : `${codecTypeOf(s) === 'audio' ? 'an audio track' : 'a video'} of unknown codec${codecIdNote(s)}`);
     // Which of the three stream s falls into for the CURRENT destination, or '' when it muxes fine. Read once per stream by the gate below.
     const unmuxableClass = (s) => {
         if (refusedBy('mkv', s) && refusedBy('mp4', s)) return 'anywhere';
@@ -2544,7 +2575,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     // deletes cannot be the plain track another falls back on. One exception on the styled path - an export refused on an unmapped node no translator maps
     // survives as a mov_text conversion and DOES receive language_fill (see the emitLangMeta call in the subtitle branch), so the tally exclusion is slightly
     // conservative there.
-    const subDroppedRegardlessOfLanguage = (codec) => subFormatDropped(codec) || imageSubDropped(codec) || styledSubExported(codec);
+    const subDroppedRegardlessOfLanguage = (codec, c = dstContainer) => subFormatDropped(codec, c) || imageSubDropped(codec) || styledSubExported(codec, c);
 
     // remove_sub_sdh safety guard. A "plain" subtitle carries no commentary/descriptive/SDH/lyrics role and is not FORCED: a forced track holds only
     // the foreign-language lines, so counting it as the survivor deleted the only full subtitle on the common SDH-plus-forced disc layout. A track
@@ -2568,16 +2599,17 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         }
         return [...['hearing_impaired', 'captions'].filter((k) => s.disposition?.[k] === 1).map((k) => `${k} flag`), ...words].join(', ');
     };
-    const sdhRemoved = (s, workLang) => removeSubSdh !== 'disabled' && isSdh(s)
-        && (removeSubSdh === 'all' || hasPlainSameLang(plainSubLangs, workLang));
+    const sdhRemoved = (s, workLang, plain = plainSubLangs) => removeSubSdh !== 'disabled' && isSdh(s)
+        && (removeSubSdh === 'all' || hasPlainSameLang(plain, workLang));
     // The two filters that discard a subtitle on its own merits rather than because of its codec or the container - language_sub and remove_sub_sdh - as a
     // predicate the export sites can consult BEFORE writing anything. It asks the stream loop's own predicates (subLangKept, sdhRemoved), so the answer
     // here and the drop there cannot disagree. Only the export needs it: exporting is one-way, so a sidecar written for a track those filters were about
-    // to discard is a permanent file (and, on an unmapped node, an upload) giving the user an OCR job for a language they excluded.
-    const subFilterDrops = (s) => {
+    // to discard is a permanent file (and, on an unmapped node, an upload) giving the user an OCR job for a language they excluded. `plain` stands in for
+    // plainSubLangs where the guard asks it of another container.
+    const subFilterDrops = (s, plain) => {
         const workLang = resolveWorkLang(s);
         if (!subLangKept(workLang)) return true;
-        return sdhRemoved(s, workLang);
+        return sdhRemoved(s, workLang, plain);
     };
 
     // #region SHARED helpers (2 sections: preset path safety … font attachment test)
@@ -2922,11 +2954,14 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     // the track's cue texts there too (cueTexts, each side's paired by position with its own times, so the text a cut inside a timing line leaves pairs with
     // none), its last cue only the start of the track's - a cut mid-cue keeps that, with U+FFFD where it fell inside a character, and none where it fell among
     // an ass Dialogue line's fields, which timingApart reads as a cue and cueTexts does not - as cue times alone prove no cut (measured on 8.1.2: an untitled
-    // eng track whose 10 cues start where the other's first 10 do read as that one's cut copy, its only copy held back with advice to delete it).
-    const cueTimesFit = (copy, track, all, copyTexts = [], trackTexts = []) => {
+    // eng track whose 10 cues start where the other's first 10 do read as that one's cut copy, its only copy held back with advice to delete it). `inside`
+    // asks for the copy's last cue to hold strictly less of its text than the track's, none included: a cut inside the cue.
+    const cueTimesFit = (copy, track, all, copyTexts = [], trackTexts = [], inside = false) => {
         if (!copy?.length || !track?.length || copy.length > track.length || (all && copy.length !== track.length)) return false;
-        const holds = (c, t, last) => (last && c === undefined)
-            || (typeof c === 'string' && typeof t === 'string' && (last ? t.startsWith(c.replace(/\uFFFD$/, '')) : c === t));
+        const lastHolds = (c, t) => (c === undefined ? !inside || (typeof t === 'string' && t.trim() !== '')
+            : typeof c === 'string' && typeof t === 'string' && t.startsWith(c.replace(/\uFFFD$/, ''))
+                && (!inside || c.replace(/\uFFFD$/, '').trimEnd() !== t.trimEnd()));
+        const holds = (c, t, last) => (last ? lastHolds(c, t) : typeof c === 'string' && typeof t === 'string' && c === t);
         const fits = (order) => {
             const [a, b] = [[copy, copyTexts], [track, trackTexts]].map(([x, t]) => order(x.map(([s, e], i) => [s, e, t[i]])));
             if (!all && !a.every(([, , c], i) => holds(c, b[i][2], i === a.length - 1))) return false;
@@ -2951,16 +2986,20 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     // What a copy holding cues is worth against the subtitle it may have been taken from, both as subtitleRecord reads them - the one rule both plugins
     // hold a sidecar or bundle at a subtitle's name to before it may stand in for the subtitle. { state }: 'whole' when it holds the subtitle's cue texts,
     // tags aside, at any times (untaggedCueKey: its own text, a re-time, or what an mp4 conversion leaves of it), or its cue times with other text
-    // (cueTimesFit: a text edit), or the subtitle has no cue; 'short' (+ last, streamLast) when its cues are the subtitle's first ones by their times
-    // and texts (cueTimesFit) and its last starts more than CUE_SPAN_SLACK_S before the subtitle's - a run that failed partway still finalises its
-    // outputs, and an edit can cut the tail, so neither may take the only copy, and a cue held past the cut leaves the end where it was (cueSpan);
+    // (cueTimesFit: a text edit) - but not one whose last cue alone holds less of its text, which is 'short' - or the subtitle has no cue; 'short'
+    // (+ last, streamLast) when its cues are the subtitle's first ones by their times and texts (cueTimesFit) and its last starts more than
+    // CUE_SPAN_SLACK_S before the subtitle's, or (+ inside) its last cue holds strictly less of its text than the subtitle's cue does, as a cut inside
+    // that cue leaves it (srt: inside its text or its end stamp; ass: among its fields) - a run that failed partway still finalises its outputs, and an
+    // edit can cut the tail, so neither may take the only copy, and a cue held past the cut leaves the end where it was (cueSpan); measured on 8.1.2
+    // (a cut at every byte of a real subtitle's tail), a cut inside the last cue read as a text edit, trusted, or as another subtitle's copy;
     // 'other' when it is none of these: another subtitle's copy a renumbering left at the name, or an edit of both text and timing.
     const copyVerdict = (copy, track) => {
         const times = track.timing?.times;
-        if (!track.span.cues || copy.untagged === track.untagged || cueTimesFit(copy.timing?.times, times, true)) return { state: 'whole' };
-        if (copy.span.last < track.span.last - CUE_SPAN_SLACK_S && cueTimesFit(copy.timing?.times, times, false, copy.texts, track.texts)) {
-            return { state: 'short', last: copy.span.last, streamLast: track.span.last };
-        }
+        if (!track.span.cues || copy.untagged === track.untagged) return { state: 'whole' };
+        const cut = (inside) => cueTimesFit(copy.timing?.times, times, false, copy.texts, track.texts, inside);
+        if (copy.span.last < track.span.last - CUE_SPAN_SLACK_S && cut(false)) return { state: 'short', last: copy.span.last, streamLast: track.span.last };
+        if (cut(true)) return { state: 'short', last: copy.span.last, streamLast: track.span.last, inside: true };
+        if (cueTimesFit(copy.timing?.times, times, true)) return { state: 'whole' };
         return { state: 'other' };
     };
     // -=-=-= readBundleSubtitle  [clean_and_remux, sub_worker] =-=-=-
@@ -2969,9 +3008,10 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     // reads as ending that much short of its stream), and the codec of each font attachment ffmpeg's input listing names ("Stream #0:1:
     // Attachment: ttf", measured on 8.1.2; 8.x appends ", start S" on a stream that starts after 0). { state: 'ok', buf, fonts }, or { state: 'unreadable',
     // opened } when ffmpeg RAN and could not decode it - opened when it got as far as listing the input ("Input #0"), as a bundle does whose subtitle is not
-    // UTF-8 (decode exit 69), and not for a bundle an interrupted export cut short before its cluster data, which never opens: 0 bytes exits 183, a cut inside
-    // the header elements 251 ("File ended prematurely"), a cut at 40 bytes or exactly at the first Cluster 187 ("End of file"; so does the header with no
-    // cluster a run whose OTHER output failed at write_header leaves, on 7.1.4), while a bundle cut inside its cluster data opens with the cues before the cut,
+    // UTF-8 (decode exit 69; past about 19,000 cues its message per cue overflows the output cap, ENOBUFS, read the same once the input is listed), and
+    // not for a bundle an interrupted export cut short before its cluster data, which never opens: 0 bytes exits 183, a cut inside the header elements 251
+    // ("File ended prematurely"), a cut at 40 bytes or exactly at the first Cluster 187 ("End of file"; so does the header with no cluster a run whose OTHER
+    // output failed at write_header leaves, on 7.1.4), while a bundle cut inside its cluster data opens with the cues before the cut,
     // exit 0 (all measured on 8.1.2 bar the write_header case) - or { state: 'unknown' } when it could not be judged (gone, or not a regular file - ffmpeg
     // blocks on a FIFO's -i until the timeout -, no temp dir, a spawn error or timeout, a read-out over the cap), where every caller keeps the answer it had
     // before it could look. Whenever ffmpeg ran, each also carries `start`: the start in seconds ffmpeg read off the bundle, from the input's own "  Duration:
@@ -2987,13 +3027,14 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
             const r = fs.statSync(p).isFile() ? spawnSync(ffmpegPathOf(otherArguments), ['-hide_banner', '-y', '-loglevel', 'info', '-copyts', '-i', p,
                 '-map', '0:s:0', '-c:s', 'ass', '-fs', String(SIDECAR_HASH_MAX + 1), out],
             { encoding: 'utf8', timeout: SIDECAR_SPAWN_TIMEOUT_MS, maxBuffer: SIDECAR_SPAWN_MAX_OUTPUT_BYTES, killSignal: 'SIGKILL' }) : null;
-            const listing = r && !r.error ? String(r.stderr || '').split('\n') : null;
+            const overflow = r?.error?.code === 'ENOBUFS' && /^Input #0/m.test(String(r.stderr || ''));
+            const listing = r && (!r.error || overflow) ? String(r.stderr || '').split('\n') : null;
             // The input's own line, at its two-space indent: a metadata line, at four or more, can hold any text.
             const duration = (listing || []).find((l) => l.startsWith('  Duration: ')) || '';
             const start = listing ? Number((/^ {2}Duration: [^,]*, start: (-?\d+(?:\.\d+)?)/.exec(duration) || [])[1] || 0) : undefined;
             const fonts = (listing || []).filter((l) => l.trimStart().startsWith('Stream #') && l.includes(': Attachment:'))
                 .map((l) => l.split(': Attachment:')[1].trim().split(/[\s,]/)[0]);
-            if (listing && r.status !== 0) res = { state: 'unreadable', opened: /^Input #0/m.test(String(r.stderr || '')), start };
+            if (listing && (overflow || r.status !== 0)) res = { state: 'unreadable', opened: /^Input #0/m.test(String(r.stderr || '')), start };
             else if (listing) {
                 res = fs.statSync(out).size <= SIDECAR_HASH_MAX ? { state: 'ok', buf: fs.readFileSync(out), fonts, start } : { state: 'unknown', start };
             }
@@ -4218,11 +4259,15 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     const inFamily = (container, c) => (c === 'mp4' ? isMp4Family(container) : isMatroskaFamily(container));
     // The global tags a media server matches a file on - stream_ordering's remove_junk_tags keeps them for that - the custom tags the guard keeps a file for.
     const SERVER_ID_TAGS = ['imdb', 'tmdb', 'tvdb'];
-    // A subtitle this run removes on its own merits whatever the container: language_sub, remove_sub_sdh (subFilterDrops), or method_unmuxable=drop on one
-    // ffmpeg cannot name. Before the muxability gate plainSubLangs is still empty, so an if_plain_survives removal counts as kept - the cautious side.
-    const subGoneAnyway = (s) => subFilterDrops(s) || (unnamedSub(s) && methodUnmuxable === 'drop');
+    // The languages a write into c keeps a plain subtitle in, built for c as the stream loop builds plainSubLangs for the container it writes: a plain track
+    // past every whole-file drop there (subDroppedRegardlessOfLanguage asked of c) and method_unmuxable=drop, in a language language_sub keeps.
+    const plainSubLangsIn = (c) => new Set(streams.filter((s) => codecTypeOf(s) === 'subtitle' && isPlainTrack(s) && !(methodUnmuxable === 'drop'
+        && refusedBy(c, s)) && !subDroppedRegardlessOfLanguage(codecNameOf(s), c)).map(resolveWorkLang).filter(subLangKept).map(langKey));
+    // A subtitle a write into c removes on its own merits whatever the container: language_sub, remove_sub_sdh (subFilterDrops, its plain tracks those
+    // that write keeps, plainSubLangsIn), or method_unmuxable=drop on one ffmpeg cannot name.
+    const subGoneAnyway = (s, c) => subFilterDrops(s, plainSubLangsIn(c)) || (unnamedSub(s) && methodUnmuxable === 'drop');
     // A subtitle a write into c keeps as a track: past the format drops (subFormatDropped), remove_imagesubs (imageSubDropped) and mp4's styled export.
-    const subKeptIn = (s, c) => !subGoneAnyway(s) && !subFormatDropped(codecNameOf(s), c) && !imageSubDropped(codecNameOf(s))
+    const subKeptIn = (s, c) => !subGoneAnyway(s, c) && !subFormatDropped(codecNameOf(s), c) && !imageSubDropped(codecNameOf(s))
         && !styledSubExported(codecNameOf(s), c);
     // The subtitle codecs a write into c removes that the other container stores: hdmv_text and ARIB into mp4, and PGS and DVB there while
     // remove_imagesubs=disabled leaves them to the guard; TTML into mkv.
@@ -4238,6 +4283,11 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         const projection = String(sphericalMapping(s)?.projection || '').trim().toLowerCase();
         return MKV_LOST_PROJECTIONS.includes(projection) ? projection : '';
     };
+    // Whether a video carries Apple's spatial stereo signal, the vexu eyes box naming no layout (ffprobe's Stereo 3D of type 'unspecified'), which a write
+    // into Matroska loses with the setup an MV-HEVC second view decodes by: FATE's spatial multiview.mov copied into mkv reads back no Stereo 3D and decodes
+    // no second view, while this plugin's mp4 write (under the projection's -strict unofficial) and a .mov copy keep both (8.1.2, 2026-12-10).
+    const mkvLostEyes = (s) => (s.side_data_list || []).some((x) => /^stereo 3d$/i.test(String(x.side_data_type || '').trim())
+        && /^unspecified$/i.test(String(x.type || '').trim()));
     // What the mp4 write that would keep such a projection loses of this file beside it - each loss that write says - as { index, what } (index -1 for
     // global tags; `refused` marks a stream): a stream mp4 refuses and Matroska stores (refusedBy), a stereo 3D layout (stereoLayoutOf), a 360-degree
     // video's view direction (sphericalLossLine, less the parametric immersive line it says at every write) - the projection video's own included, which
@@ -4268,7 +4318,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         for (const s of streams) {
             const type = codecTypeOf(s);
             const codec = codecNameOf(s);
-            if ((type === 'video' && isCoverArt(s)) || (type === 'subtitle' && subGoneAnyway(s))) continue;
+            if ((type === 'video' && isCoverArt(s)) || (type === 'subtitle' && subGoneAnyway(s, c))) continue;
             if (type === 'subtitle' && guardedSubCodecs(c).includes(codec)) add('subtitle', s, `the ${codec} subtitle`);
             if (type === 'video' && c !== 'mp4' && mkvLostProjection(s) && !mp4ProjectionCosts().length) {
                 add('projection', s, `the video's ${mkvLostProjection(s)} projection`);
@@ -5315,8 +5365,9 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
                                 return 'holds neither this subtitle\'s text nor its cue times - another subtitle\'s copy, or an edit of both, so it cannot be'
                                     + ` trusted with the only copy - ${remedy}`;
                             }
-                            return `has its last cue at ${j.last.toFixed(2)} s but this subtitle's is at ${j.streamLast.toFixed(2)} s - a run that failed`
-                                + ' partway, or an edit that cut the end, so it cannot be trusted with the only copy - delete it, or move it out of the'
+                            return `has its last cue at ${j.last.toFixed(2)} s ${j.inside ? 'and stops partway through this subtitle\'s cue there'
+                                : `but this subtitle's is at ${j.streamLast.toFixed(2)} s`} - a run that failed partway, or an edit that cut the end,`
+                                + ' so it cannot be trusted with the only copy - delete it, or move it out of the'
                                 + ' library if the cut is your own edit, and requeue to export the whole subtitle';
                         };
                         const line = why === 'lead' ? leadLine('styled subtitle', staged.lead,
@@ -5483,13 +5534,13 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
                     continue;
                 }
 
-                // What mp4 loses of the video (containerLosses has each reason), said where it is lost: a stereo 3D layout, so a side-by-side or
-                // top-and-bottom video plays as one flat picture, a VP9 HDR10+ layer and a Dolby Vision record no mp4 fourcc keeps (dvCopyLossLine says
-                // one the guard does not judge). Each names guard_container_loss=disabled where that let it through; a stereo layout an mp4-family source
-                // still reads is lost all the same, the container being the user's choice there, or the setting's that kept the file in mp4 (movedBy, with
-                // its way out: wayBack). Losses no guard judges are said after them: a 360-degree video's view direction into mp4 and, at any write, a
-                // projection no write keeps (sphericalLossLine), a Matroska light level ffmpeg cannot read, which leaves with any remux (mkvCllLossLine),
-                // and an mp4-family one with a zero field, which a conversion into Matroska puts where ffmpeg cannot read it (mkvUnreadCll).
+                // What mp4 loses of the video (containerLosses has each reason), said where it is lost: a stereo 3D layout, so a side-by-side or top-and-bottom
+                // video plays as one flat picture, a VP9 HDR10+ layer and a Dolby Vision record no mp4 fourcc keeps (dvCopyLossLine says one the guard does not
+                // judge). Each names guard_container_loss=disabled where that let it through; a stereo layout an mp4-family source still reads is lost all the
+                // same, the container being the user's choice there, or the setting's that kept the file in mp4 (movedBy, with its way out: wayBack). Losses no
+                // guard judges are said after them: Apple's spatial stereo signal into Matroska (mkvLostEyes), a 360-degree video's view direction into mp4
+                // and, at any write, a projection no write keeps (sphericalLossLine), a Matroska light level ffmpeg cannot read, which leaves with any remux
+                // (mkvCllLossLine), and an mp4-family one with a zero field, which a conversion into Matroska puts where ffmpeg cannot read it (mkvUnreadCll).
                 const st = streamTag(ffstream.index);
                 // An LCEVC enhancement track (a dual-track MPEG-TS beside its base video) has no Matroska codec: ffmpeg writes it as an unidentified video
                 // stream nothing decodes, while the base video plays on alone (FATE's dual-track capture, jellyfin-ffmpeg 8.1.2, 2026-12-06). mp4 refuses it
@@ -5532,6 +5583,12 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
                     workDone += `☒${st}${tag} The video's ${mkvProjection} projection is lost - ${dstContainer} cannot store it, so players no longer treat it`
                         + ` as immersive video; ${way}\n`;
                 }
+                if (isMatroskaFamily(dstContainer) && !isMatroskaFamily(srcContainer) && mkvLostEyes(ffstream)) {
+                    const views = String(ffstream.view_ids_available || '').split(',').filter((id) => id.trim() !== '').length;
+                    workDone += `☒${st}${movedBy || `[container=${dstContainer}]`} The video's stereo 3D signal (Apple's vexu eyes box) is lost`
+                        + ` - ${dstContainer} cannot store it${views > 1 ? ', nor the setup its second view decodes by' : ''}, so players show it in 2D`
+                        + `${mkvProjection ? '; the mp4 write that keeps the projection keeps it too' : ''}\n`;
+                }
                 workDone += sphericalLossLine(dstContainer, [ffstream], { tag: movedBy || `[container=${dstContainer}]`,
                     keep: wayBack('set container=mkv to keep it', ffstream) }) + mkvCllLossLine([ffstream]);
                 // The light level ffmpeg reads off an mp4-family file is its clli box, the stream's side data; whether the bitstream holds each field too is
@@ -5563,12 +5620,18 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
                     // Matroska refuses dvh1 (exit 183) and the plan gives this one no other tag, its record being Profile 20 or one no copy keeps, so a remux
                     // could only fail in ffmpeg on every requeue: the file stops here, before any remux, with the reason, and keeps its Dolby Vision. Where
                     // a setting moved the file out of the mp4 the container setting asks for (movedBy), that setting is the one to change. A multi-layer (3D)
-                    // one video_clean re-encodes only flattened to SDR: under guard_dv it leaves one bound for mp4 untouched.
+                    // one video_clean re-encodes only flattened to SDR: under guard_dv it leaves one bound for mp4 untouched. So does one whose record names no
+                    // compatible base (compatibility id 0), which fails the copy only on an 8-bit stream: video_clean's default leaves it untouched, normalize
+                    // calls it within limits, shrink with guard_dv fails its test encode on it, and only the flatten wrote it into Matroska (8.1.2, a
+                    // single-layer Profile 5 record on an 8-bit HEVC, 2026-12-09).
                     if (isMatroskaFamily(dstContainer) && plan.have === 'dvh1' && plan.state === 'ok') {
-                        const why20 = Number(doviRecord(ffstream)?.dv_profile) > 10 ? 'Matroska stores no Profile 20 record'
+                        const p20 = Number(doviRecord(ffstream)?.dv_profile) > 10;
+                        const why20 = p20 ? 'Matroska stores no Profile 20 record'
                             : 'its record does not match the video\'s colour, so the only fourcc Matroska takes would lose it';
-                        const encode = ffstream.disposition?.multilayer === 1 ? 'flatten it to SDR with video_clean (action=normalize, guard_dv=disabled,'
-                            + ' hdr_mode=tonemap_sdr)' : 're-encode it with video_clean';
+                        const flatten = ffstream.disposition?.multilayer === 1
+                            || (!p20 && String(doviRecord(ffstream)?.dv_bl_signal_compatibility_id ?? '') === '0');
+                        const encode = flatten ? 'flatten it to SDR with video_clean (action=normalize, guard_dv=disabled, hdr_mode=tonemap_sdr)'
+                            : 're-encode it with video_clean';
                         failWithBuffers(`${movedBy ? `${streamTag(ffstream.index)}${movedBy}` : inputTag} This dvh1 Dolby Vision stream cannot be copied`
                             + ` into Matroska - the muxer refuses the dvh1 fourcc, and ${why20}; ${wayBack('set container=mp4 to keep its Dolby Vision')}`
                             + `${keptNowhere ? ';' : ', or'} ${encode}`);
