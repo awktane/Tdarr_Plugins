@@ -17,7 +17,7 @@ const details = () => ({
                      -No probe Tdarr runs can see four things every ffmpeg remux loses, so no log line names them: a Matroska track its author disabled
                      comes back enabled, a nested chapter is dropped and a hidden one shown, an ordered edition loses its ordered flag and plays as a plain
                      chapter list, and tags set at several Matroska levels with no level name collapse into one.\n\n`,
-    Version: '3.999.132',
+    Version: '3.999.133',
     Tags: 'pre-processing,ffmpeg,video only,hevc,h265,h264,av1,configurable',
     Inputs: [
         {
@@ -4828,7 +4828,8 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
     const HDR_COPY_PROBE_TIMEOUT_MS = 20000;
     const HDR_COPY_PROBE_MAX_BYTES = 1024 * 1024;
     // Encoders that write no light level into the bitstream, beside the videotoolbox family: h264_nvenc (nebulous), h264_qsv and h264_vaapi (tiny) wrote
-    // none on a 1000/0 or a 0/400 while their HEVC twins wrote both (jellyfin-ffmpeg 8.1.2, 2026-12-02 node runs). h264_amf is unmeasured, so not listed.
+    // none on a 1000/0 or a 0/400 while their HEVC twins wrote both (jellyfin-ffmpeg 8.1.2, 2026-12-02 node runs). h264_amf is not listed: it writes no HDR10
+    // file at all - it stalls on one (no frame in 10 s), so its test encode hands the file on to the next encoder (amdwin, 2026-12-10).
     const NO_INBAND_CLL_ENCODERS = new Set(['h264_nvenc', 'h264_qsv', 'h264_vaapi']);
 
     // A side_data_list (a stream's, which is the container's copy, or a frame's) -> { mdcv, cll }: mdcv maps each MDCV field present to its value in SEI
@@ -5219,7 +5220,7 @@ const plugin = (file, librarySettings, inputs, otherArguments) => {
         const clearDynamicHdrCarriers = (s) => Object.assign(s, { codec_tag_string: '', side_data_list: [], index: -1 });
         // Every preset below writes the SAME container the file came from, so an mp4-family output needs the mov muxer's -strict level wherever mp4StrictArg
         // names a reason: a TrueHD copy is refused outright without it, and a 360-degree video loses its spherical mapping, the re-encoded one included (the
-        // CPU and VideoToolbox encoders keep it - the GPU families are unmeasured - and the muxer writes it only under the flag). The copy passes copy every
+        // CPU, VideoToolbox, nvenc, qsv, vaapi and h264_amf encoders keep it on 8.1.2, and the muxer writes it only under the flag). The copy passes copy every
         // stream, so the default survivor set serves them. The encode copies all but the primary, whose own reasons count only where they go through the
         // encode: its projection, and a Dolby Vision record only where guard_dv keeps it (preserveDv). Neither its spatial stereo signal (hasStereoEyes: a
         // re-encode keeps one of its two views) nor a record the encode drops asks for the flag - under it a tonemap of a real multi-layer Profile 20 cut
